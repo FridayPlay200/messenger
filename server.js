@@ -793,7 +793,7 @@ app.post('/api/me/password', requireAuth, (req, res) => {
     const current = String(req.body.currentPassword || '');
     const next = String(req.body.newPassword || '');
     if (!verifyPassword(current, req.user.password_hash)) {
-      return res.status(401).json({ error: 'Current password is wrong' });
+      return res.status(403).json({ error: 'Current password is wrong' });
     }
     if (next.length < 6 || next.length > 200) {
       return res.status(400).json({ error: 'New password must be 6–200 characters' });

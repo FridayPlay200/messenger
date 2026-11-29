@@ -7,6 +7,7 @@
   const S = {
     token: localStorage.getItem('nest_token') || '',
     me: null,
+    loggingOut: false,
     socket: null,
     connected: false,
     chats: new Map(),
@@ -166,6 +167,7 @@
   /* ------------------------------------------------------------------ */
   async function api(path, opts) {
     opts = opts || {};
+    const hadToken = !!S.token;
     const headers = Object.assign({}, opts.headers || {});
     if (S.token) headers.Authorization = 'Bearer ' + S.token;
     if (opts.body && !(opts.body instanceof Blob) && !headers['Content-Type']) {
@@ -175,7 +177,10 @@
     const type = res.headers.get('content-type') || '';
     const data = type.includes('application/json') ? await res.json() : await res.text();
     if (!res.ok) {
-      if (res.status === 401) logout();
+      if (res.status === 401 && hadToken && path !== '/api/logout' &&
+          !path.startsWith('/api/login') && !path.startsWith('/api/register')) {
+        logout();
+      }
       throw new Error((data && data.error) || 'HTTP ' + res.status);
     }
     return data;
@@ -242,23 +247,29 @@
   }
 
   async function logout() {
-    try { await api('/api/logout', { method: 'POST' }); } catch (e) { /* ignore */ }
-    if (S.socket) { S.socket.disconnect(); S.socket = null; }
-    cleanupCall(false);
-    closeModal();
-    closeSheet();
-    S.token = '';
-    S.me = null;
-    S.chats.clear();
-    S.messages.clear();
-    S.hasMore.clear();
-    S.activeId = null;
-    S.pinned = [];
-    localStorage.removeItem('nest_token');
-    $('chatList').innerHTML = '';
-    $('chat').hidden = true;
-    $('empty').hidden = false;
-    showAuth();
+    if (S.loggingOut) return;
+    S.loggingOut = true;
+    try {
+      try { await api('/api/logout', { method: 'POST' }); } catch (e) { /* ignore */ }
+      if (S.socket) { S.socket.disconnect(); S.socket = null; }
+      cleanupCall(false);
+      closeModal();
+      closeSheet();
+      S.token = '';
+      S.me = null;
+      S.chats.clear();
+      S.messages.clear();
+      S.hasMore.clear();
+      S.activeId = null;
+      S.pinned = [];
+      localStorage.removeItem('nest_token');
+      $('chatList').innerHTML = '';
+      $('chat').hidden = true;
+      $('empty').hidden = false;
+      showAuth();
+    } finally {
+      S.loggingOut = false;
+    }
   }
 
   async function boot() {
