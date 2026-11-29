@@ -2,323 +2,1421 @@
 
 const http = require('http');
 const path = require('path');
+const fs = require('fs');
 const crypto = require('crypto');
 const express = require('express');
 const { Server } = require('socket.io');
 
-/* ------------------------------------------------------------------ *
- * Crash guards — a dropped socket or bad payload must never kill the
- * 24/7 process running on the phone.
- * ------------------------------------------------------------------ */
 process.on('uncaughtException', (err) => console.error('[uncaughtException]', err));
 process.on('unhandledRejection', (err) => console.error('[unhandledRejection]', err));
 
-/* ------------------------------------------------------------------ *
- * Config
- * ------------------------------------------------------------------ */
+let DatabaseSync;
+try {
+  ({ DatabaseSync } = require('node:sqlite'));
+} catch (err) {
+  console.error('node:sqlite is unavailable. Update Node.js (pkg install nodejs, Node >= 23.4).');
+  process.exit(1);
+}
+
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || '0.0.0.0';
-const ROOM_SECRET = process.env.ROOM_SECRET || 'QWBD1UjPwroA6f6rF4Fo';
-const MAX_MESSAGES = 50;
-const MAX_TEXT = 2000;
-const MAX_IMAGE_BYTES = Math.floor(1.5 * 1024 * 1024);
-const ROOM_TTL_MS = 6 * 60 * 60 * 1000;
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+const MEDIA_DIR = path.join(DATA_DIR, 'media');
+const MAX_TEXT = 4000;
+const MAX_FILE = 25 * 1024 * 1024;
+const MAX_MEDIA = 10 * 1024 * 1024;
+const INVITE_CODE = String(process.env.INVITE_CODE || '').trim();
+const COOKIE_NAME = 'nest_session';
+const SESSION_TTL = 90 * 24 * 60 * 60 * 1000;
 
-/* ------------------------------------------------------------------ *
- * In-memory state (no DB)
- *   roomId -> { history: Message[], voice: Map<socketId, VoiceUser> }
- * ------------------------------------------------------------------ */
-const rooms = new Map();
+fs.mkdirSync(MEDIA_DIR, { recursive: true });
 
-function getRoom(id) {
-  let room = rooms.get(id);
-  if (!room) {
-    room = { history: [], voice: new Map(), timer: null };
-    rooms.set(id, room);
-  }
-  if (room.timer) {
-    clearTimeout(room.timer);
-    room.timer = null;
-  }
-  return room;
+const db = new DatabaseSync(path.join(DATA_DIR, 'nest.db'));
+db.exec(`
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS users (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  username      TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  display_name  TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  color         TEXT NOT NULL,
+  created_at    INTEGER NOT NULL,
+  last_seen     INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash TEXT PRIMARY KEY,
+  user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL,
+  last_seen  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chats (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  type       TEXT NOT NULL CHECK(type IN ('dm','group','channel')),
+  title      TEXT,
+  owner_id   INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at INTEGER NOT NULL,
+  last_seq   INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS chat_members (
+  chat_id            INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+  user_id            INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  role               TEXT NOT NULL DEFAULT 'member',
+  joined_at          INTEGER NOT NULL,
+  last_read_seq      INTEGER NOT NULL DEFAULT 0,
+  last_delivered_seq INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (chat_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_members_user ON chat_members(user_id);
+
+CREATE TABLE IF NOT EXISTS messages (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  chat_id        INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+  seq            INTEGER NOT NULL,
+  sender_id      INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  type           TEXT NOT NULL,
+  text           TEXT,
+  media_id       TEXT,
+  reply_to       INTEGER,
+  forwarded_from INTEGER,
+  client_id      TEXT,
+  created_at     INTEGER NOT NULL,
+  edited_at      INTEGER,
+  deleted_at     INTEGER,
+  UNIQUE(chat_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_id, seq DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_client ON messages(sender_id, client_id) WHERE client_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS reactions (
+  message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  emoji      TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (message_id, user_id, emoji)
+);
+
+CREATE TABLE IF NOT EXISTS pins (
+  chat_id    INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+  message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  pinned_by  INTEGER NOT NULL,
+  pinned_at  INTEGER NOT NULL,
+  PRIMARY KEY (chat_id, message_id)
+);
+
+CREATE TABLE IF NOT EXISTS media (
+  id         TEXT PRIMARY KEY,
+  owner_id   INTEGER NOT NULL,
+  kind       TEXT NOT NULL,
+  mime       TEXT NOT NULL,
+  size       INTEGER NOT NULL,
+  name       TEXT,
+  duration   INTEGER,
+  width      INTEGER,
+  height     INTEGER,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS hidden_messages (
+  user_id    INTEGER NOT NULL,
+  message_id INTEGER NOT NULL,
+  PRIMARY KEY (user_id, message_id)
+);
+
+CREATE TABLE IF NOT EXISTS calls (
+  id         TEXT PRIMARY KEY,
+  chat_id    INTEGER,
+  caller_id  INTEGER NOT NULL,
+  callee_id  INTEGER NOT NULL,
+  kind       TEXT NOT NULL,
+  status     TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  started_at INTEGER,
+  ended_at   INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_calls_active ON calls(status);
+`);
+
+/* ------------------------------------------------------------------ */
+/* helpers                                                             */
+/* ------------------------------------------------------------------ */
+const now = () => Date.now();
+const USERNAME_RE = /^[a-z0-9_]{3,24}$/;
+
+function cleanText(value, max) {
+  return String(value == null ? '' : value)
+    .replace(/\u0000/g, '')
+    .trim()
+    .slice(0, max);
 }
 
-function scheduleRoomCleanup(id) {
-  const room = rooms.get(id);
-  if (!room) return;
-  const live = io.sockets.adapter.rooms.get(id);
-  if (live && live.size > 0) return;
-  if (room.timer) clearTimeout(room.timer);
-  room.timer = setTimeout(() => {
-    const r = rooms.get(id);
-    if (!r) return;
-    const still = io.sockets.adapter.rooms.get(id);
-    if (still && still.size > 0) return;
-    rooms.delete(id);
-  }, ROOM_TTL_MS);
-  if (room.timer.unref) room.timer.unref();
-}
-
-/* ------------------------------------------------------------------ *
- * Helpers
- * ------------------------------------------------------------------ */
-function hashRoom(code) {
-  return crypto.createHash('sha256').update('room:' + code).digest('hex').slice(0, 16);
-}
-
-function safeEqual(a, b) {
-  const ha = crypto.createHash('sha256').update(String(a)).digest();
-  const hb = crypto.createHash('sha256').update(String(b)).digest();
-  return crypto.timingSafeEqual(ha, hb);
-}
-
-function colorFor(name) {
+function colorFor(seed) {
   let h = 0;
-  for (let i = 0; i < name.length; i += 1) h = (h * 31 + name.charCodeAt(i)) % 360;
+  for (let i = 0; i < seed.length; i += 1) h = (h * 31 + seed.charCodeAt(i)) % 360;
   return 'hsl(' + h + ', 55%, 52%)';
 }
 
-function imageBytes(dataUrl) {
-  const comma = dataUrl.indexOf(',');
-  if (comma < 0) return Infinity;
-  const b64 = dataUrl.slice(comma + 1).replace(/=+$/, '');
-  return Math.floor((b64.length * 3) / 4);
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16);
+  const hash = crypto.scryptSync(password, salt, 64);
+  return 's1$' + salt.toString('hex') + '$' + hash.toString('hex');
 }
 
-const IMAGE_RE = /^data:image\/(?:png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=]+$/;
-
-const guard = (fn) => (...args) => {
+function verifyPassword(password, stored) {
   try {
-    const out = fn(...args);
-    if (out && typeof out.catch === 'function') {
-      out.catch((err) => console.error('[handler]', err));
-    }
+    const parts = String(stored).split('$');
+    if (parts.length !== 3 || parts[0] !== 's1') return false;
+    const salt = Buffer.from(parts[1], 'hex');
+    const expected = Buffer.from(parts[2], 'hex');
+    const actual = crypto.scryptSync(password, salt, expected.length);
+    return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
   } catch (err) {
-    console.error('[handler]', err);
+    return false;
   }
-};
-
-function broadcastVoice(roomId) {
-  const room = rooms.get(roomId);
-  if (!room) return;
-  io.to(roomId).emit('voice:list', Array.from(room.voice.values()));
 }
 
-function relaySignal(event, socket, payload) {
-  if (!payload || typeof payload !== 'object') return;
-  const to = payload.to;
-  if (typeof to !== 'string' || to === socket.id) return;
-  const room = rooms.get(socket.data.roomId);
-  if (!room || !room.voice.has(to)) return;
+const tokenHash = (token) => crypto.createHash('sha256').update(token).digest('hex');
 
-  if (event === 'rtc:ice-candidate') {
-    if (!payload.candidate || typeof payload.candidate !== 'object') return;
-    io.to(to).emit(event, { from: socket.id, candidate: payload.candidate });
-    return;
-  }
-  if (!payload.sdp || typeof payload.sdp !== 'object') return;
-  io.to(to).emit(event, { from: socket.id, sdp: payload.sdp });
+function createSession(userId) {
+  const token = crypto.randomBytes(32).toString('hex');
+  const t = now();
+  db.prepare('INSERT INTO sessions(token_hash,user_id,created_at,last_seen) VALUES(?,?,?,?)').run(
+    tokenHash(token), userId, t, t
+  );
+  return token;
 }
 
-/* ------------------------------------------------------------------ *
- * HTTP
- * ------------------------------------------------------------------ */
+function userByToken(token) {
+  if (!token) return null;
+  const hash = tokenHash(token);
+  const row = db
+    .prepare('SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?')
+    .get(hash);
+  if (row) {
+    const t = now();
+    db.prepare('UPDATE sessions SET last_seen = ? WHERE token_hash = ? AND last_seen < ?').run(
+      t, hash, t - 5 * 60 * 1000
+    );
+  }
+  return row || null;
+}
+
+function parseCookies(header) {
+  const out = {};
+  for (const part of String(header || '').split(';')) {
+    const idx = part.indexOf('=');
+    if (idx < 0) continue;
+    const key = part.slice(0, idx).trim();
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(part.slice(idx + 1).trim());
+    } catch (err) {
+      out[key] = part.slice(idx + 1).trim();
+    }
+  }
+  return out;
+}
+
+function tokenFromRequest(req) {
+  const header = req.headers.authorization || '';
+  if (header.startsWith('Bearer ')) return header.slice(7);
+  return parseCookies(req.headers.cookie)[COOKIE_NAME] || '';
+}
+
+function setSessionCookie(req, res, token) {
+  const secure = req.secure || String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
+  const parts = [
+    COOKIE_NAME + '=' + encodeURIComponent(token),
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    'Max-Age=' + Math.floor(SESSION_TTL / 1000),
+  ];
+  if (secure) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(res) {
+  res.setHeader('Set-Cookie', COOKIE_NAME + '=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
+}
+
+
+function publicUser(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    username: row.username,
+    displayName: row.display_name,
+    color: row.color,
+    lastSeen: row.last_seen,
+    online: isOnline(row.id),
+  };
+}
+
+function userById(id) {
+  return db.prepare('SELECT * FROM users WHERE id = ?').get(id) || null;
+}
+
+function tx(fn) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const out = fn();
+    db.exec('COMMIT');
+    return out;
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch (e) { /* ignore */ }
+    throw err;
+  }
+}
+
+function httpError(status, message) {
+  const err = new Error(message);
+  err.status = status;
+  return err;
+}
+
+/* ------------------------------------------------------------------ */
+/* online presence                                                     */
+/* ------------------------------------------------------------------ */
+const online = new Map();
+
+function isOnline(userId) {
+  const set = online.get(userId);
+  return !!(set && set.size);
+}
+
+function setOnline(userId, socketId, on) {
+  let set = online.get(userId);
+  if (!set) {
+    set = new Set();
+    online.set(userId, set);
+  }
+  if (on) set.add(socketId);
+  else set.delete(socketId);
+  if (!set.size) online.delete(userId);
+}
+
+/* ------------------------------------------------------------------ */
+/* chat / message serialization                                        */
+/* ------------------------------------------------------------------ */
+function chatMembers(chatId) {
+  return db
+    .prepare(
+      `SELECT cm.*, u.username, u.display_name, u.color, u.last_seen
+       FROM chat_members cm JOIN users u ON u.id = cm.user_id
+       WHERE cm.chat_id = ?`
+    )
+    .all(chatId)
+    .map((m) => ({
+      id: m.user_id,
+      username: m.username,
+      displayName: m.display_name,
+      color: m.color,
+      role: m.role,
+      lastReadSeq: m.last_read_seq,
+      lastDeliveredSeq: m.last_delivered_seq,
+      lastSeen: m.last_seen,
+      online: isOnline(m.user_id),
+    }));
+}
+
+function chatPayload(chatId, viewerId) {
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
+  if (!chat) return null;
+  const mem = db
+    .prepare('SELECT * FROM chat_members WHERE chat_id = ? AND user_id = ?')
+    .get(chatId, viewerId);
+  if (!mem) return null;
+
+  const members = chatMembers(chatId);
+  const other = chat.type === 'dm' ? members.find((m) => m.id !== viewerId) || null : null;
+  const last = db
+    .prepare('SELECT * FROM messages WHERE chat_id = ? AND deleted_at IS NULL ORDER BY seq DESC LIMIT 1')
+    .get(chatId);
+  const unread = db
+    .prepare(
+      'SELECT COUNT(*) AS c FROM messages WHERE chat_id = ? AND seq > ? AND sender_id <> ? AND deleted_at IS NULL'
+    )
+    .get(chatId, mem.last_read_seq, viewerId).c;
+
+  return {
+    id: chat.id,
+    type: chat.type,
+    title: chat.type === 'dm' ? (other ? other.displayName : 'Saved messages') : chat.title,
+    ownerId: chat.owner_id,
+    createdAt: chat.created_at,
+    lastSeq: chat.last_seq,
+    role: mem.role,
+    lastReadSeq: mem.last_read_seq,
+    members,
+    other,
+    unread,
+    lastMessage: last ? serializeMessage(last) : null,
+    pinnedCount: db.prepare('SELECT COUNT(*) AS c FROM pins WHERE chat_id = ?').get(chatId).c,
+    color: other ? other.color : chat.type === 'channel' ? '#6c8ebf' : '#5aa9e6',
+  };
+}
+
+function serializeMessage(row) {
+  if (!row) return null;
+  const sender = row.sender_id ? userById(row.sender_id) : null;
+  const media = row.media_id ? db.prepare('SELECT * FROM media WHERE id = ?').get(row.media_id) : null;
+  const reactionRows = db.prepare('SELECT emoji, user_id FROM reactions WHERE message_id = ?').all(row.id);
+  const grouped = new Map();
+  for (const r of reactionRows) {
+    if (!grouped.has(r.emoji)) grouped.set(r.emoji, []);
+    grouped.get(r.emoji).push(r.user_id);
+  }
+  let reply = null;
+  if (row.reply_to) {
+    const r = db
+      .prepare(
+        `SELECT m.id, m.seq, m.text, m.type, m.deleted_at, u.display_name
+         FROM messages m LEFT JOIN users u ON u.id = m.sender_id WHERE m.id = ?`
+      )
+      .get(row.reply_to);
+    if (r) {
+      reply = {
+        id: r.id,
+        seq: r.seq,
+        text: r.deleted_at ? 'Deleted message' : r.text,
+        type: r.deleted_at ? 'text' : r.type,
+        sender: r.display_name || 'Deleted',
+      };
+    }
+  }
+  let forwardedFrom = null;
+  if (row.forwarded_from) {
+    const f = userById(row.forwarded_from);
+    forwardedFrom = f ? f.display_name : 'Deleted';
+  }
+  return {
+    id: row.id,
+    chatId: row.chat_id,
+    seq: row.seq,
+    sender: sender
+      ? {
+          id: sender.id,
+          username: sender.username,
+          displayName: sender.display_name,
+          color: sender.color,
+        }
+      : { id: 0, username: 'deleted', displayName: 'Deleted', color: '#555' },
+    type: row.type,
+    text: row.text,
+    media: media
+      ? {
+          id: media.id,
+          kind: media.kind,
+          mime: media.mime,
+          size: media.size,
+          name: media.name,
+          duration: media.duration,
+          width: media.width,
+          height: media.height,
+        }
+      : null,
+    reply,
+    forwardedFrom,
+    reactions: Array.from(grouped, ([emoji, users]) => ({ emoji, users })),
+    pinned: !!db.prepare('SELECT 1 FROM pins WHERE message_id = ?').get(row.id),
+    createdAt: row.created_at,
+    editedAt: row.edited_at,
+    deleted: !!row.deleted_at,
+    clientId: row.client_id,
+  };
+}
+
+function membership(chatId, userId) {
+  return db
+    .prepare('SELECT * FROM chat_members WHERE chat_id = ? AND user_id = ?')
+    .get(chatId, userId) || null;
+}
+
+function canModerate(chat, mem) {
+  return mem && (mem.role === 'owner' || mem.role === 'admin');
+}
+
+function canPost(chat, mem) {
+  if (!mem) return false;
+  if (chat.type === 'channel') return mem.role === 'owner' || mem.role === 'admin';
+  return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* message creation                                                    */
+/* ------------------------------------------------------------------ */
+function createMessage(opts) {
+  const chatId = Number(opts.chatId);
+  const user = opts.user;
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
+  if (!chat) throw httpError(404, 'Chat not found');
+  const mem = membership(chatId, user.id);
+  if (!mem) throw httpError(403, 'Not a member of this chat');
+  if (!canPost(chat, mem)) throw httpError(403, 'Only admins can post here');
+
+  const type = ['text', 'image', 'video', 'voice', 'file'].includes(opts.type)
+    ? opts.type
+    : 'text';
+  const text = cleanText(opts.text, MAX_TEXT);
+  if (type === 'text' && !text) throw httpError(400, 'Message is empty');
+  if (type !== 'text' && !opts.mediaId) throw httpError(400, 'Media required');
+
+  if (opts.mediaId && !db.prepare('SELECT 1 FROM media WHERE id = ?').get(opts.mediaId)) {
+    throw httpError(400, 'Unknown media');
+  }
+  if (opts.clientId) {
+    const dup = db
+      .prepare('SELECT * FROM messages WHERE sender_id = ? AND client_id = ?')
+      .get(user.id, opts.clientId);
+    if (dup) return { message: serializeMessage(dup), seq: dup.seq };
+  }
+
+  let replyTo = opts.replyTo ? Number(opts.replyTo) : null;
+  if (replyTo) {
+    const r = db
+      .prepare('SELECT id FROM messages WHERE id = ? AND chat_id = ? AND deleted_at IS NULL')
+      .get(replyTo, chatId);
+    if (!r) replyTo = null;
+  }
+
+  const t = now();
+  let row;
+  let seq;
+  tx(() => {
+    seq = chat.last_seq + 1;
+    db.prepare('UPDATE chats SET last_seq = ? WHERE id = ?').run(seq, chatId);
+    const info = db
+      .prepare(
+        `INSERT INTO messages
+         (chat_id,seq,sender_id,type,text,media_id,reply_to,forwarded_from,client_id,created_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?)`
+      )
+      .run(
+        chatId,
+        seq,
+        user.id,
+        type,
+        text || null,
+        opts.mediaId || null,
+        replyTo,
+        opts.forwardedFrom || null,
+        opts.clientId || null,
+        t
+      );
+    db.prepare(
+      'UPDATE chat_members SET last_read_seq = MAX(last_read_seq, ?), last_delivered_seq = MAX(last_delivered_seq, ?) WHERE chat_id = ? AND user_id = ?'
+    ).run(seq, seq, chatId, user.id);
+    row = db.prepare('SELECT * FROM messages WHERE id = ?').get(Number(info.lastInsertRowid));
+  });
+
+  const message = serializeMessage(row);
+  io.to('chat:' + chatId).emit('message:new', { chatId, message });
+
+  for (const m of chatMembers(chatId)) {
+    if (m.id === user.id) continue;
+    if (isOnline(m.id)) {
+      db.prepare(
+        'UPDATE chat_members SET last_delivered_seq = MAX(last_delivered_seq, ?) WHERE chat_id = ? AND user_id = ?'
+      ).run(seq, chatId, m.id);
+      io.to('chat:' + chatId).emit('delivered', { chatId, userId: m.id, seq });
+    }
+  }
+  return { message, seq };
+}
+
+function systemMessage(chatId, text) {
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
+  if (!chat) return;
+  let row;
+  let seq;
+  tx(() => {
+    seq = chat.last_seq + 1;
+    db.prepare('UPDATE chats SET last_seq = ? WHERE id = ?').run(seq, chatId);
+    const info = db
+      .prepare(
+        'INSERT INTO messages(chat_id,seq,sender_id,type,text,created_at) VALUES(?,?,NULL,?,?,?)'
+      )
+      .run(chatId, seq, 'system', cleanText(text, 300), now());
+    row = db.prepare('SELECT * FROM messages WHERE id = ?').get(Number(info.lastInsertRowid));
+  });
+  io.to('chat:' + chatId).emit('message:new', { chatId, message: serializeMessage(row) });
+}
+
+function attachSocketsToChat(chatId, userIds) {
+  for (const uid of userIds) {
+    io.in('user:' + uid).socketsJoin('chat:' + chatId);
+  }
+}
+
+function emitChatUpdated(chatId) {
+  for (const m of chatMembers(chatId)) {
+    io.to('user:' + m.id).emit('chat:updated', chatPayload(chatId, m.id));
+  }
+}
+
+function emitChatRemoved(chatId, userId) {
+  io.to('user:' + userId).emit('chat:removed', { chatId });
+  io.in('user:' + userId).socketsLeave('chat:' + chatId);
+}
+
+/* ------------------------------------------------------------------ */
+/* HTTP                                                                */
+/* ------------------------------------------------------------------ */
 const app = express();
 app.set('trust proxy', 1);
 app.disable('x-powered-by');
 
-app.use(
-  express.static(path.join(__dirname, 'public'), {
-    index: 'index.html',
-    etag: true,
-    maxAge: '1h',
-    setHeaders(res, filePath) {
-      if (filePath.endsWith('index.html')) res.setHeader('Cache-Control', 'no-cache');
-    },
-  })
-);
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; " +
+      "style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ws: wss:; " +
+      "object-src 'none'; base-uri 'none'; frame-ancestors 'self'"
+  );
+  if (req.path.startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
+  next();
+});
 
 app.get('/healthz', (_req, res) => {
-  res.json({ ok: true, uptime: Math.round(process.uptime()), rooms: rooms.size });
+  res.json({ ok: true, uptime: Math.round(process.uptime()), users: db.prepare('SELECT COUNT(*) AS c FROM users').get().c });
 });
 
-const server = http.createServer(app);
-const io = new Server(server, {
-  cors: { origin: '*', methods: ['GET', 'POST'] },
-  transports: ['websocket', 'polling'],
-  maxHttpBufferSize: 4 * 1024 * 1024,
-  pingInterval: 20000,
-  pingTimeout: 30000,
-  allowEIO3: true,
+function requireAuth(req, res, next) {
+  const token = tokenFromRequest(req);
+  const user = userByToken(token);
+  if (!user) return res.status(401).json({ error: 'Unauthorized' });
+  req.user = user;
+  req.token = token;
+  if (!parseCookies(req.headers.cookie)[COOKIE_NAME]) setSessionCookie(req, res, token);
+  return next();
+}
+
+/* media download */
+app.get('/media/:id', (req, res) => {
+  const user = userByToken(tokenFromRequest(req));
+  if (!user) return res.status(401).send('Unauthorized');
+  const media = db.prepare('SELECT * FROM media WHERE id = ?').get(req.params.id);
+  if (!media) return res.status(404).send('Not found');
+  const allowed =
+    media.owner_id === user.id ||
+    !!db
+      .prepare(
+        `SELECT 1 FROM messages m
+         JOIN chat_members cm ON cm.chat_id = m.chat_id AND cm.user_id = ?
+         WHERE m.media_id = ? AND m.deleted_at IS NULL LIMIT 1`
+      )
+      .get(user.id, media.id);
+  if (!allowed) return res.status(403).send('Forbidden');
+  const file = path.join(MEDIA_DIR, media.id);
+  if (!fs.existsSync(file)) return res.status(404).send('Not found');
+  const inline = /^(image|video|audio)\//.test(media.mime);
+  const safeName = String(media.name || media.id).replace(/["\r\n]/g, '_');
+  res.setHeader('Content-Type', media.mime);
+  res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+  res.setHeader(
+    'Content-Disposition',
+    (inline ? 'inline' : 'attachment') +
+      '; filename="' + safeName.replace(/[^\x20-\x7e]/g, '_') + '"; filename*=UTF-8\'\'' + encodeURIComponent(safeName)
+  );
+  res.sendFile(file, (err) => {
+    if (err && !res.headersSent) res.status(404).end();
+  });
 });
 
-/* ------------------------------------------------------------------ *
- * Auth gate (handshake)
- * ------------------------------------------------------------------ */
-io.use((socket, next) => {
+/* raw upload (must be before express.json) */
+app.post(
+  '/api/chats/:id/upload',
+  requireAuth,
+  express.raw({ type: () => true, limit: '26mb' }),
+  (req, res) => {
+    try {
+      const chatId = Number(req.params.id);
+      if (!membership(chatId, req.user.id)) return res.status(403).json({ error: 'Not a member' });
+      const buf = req.body;
+      if (!Buffer.isBuffer(buf) || !buf.length) return res.status(400).json({ error: 'Empty upload' });
+
+      let kind = String(req.query.kind || 'file');
+      if (!['image', 'video', 'voice', 'file'].includes(kind)) kind = 'file';
+      const mime = String(req.headers['content-type'] || 'application/octet-stream').split(';')[0].trim();
+      const name = cleanText(req.query.name, 120).replace(/[\/\\]/g, '_') || 'file';
+      const duration = Math.max(0, Math.min(3600, Number(req.query.duration) || 0));
+      const width = Math.max(0, Math.min(20000, Number(req.query.width) || 0));
+      const height = Math.max(0, Math.min(20000, Number(req.query.height) || 0));
+
+      if (kind === 'image' && !/^image\/(png|jpeg|gif|webp|avif)$/.test(mime)) {
+        return res.status(415).json({ error: 'Unsupported image type' });
+      }
+      if (kind === 'video' && !/^video\//.test(mime)) {
+        return res.status(415).json({ error: 'Unsupported video type' });
+      }
+      if (kind === 'voice' && !/^audio\//.test(mime)) {
+        return res.status(415).json({ error: 'Unsupported audio type' });
+      }
+      const limit = kind === 'file' ? MAX_FILE : MAX_MEDIA;
+      if (buf.length > limit) return res.status(413).json({ error: 'File too large' });
+
+      const id = crypto.randomBytes(16).toString('hex');
+      fs.writeFileSync(path.join(MEDIA_DIR, id), buf);
+      db.prepare(
+        'INSERT INTO media(id,owner_id,kind,mime,size,name,duration,width,height,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)'
+      ).run(id, req.user.id, kind, mime, buf.length, name, duration || null, width || null, height || null, now());
+
+      return res.json({
+        media: {
+          id,
+          kind,
+          mime,
+          size: buf.length,
+          name,
+          duration: duration || null,
+          width: width || null,
+          height: height || null,
+        },
+      });
+    } catch (err) {
+      console.error('[upload]', err);
+      return res.status(500).json({ error: 'Upload failed' });
+    }
+  }
+);
+
+app.use(express.json({ limit: '2mb' }));
+
+/* ---------------- auth ---------------- */
+const attempts = new Map();
+
+function limited(key, max, windowMs) {
+  const t = now();
+  const arr = (attempts.get(key) || []).filter((x) => t - x < windowMs);
+  if (arr.length >= max) {
+    attempts.set(key, arr);
+    return true;
+  }
+  arr.push(t);
+  attempts.set(key, arr);
+  if (attempts.size > 5000) attempts.clear();
+  return false;
+}
+
+function authLimited(key) {
+  return limited(key, 12, 10 * 60 * 1000);
+}
+
+app.post('/api/register', (req, res) => {
   try {
-    const auth = socket.handshake.auth || {};
-    const nickname = String(auth.nickname || '')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, 24);
-    const code = String(auth.code || '');
-    if (!nickname) return next(new Error('Nickname is required'));
-    if (!safeEqual(code, ROOM_SECRET)) return next(new Error('Wrong room code'));
-    socket.data.nickname = nickname;
-    socket.data.color = colorFor(nickname);
-    socket.data.roomId = hashRoom(code);
-    socket.data.chatTimes = [];
-    return next();
+    if (limited('reg|' + (req.ip || ''), 10, 60 * 60 * 1000)) {
+      return res.status(429).json({ error: 'Too many accounts from this network, try later' });
+    }
+    if (INVITE_CODE && String(req.body.inviteCode || '').trim() !== INVITE_CODE) {
+      return res.status(403).json({ error: 'Invite code is required' });
+    }
+    const username = cleanText(req.body.username, 24).toLowerCase();
+    const displayName = cleanText(req.body.displayName, 40) || username;
+    const password = String(req.body.password || '');
+    if (!USERNAME_RE.test(username)) {
+      return res.status(400).json({ error: 'Username: 3–24 chars, a–z, 0–9, _' });
+    }
+    if (password.length < 6 || password.length > 200) {
+      return res.status(400).json({ error: 'Password must be 6–200 characters' });
+    }
+    if (db.prepare('SELECT 1 FROM users WHERE username = ?').get(username)) {
+      return res.status(409).json({ error: 'Username already taken' });
+    }
+    const t = now();
+    const info = db
+      .prepare(
+        'INSERT INTO users(username,display_name,password_hash,color,created_at,last_seen) VALUES(?,?,?,?,?,?)'
+      )
+      .run(username, displayName, hashPassword(password), colorFor(username), t, t);
+    const user = userById(Number(info.lastInsertRowid));
+    const token = createSession(user.id);
+    setSessionCookie(req, res, token);
+    return res.json({ token, user: publicUser(user) });
   } catch (err) {
-    return next(new Error('Auth failed'));
+    console.error('[register]', err);
+    return res.status(500).json({ error: 'Registration failed' });
   }
 });
 
-/* ------------------------------------------------------------------ *
- * Sockets
- * ------------------------------------------------------------------ */
-io.on('connection', (socket) => {
-  const { roomId, nickname, color } = socket.data;
-  const room = getRoom(roomId);
-  socket.join(roomId);
-
-  socket.emit('chat:me', { id: socket.id, nickname, color });
-  socket.emit('chat:history', room.history);
-  socket.emit('voice:list', Array.from(room.voice.values()));
-  socket.to(roomId).emit('chat:system', {
-    text: nickname + ' joined',
-    ts: Date.now(),
-    kind: 'join',
-  });
-
-  /* ---------------- text chat ---------------- */
-  socket.on(
-    'chat:send',
-    guard((payload, ack) => {
-      const now = Date.now();
-      socket.data.chatTimes = (socket.data.chatTimes || []).filter((t) => now - t < 10000);
-      if (socket.data.chatTimes.length >= 15) {
-        if (typeof ack === 'function') ack({ ok: false, error: 'Too many messages, wait a moment' });
-        return;
-      }
-
-      const r = getRoom(roomId);
-      const type = payload && payload.type === 'image' ? 'image' : 'text';
-      const msg = {
-        id: crypto.randomUUID(),
-        ts: now,
-        from: { id: socket.id, nickname, color },
-        type,
-      };
-
-      if (type === 'image') {
-        const image = String((payload && payload.image) || '');
-        if (!IMAGE_RE.test(image) || imageBytes(image) > MAX_IMAGE_BYTES) {
-          if (typeof ack === 'function') ack({ ok: false, error: 'Image rejected (max 1.5MB)' });
-          return;
-        }
-        msg.image = image;
-      } else {
-        const text = String((payload && payload.text) || '')
-          .trim()
-          .slice(0, MAX_TEXT);
-        if (!text) {
-          if (typeof ack === 'function') ack({ ok: false, error: 'Empty message' });
-          return;
-        }
-        msg.text = text;
-      }
-
-      socket.data.chatTimes.push(now);
-      r.history.push(msg);
-      if (r.history.length > MAX_MESSAGES) {
-        r.history.splice(0, r.history.length - MAX_MESSAGES);
-      }
-      io.to(roomId).emit('chat:message', msg);
-      if (typeof ack === 'function') ack({ ok: true, id: msg.id });
-    })
-  );
-
-  /* ---------------- voice membership ---------------- */
-  socket.on(
-    'voice:join',
-    guard((payload, ack) => {
-      const r = getRoom(roomId);
-      const peers = Array.from(r.voice.values()).filter((p) => p.id !== socket.id);
-      r.voice.set(socket.id, {
-        id: socket.id,
-        nickname,
-        color,
-        muted: !!(payload && payload.muted),
-        deafened: !!(payload && payload.deafened),
-      });
-      broadcastVoice(roomId);
-      if (typeof ack === 'function') ack({ ok: true, peers });
-      socket.to(roomId).emit('chat:system', {
-        text: nickname + ' joined voice',
-        ts: Date.now(),
-        kind: 'voice',
-      });
-    })
-  );
-
-  socket.on(
-    'voice:leave',
-    guard(() => {
-      const r = getRoom(roomId);
-      if (!r.voice.delete(socket.id)) return;
-      broadcastVoice(roomId);
-      socket.to(roomId).emit('chat:system', {
-        text: nickname + ' left voice',
-        ts: Date.now(),
-        kind: 'voice',
-      });
-    })
-  );
-
-  socket.on(
-    'voice:state',
-    guard((payload) => {
-      const r = rooms.get(roomId);
-      const me = r && r.voice.get(socket.id);
-      if (!me) return;
-      me.muted = !!(payload && payload.muted);
-      me.deafened = !!(payload && payload.deafened);
-      broadcastVoice(roomId);
-    })
-  );
-
-  /* ---------------- WebRTC signaling (mesh) ---------------- */
-  socket.on('rtc:offer', guard((payload) => relaySignal('rtc:offer', socket, payload)));
-  socket.on('rtc:answer', guard((payload) => relaySignal('rtc:answer', socket, payload)));
-  socket.on('rtc:ice-candidate', guard((payload) => relaySignal('rtc:ice-candidate', socket, payload)));
-
-  /* ---------------- cleanup ---------------- */
-  socket.on(
-    'disconnecting',
-    guard(() => {
-      const r = rooms.get(roomId);
-      if (r && r.voice.delete(socket.id)) broadcastVoice(roomId);
-      socket.to(roomId).emit('chat:system', {
-        text: nickname + ' left',
-        ts: Date.now(),
-        kind: 'leave',
-      });
-    })
-  );
-
-  socket.on(
-    'disconnect',
-    guard(() => {
-      scheduleRoomCleanup(roomId);
-    })
-  );
+app.post('/api/login', (req, res) => {
+  try {
+    const username = cleanText(req.body.username, 24).toLowerCase();
+    const password = String(req.body.password || '');
+    if (authLimited((req.ip || '') + '|' + username)) {
+      return res.status(429).json({ error: 'Too many attempts, wait 10 minutes' });
+    }
+    const user = db.prepare('SELECT * FROM users WHERE username = ?').get(username);
+    if (!user || !verifyPassword(password, user.password_hash)) {
+      return res.status(401).json({ error: 'Wrong username or password' });
+    }
+    db.prepare('DELETE FROM sessions WHERE last_seen < ?').run(now() - SESSION_TTL);
+    const token = createSession(user.id);
+    setSessionCookie(req, res, token);
+    return res.json({ token, user: publicUser(user) });
+  } catch (err) {
+    console.error('[login]', err);
+    return res.status(500).json({ error: 'Login failed' });
+  }
 });
 
-server.on('error', (err) => console.error('[server]', err));
+app.post('/api/logout', requireAuth, (req, res) => {
+  db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash(req.token));
+  clearSessionCookie(res);
+  res.json({ ok: true });
+});
+
+app.get('/api/me', requireAuth, (req, res) => {
+  res.json({ user: publicUser(req.user) });
+});
+
+app.patch('/api/me', requireAuth, (req, res) => {
+  const displayName = cleanText(req.body.displayName, 40);
+  if (displayName) {
+    db.prepare('UPDATE users SET display_name = ? WHERE id = ?').run(displayName, req.user.id);
+  }
+  const updated = publicUser(userById(req.user.id));
+  io.emit('user:updated', updated);
+  res.json({ user: updated });
+});
+
+app.post('/api/me/password', requireAuth, (req, res) => {
+  try {
+    const current = String(req.body.currentPassword || '');
+    const next = String(req.body.newPassword || '');
+    if (!verifyPassword(current, req.user.password_hash)) {
+      return res.status(401).json({ error: 'Current password is wrong' });
+    }
+    if (next.length < 6 || next.length > 200) {
+      return res.status(400).json({ error: 'New password must be 6–200 characters' });
+    }
+    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(
+      hashPassword(next), req.user.id
+    );
+    db.prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?').run(
+      req.user.id, tokenHash(req.token)
+    );
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error('[password]', err);
+    return res.status(500).json({ error: 'Could not change password' });
+  }
+});
+
+app.get('/api/users', requireAuth, (req, res) => {
+  const q = cleanText(req.query.q, 24).toLowerCase().replace(/^@/, '');
+  if (q.length < 2) return res.json({ users: [] });
+  const rows = db
+    .prepare(
+      'SELECT * FROM users WHERE username LIKE ? OR display_name LIKE ? ORDER BY username LIMIT 10'
+    )
+    .all(q + '%', '%' + q + '%');
+  res.json({ users: rows.map(publicUser) });
+});
+
+/* ---------------- chats ---------------- */
+app.get('/api/chats', requireAuth, (req, res) => {
+  const ids = db
+    .prepare('SELECT chat_id FROM chat_members WHERE user_id = ?')
+    .all(req.user.id)
+    .map((r) => r.chat_id);
+  const chats = ids
+    .map((id) => chatPayload(id, req.user.id))
+    .filter(Boolean)
+    .sort((a, b) => {
+      const at = a.lastMessage ? a.lastMessage.createdAt : a.createdAt;
+      const bt = b.lastMessage ? b.lastMessage.createdAt : b.createdAt;
+      return bt - at;
+    });
+  res.json({ chats });
+});
+
+app.post('/api/chats', requireAuth, (req, res) => {
+  try {
+    const type = String(req.body.type || '');
+    const me = req.user;
+
+    if (type === 'dm') {
+      const username = cleanText(req.body.username, 24).toLowerCase().replace(/^@/, '');
+      const other = db.prepare('SELECT * FROM users WHERE username = ?').get(username);
+      if (!other) return res.status(404).json({ error: 'User not found' });
+      if (other.id === me.id) return res.status(400).json({ error: 'Cannot chat with yourself' });
+
+      const existing = db
+        .prepare(
+          `SELECT c.id FROM chats c
+           JOIN chat_members a ON a.chat_id = c.id AND a.user_id = ?
+           JOIN chat_members b ON b.chat_id = c.id AND b.user_id = ?
+           WHERE c.type = 'dm' LIMIT 1`
+        )
+        .get(me.id, other.id);
+      if (existing) return res.json({ chat: chatPayload(existing.id, me.id) });
+
+      const t = now();
+      let chatId;
+      tx(() => {
+        const info = db
+          .prepare("INSERT INTO chats(type,title,owner_id,created_at,last_seq) VALUES('dm',NULL,?,?,0)")
+          .run(me.id, t);
+        chatId = Number(info.lastInsertRowid);
+        db.prepare(
+          "INSERT INTO chat_members(chat_id,user_id,role,joined_at) VALUES(?,?,'member',?)"
+        ).run(chatId, me.id, t);
+        db.prepare(
+          "INSERT INTO chat_members(chat_id,user_id,role,joined_at) VALUES(?,?,'member',?)"
+        ).run(chatId, other.id, t);
+      });
+      attachSocketsToChat(chatId, [me.id, other.id]);
+      io.to('user:' + me.id).emit('chat:new', chatPayload(chatId, me.id));
+      io.to('user:' + other.id).emit('chat:new', chatPayload(chatId, other.id));
+      return res.json({ chat: chatPayload(chatId, me.id) });
+    }
+
+    if (type !== 'group' && type !== 'channel') {
+      return res.status(400).json({ error: 'Invalid chat type' });
+    }
+    const title = cleanText(req.body.title, 64);
+    if (!title) return res.status(400).json({ error: 'Title is required' });
+
+    const usernames = Array.isArray(req.body.usernames) ? req.body.usernames.slice(0, 100) : [];
+    const memberIds = new Set([me.id]);
+    for (const raw of usernames) {
+      const username = cleanText(raw, 24).toLowerCase().replace(/^@/, '');
+      if (!username) continue;
+      const u = db.prepare('SELECT id FROM users WHERE username = ?').get(username);
+      if (u) memberIds.add(u.id);
+    }
+
+    const t = now();
+    let chatId;
+    tx(() => {
+      const info = db
+        .prepare('INSERT INTO chats(type,title,owner_id,created_at,last_seq) VALUES(?,?,?,?,0)')
+        .run(type, title, me.id, t);
+      chatId = Number(info.lastInsertRowid);
+      db.prepare(
+        "INSERT INTO chat_members(chat_id,user_id,role,joined_at) VALUES(?,?,'owner',?)"
+      ).run(chatId, me.id, t);
+      const addMember = db.prepare(
+        "INSERT INTO chat_members(chat_id,user_id,role,joined_at) VALUES(?,?,'member',?)"
+      );
+      for (const uid of memberIds) if (uid !== me.id) addMember.run(chatId, uid, t);
+    });
+
+    attachSocketsToChat(chatId, Array.from(memberIds));
+    for (const uid of memberIds) {
+      io.to('user:' + uid).emit('chat:new', chatPayload(chatId, uid));
+    }
+    systemMessage(chatId, me.display_name + ' created the ' + (type === 'channel' ? 'channel' : 'group'));
+    return res.json({ chat: chatPayload(chatId, me.id) });
+  } catch (err) {
+    console.error('[create chat]', err);
+    return res.status(500).json({ error: 'Could not create chat' });
+  }
+});
+
+app.get('/api/chats/:id', requireAuth, (req, res) => {
+  const chat = chatPayload(Number(req.params.id), req.user.id);
+  if (!chat) return res.status(404).json({ error: 'Chat not found' });
+  const pins = db
+    .prepare('SELECT message_id FROM pins WHERE chat_id = ? ORDER BY pinned_at DESC LIMIT 50')
+    .all(chat.id)
+    .map((p) => db.prepare('SELECT * FROM messages WHERE id = ?').get(p.message_id))
+    .filter(Boolean)
+    .map(serializeMessage);
+  res.json({ chat, pins });
+});
+
+app.patch('/api/chats/:id', requireAuth, (req, res) => {
+  const chatId = Number(req.params.id);
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
+  const mem = membership(chatId, req.user.id);
+  if (!chat || !mem) return res.status(404).json({ error: 'Chat not found' });
+  if (!canModerate(chat, mem)) return res.status(403).json({ error: 'Admins only' });
+  const title = cleanText(req.body.title, 64);
+  if (!title) return res.status(400).json({ error: 'Title is required' });
+  db.prepare('UPDATE chats SET title = ? WHERE id = ?').run(title, chatId);
+  emitChatUpdated(chatId);
+  res.json({ chat: chatPayload(chatId, req.user.id) });
+});
+
+app.delete('/api/chats/:id', requireAuth, (req, res) => {
+  const chatId = Number(req.params.id);
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
+  const mem = membership(chatId, req.user.id);
+  if (!chat || !mem) return res.status(404).json({ error: 'Chat not found' });
+  const members = chatMembers(chatId);
+
+  if (chat.type === 'dm' || mem.role === 'owner') {
+    for (const m of members) emitChatRemoved(chatId, m.id);
+    db.prepare('DELETE FROM chats WHERE id = ?').run(chatId);
+    return res.json({ ok: true });
+  }
+
+  db.prepare('DELETE FROM chat_members WHERE chat_id = ? AND user_id = ?').run(chatId, req.user.id);
+  emitChatRemoved(chatId, req.user.id);
+  systemMessage(chatId, req.user.display_name + ' left');
+  emitChatUpdated(chatId);
+  return res.json({ ok: true });
+});
+
+app.post('/api/chats/:id/members', requireAuth, (req, res) => {
+  const chatId = Number(req.params.id);
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
+  const mem = membership(chatId, req.user.id);
+  if (!chat || !mem) return res.status(404).json({ error: 'Chat not found' });
+  if (chat.type === 'dm') return res.status(400).json({ error: 'DM has two members' });
+  if (!canModerate(chat, mem)) return res.status(403).json({ error: 'Admins only' });
+
+  const username = cleanText(req.body.username, 24).toLowerCase().replace(/^@/, '');
+  const target = db.prepare('SELECT * FROM users WHERE username = ?').get(username);
+  if (!target) return res.status(404).json({ error: 'User not found' });
+  if (membership(chatId, target.id)) return res.status(409).json({ error: 'Already a member' });
+
+  db.prepare(
+    "INSERT INTO chat_members(chat_id,user_id,role,joined_at) VALUES(?,?,'member',?)"
+  ).run(chatId, target.id, now());
+  attachSocketsToChat(chatId, [target.id]);
+  io.to('user:' + target.id).emit('chat:new', chatPayload(chatId, target.id));
+  systemMessage(chatId, req.user.display_name + ' added ' + target.display_name);
+  emitChatUpdated(chatId);
+  res.json({ ok: true });
+});
+
+app.patch('/api/chats/:id/members/:uid', requireAuth, (req, res) => {
+  const chatId = Number(req.params.id);
+  const targetId = Number(req.params.uid);
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
+  const mem = membership(chatId, req.user.id);
+  if (!chat || !mem) return res.status(404).json({ error: 'Chat not found' });
+  if (mem.role !== 'owner') return res.status(403).json({ error: 'Owner only' });
+  if (targetId === req.user.id) return res.status(400).json({ error: 'Cannot change own role' });
+  const target = membership(chatId, targetId);
+  if (!target) return res.status(404).json({ error: 'Not a member' });
+  const role = req.body.role === 'admin' ? 'admin' : 'member';
+  db.prepare('UPDATE chat_members SET role = ? WHERE chat_id = ? AND user_id = ?').run(role, chatId, targetId);
+  emitChatUpdated(chatId);
+  res.json({ ok: true });
+});
+
+app.delete('/api/chats/:id/members/:uid', requireAuth, (req, res) => {
+  const chatId = Number(req.params.id);
+  const targetId = Number(req.params.uid);
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
+  const mem = membership(chatId, req.user.id);
+  if (!chat || !mem) return res.status(404).json({ error: 'Chat not found' });
+  if (chat.type === 'dm') return res.status(400).json({ error: 'Cannot remove DM member' });
+  if (targetId !== req.user.id && !canModerate(chat, mem)) {
+    return res.status(403).json({ error: 'Admins only' });
+  }
+  const target = membership(chatId, targetId);
+  if (!target) return res.status(404).json({ error: 'Not a member' });
+  if (target.role === 'owner') return res.status(400).json({ error: 'Owner cannot be removed' });
+
+  db.prepare('DELETE FROM chat_members WHERE chat_id = ? AND user_id = ?').run(chatId, targetId);
+  emitChatRemoved(chatId, targetId);
+  const targetUser = userById(targetId);
+  systemMessage(chatId, (targetUser ? targetUser.display_name : 'Member') + ' left');
+  emitChatUpdated(chatId);
+  res.json({ ok: true });
+});
+
+/* ---------------- messages ---------------- */
+app.get('/api/chats/:id/messages', requireAuth, (req, res) => {
+  const chatId = Number(req.params.id);
+  if (!membership(chatId, req.user.id)) return res.status(403).json({ error: 'Not a member' });
+  const limit = Math.min(Math.max(Number(req.query.limit) || 40, 1), 100);
+  const before = Number(req.query.before) || 0;
+  const params = [chatId, req.user.id];
+  let sql =
+    `SELECT * FROM messages WHERE chat_id = ? AND deleted_at IS NULL
+     AND id NOT IN (SELECT message_id FROM hidden_messages WHERE user_id = ?)`;
+  if (before > 0) {
+    sql += ' AND seq < ?';
+    params.push(before);
+  }
+  sql += ' ORDER BY seq DESC LIMIT ?';
+  params.push(limit);
+  const rows = db.prepare(sql).all(...params).reverse();
+  res.json({ messages: rows.map(serializeMessage), hasMore: rows.length === limit });
+});
+
+app.post('/api/chats/:id/messages', requireAuth, (req, res) => {
+  try {
+    const result = createMessage({
+      chatId: Number(req.params.id),
+      user: req.user,
+      type: req.body.type || 'text',
+      text: req.body.text,
+      mediaId: req.body.mediaId,
+      replyTo: req.body.replyTo,
+      clientId: cleanText(req.body.clientId, 64) || null,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message || 'Send failed' });
+  }
+});
+
+app.patch('/api/messages/:id', requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  const msg = db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
+  if (!msg || msg.deleted_at) return res.status(404).json({ error: 'Message not found' });
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(msg.chat_id);
+  const mem = membership(msg.chat_id, req.user.id);
+  if (!chat || !mem) return res.status(403).json({ error: 'Not a member' });
+  if (msg.sender_id !== req.user.id && !canModerate(chat, mem)) {
+    return res.status(403).json({ error: 'Cannot edit this message' });
+  }
+  if (!['text', 'image', 'video', 'file'].includes(msg.type)) {
+    return res.status(400).json({ error: 'This message cannot be edited' });
+  }
+  const text = cleanText(req.body.text, MAX_TEXT);
+  if (msg.type === 'text' && !text) return res.status(400).json({ error: 'Message is empty' });
+  db.prepare('UPDATE messages SET text = ?, edited_at = ? WHERE id = ?').run(text || null, now(), id);
+  const updated = serializeMessage(db.prepare('SELECT * FROM messages WHERE id = ?').get(id));
+  io.to('chat:' + msg.chat_id).emit('message:updated', { chatId: msg.chat_id, message: updated });
+  res.json({ message: updated });
+});
+
+app.delete('/api/messages/:id', requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  const msg = db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
+  if (!msg || msg.deleted_at) return res.status(404).json({ error: 'Message not found' });
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(msg.chat_id);
+  const mem = membership(msg.chat_id, req.user.id);
+  if (!chat || !mem) return res.status(403).json({ error: 'Not a member' });
+
+  if (req.query.scope === 'me') {
+    db.prepare('INSERT OR IGNORE INTO hidden_messages(user_id,message_id) VALUES(?,?)').run(req.user.id, id);
+    return res.json({ ok: true, scope: 'me' });
+  }
+  if (msg.sender_id !== req.user.id && !canModerate(chat, mem)) {
+    return res.status(403).json({ error: 'Cannot delete this message' });
+  }
+  db.prepare('UPDATE messages SET deleted_at = ?, text = NULL, media_id = NULL WHERE id = ?').run(now(), id);
+  db.prepare('DELETE FROM reactions WHERE message_id = ?').run(id);
+  db.prepare('DELETE FROM pins WHERE message_id = ?').run(id);
+  io.to('chat:' + msg.chat_id).emit('message:deleted', { chatId: msg.chat_id, messageId: id });
+  res.json({ ok: true, scope: 'all' });
+});
+
+app.post('/api/messages/:id/react', requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  const msg = db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
+  if (!msg || msg.deleted_at) return res.status(404).json({ error: 'Message not found' });
+  if (!membership(msg.chat_id, req.user.id)) return res.status(403).json({ error: 'Not a member' });
+  const emoji = cleanText(req.body.emoji, 8);
+  if (!emoji) return res.status(400).json({ error: 'Emoji required' });
+  const exists = db
+    .prepare('SELECT 1 FROM reactions WHERE message_id = ? AND user_id = ? AND emoji = ?')
+    .get(id, req.user.id, emoji);
+  if (exists) {
+    db.prepare('DELETE FROM reactions WHERE message_id = ? AND user_id = ? AND emoji = ?').run(id, req.user.id, emoji);
+  } else {
+    db.prepare('INSERT INTO reactions(message_id,user_id,emoji,created_at) VALUES(?,?,?,?)').run(id, req.user.id, emoji, now());
+  }
+  const updated = serializeMessage(db.prepare('SELECT * FROM messages WHERE id = ?').get(id));
+  io.to('chat:' + msg.chat_id).emit('message:updated', { chatId: msg.chat_id, message: updated });
+  res.json({ message: updated });
+});
+
+app.post('/api/messages/:id/pin', requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  const msg = db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
+  if (!msg || msg.deleted_at) return res.status(404).json({ error: 'Message not found' });
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(msg.chat_id);
+  const mem = membership(msg.chat_id, req.user.id);
+  if (!chat || !mem) return res.status(403).json({ error: 'Not a member' });
+  if (chat.type !== 'dm' && !canModerate(chat, mem)) {
+    return res.status(403).json({ error: 'Admins only' });
+  }
+  const pinned = db.prepare('SELECT 1 FROM pins WHERE message_id = ?').get(id);
+  if (pinned) db.prepare('DELETE FROM pins WHERE message_id = ?').run(id);
+  else db.prepare('INSERT INTO pins(chat_id,message_id,pinned_by,pinned_at) VALUES(?,?,?,?)').run(msg.chat_id, id, req.user.id, now());
+
+  const pins = db
+    .prepare('SELECT message_id FROM pins WHERE chat_id = ? ORDER BY pinned_at DESC LIMIT 50')
+    .all(msg.chat_id)
+    .map((p) => db.prepare('SELECT * FROM messages WHERE id = ?').get(p.message_id))
+    .filter(Boolean)
+    .map(serializeMessage);
+  io.to('chat:' + msg.chat_id).emit('pins:updated', { chatId: msg.chat_id, pins });
+  res.json({ pins });
+});
+
+app.post('/api/messages/:id/forward', requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  const msg = db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
+  if (!msg || msg.deleted_at) return res.status(404).json({ error: 'Message not found' });
+  if (!membership(msg.chat_id, req.user.id)) return res.status(403).json({ error: 'Not a member' });
+  try {
+    const result = createMessage({
+      chatId: Number(req.body.chatId),
+      user: req.user,
+      type: msg.type === 'system' ? 'text' : msg.type,
+      text: msg.text,
+      mediaId: msg.media_id,
+      replyTo: null,
+      forwardedFrom: msg.sender_id,
+      clientId: crypto.randomUUID(),
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message || 'Forward failed' });
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* Socket.IO                                                           */
+/* ------------------------------------------------------------------ */
+const server = http.createServer(app);
+const io = new Server(server, {
+  transports: ['websocket', 'polling'],
+  maxHttpBufferSize: 2 * 1024 * 1024,
+  pingInterval: 20000,
+  pingTimeout: 30000,
+});
+
+io.use((socket, next) => {
+  try {
+    const token = socket.handshake.auth && socket.handshake.auth.token;
+    const user = userByToken(token);
+    if (!user) return next(new Error('unauthorized'));
+    socket.data.user = user;
+    return next();
+  } catch (err) {
+    return next(new Error('unauthorized'));
+  }
+});
+
+const callTimers = new Map();
+
+function callPayload(id) {
+  const call = db.prepare('SELECT * FROM calls WHERE id = ?').get(id);
+  if (!call) return null;
+  return {
+    id: call.id,
+    chatId: call.chat_id,
+    kind: call.kind,
+    status: call.status,
+    caller: publicUser(userById(call.caller_id)),
+    callee: publicUser(userById(call.callee_id)),
+    createdAt: call.created_at,
+    startedAt: call.started_at,
+  };
+}
+
+function emitCall(id, event, extra) {
+  const call = callPayload(id);
+  if (!call) return;
+  for (const uid of [call.caller.id, call.callee.id]) {
+    io.to('user:' + uid).emit(event, Object.assign({ call }, extra || {}));
+  }
+}
+
+function endCall(id, reason, status) {
+  const call = db.prepare('SELECT * FROM calls WHERE id = ?').get(id);
+  if (!call) return;
+  if (call.status === 'ended' || call.status === 'declined' || call.status === 'missed') return;
+  db.prepare('UPDATE calls SET status = ?, ended_at = ? WHERE id = ?').run(
+    status || 'ended', now(), id
+  );
+  const timer = callTimers.get(id);
+  if (timer) {
+    clearTimeout(timer);
+    callTimers.delete(id);
+  }
+  emitCall(id, 'call:ended', { reason });
+}
+
+io.on('connection', (socket) => {
+  const user = socket.data.user;
+  const uid = user.id;
+
+  setOnline(uid, socket.id, true);
+  socket.join('user:' + uid);
+  const chatIds = db
+    .prepare('SELECT chat_id FROM chat_members WHERE user_id = ?')
+    .all(uid)
+    .map((r) => r.chat_id);
+  for (const chatId of chatIds) socket.join('chat:' + chatId);
+
+  db.prepare('UPDATE users SET last_seen = ? WHERE id = ?').run(now(), uid);
+  for (const chatId of chatIds) {
+    socket.to('chat:' + chatId).emit('presence', { userId: uid, online: true, lastSeen: now() });
+  }
+
+  socket.on('chat:subscribe', (payload) => {
+    const chatId = Number(payload && payload.chatId);
+    if (membership(chatId, uid)) socket.join('chat:' + chatId);
+  });
+
+  socket.on('message:send', (payload, ack) => {
+    try {
+      const result = createMessage({
+        chatId: Number(payload && payload.chatId),
+        user,
+        type: (payload && payload.type) || 'text',
+        text: payload && payload.text,
+        mediaId: payload && payload.mediaId,
+        replyTo: payload && payload.replyTo,
+        clientId: cleanText(payload && payload.clientId, 64) || null,
+      });
+      if (typeof ack === 'function') ack({ ok: true, message: result.message });
+    } catch (err) {
+      if (typeof ack === 'function') ack({ ok: false, error: err.message || 'Send failed' });
+    }
+  });
+
+  socket.on('typing', (payload) => {
+    const chatId = Number(payload && payload.chatId);
+    if (!membership(chatId, uid)) return;
+    socket.to('chat:' + chatId).emit('typing', {
+      chatId,
+      user: { id: uid, displayName: user.display_name, color: user.color },
+      expiresAt: now() + 4000,
+    });
+  });
+
+  socket.on('read', (payload) => {
+    const chatId = Number(payload && payload.chatId);
+    const mem = membership(chatId, uid);
+    if (!mem) return;
+    const chat = db.prepare('SELECT last_seq FROM chats WHERE id = ?').get(chatId);
+    if (!chat) return;
+    const seq = Math.min(Number(payload && payload.seq) || 0, chat.last_seq);
+    if (seq <= mem.last_read_seq) return;
+    db.prepare(
+      'UPDATE chat_members SET last_read_seq = ?, last_delivered_seq = MAX(last_delivered_seq, ?) WHERE chat_id = ? AND user_id = ?'
+    ).run(seq, seq, chatId, uid);
+    io.to('chat:' + chatId).emit('read', { chatId, userId: uid, seq });
+  });
+
+  /* ---------------- calls ---------------- */
+  socket.on('call:start', (payload, ack) => {
+    const fail = (msg) => { if (typeof ack === 'function') ack({ ok: false, error: msg }); };
+    try {
+      const chatId = Number(payload && payload.chatId);
+      const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
+      if (!chat || chat.type !== 'dm') return fail('Calls are only available in direct chats');
+      if (!membership(chatId, uid)) return fail('Not a member');
+      const other = db
+        .prepare('SELECT user_id FROM chat_members WHERE chat_id = ? AND user_id <> ?')
+        .get(chatId, uid);
+      if (!other) return fail('No peer');
+      if (!isOnline(other.user_id)) return fail('User is offline');
+      const busy = db
+        .prepare("SELECT id FROM calls WHERE status IN ('ringing','active') AND (caller_id = ? OR callee_id = ? OR caller_id = ? OR callee_id = ?)")
+        .get(uid, uid, other.user_id, other.user_id);
+      if (busy) return fail('Busy');
+
+      const id = crypto.randomUUID();
+      db.prepare(
+        "INSERT INTO calls(id,chat_id,caller_id,callee_id,kind,status,created_at) VALUES(?,?,?,?,?,'ringing',?)"
+      ).run(id, chatId, uid, other.user_id, payload.kind === 'video' ? 'video' : 'audio', now());
+
+      const call = callPayload(id);
+      io.to('user:' + uid).emit('call:ringing', { call });
+      io.to('user:' + other.user_id).emit('call:incoming', { call });
+
+      const timer = setTimeout(() => {
+        callTimers.delete(id);
+        const cur = db.prepare('SELECT status FROM calls WHERE id = ?').get(id);
+        if (cur && cur.status === 'ringing') endCall(id, 'missed', 'missed');
+      }, 35000);
+      callTimers.set(id, timer);
+      if (typeof ack === 'function') ack({ ok: true, call });
+    } catch (err) {
+      console.error('[call:start]', err);
+      fail('Call failed');
+    }
+  });
+
+  socket.on('call:accept', (payload, ack) => {
+    const id = payload && payload.callId;
+    const call = db.prepare('SELECT * FROM calls WHERE id = ?').get(id);
+    if (!call || call.callee_id !== uid || call.status !== 'ringing') {
+      if (typeof ack === 'function') ack({ ok: false });
+      return;
+    }
+    db.prepare("UPDATE calls SET status = 'active', started_at = ? WHERE id = ?").run(now(), id);
+    const timer = callTimers.get(id);
+    if (timer) { clearTimeout(timer); callTimers.delete(id); }
+    emitCall(id, 'call:accepted');
+    if (typeof ack === 'function') ack({ ok: true, call: callPayload(id) });
+  });
+
+  socket.on('call:decline', (payload) => {
+    const id = payload && payload.callId;
+    const call = db.prepare('SELECT * FROM calls WHERE id = ?').get(id);
+    if (!call || call.callee_id !== uid || call.status !== 'ringing') return;
+    db.prepare("UPDATE calls SET status = 'declined', ended_at = ? WHERE id = ?").run(now(), id);
+    const timer = callTimers.get(id);
+    if (timer) { clearTimeout(timer); callTimers.delete(id); }
+    emitCall(id, 'call:ended', { reason: 'declined' });
+  });
+
+  socket.on('call:end', (payload) => {
+    const id = payload && payload.callId;
+    const call = db.prepare('SELECT * FROM calls WHERE id = ?').get(id);
+    if (!call) return;
+    if (call.caller_id !== uid && call.callee_id !== uid) return;
+    endCall(id, 'ended', 'ended');
+  });
+
+  socket.on('rtc:signal', (payload) => {
+    const callId = payload && payload.callId;
+    const call = db.prepare('SELECT * FROM calls WHERE id = ?').get(callId);
+    if (!call || !['ringing', 'active'].includes(call.status)) return;
+    if (call.caller_id !== uid && call.callee_id !== uid) return;
+    const other = call.caller_id === uid ? call.callee_id : call.caller_id;
+    io.to('user:' + other).emit('rtc:signal', {
+      callId,
+      fromUserId: uid,
+      data: payload.data,
+    });
+  });
+
+  socket.on('disconnect', () => {
+    setOnline(uid, socket.id, false);
+    if (!isOnline(uid)) {
+      const t = now();
+      db.prepare('UPDATE users SET last_seen = ? WHERE id = ?').run(t, uid);
+      for (const chatId of chatIds) {
+        io.to('chat:' + chatId).emit('presence', { userId: uid, online: false, lastSeen: t });
+      }
+      const active = db
+        .prepare("SELECT id FROM calls WHERE status IN ('ringing','active') AND (caller_id = ? OR callee_id = ?)")
+        .all(uid, uid);
+      for (const call of active) endCall(call.id, 'disconnected', 'ended');
+    }
+  });
+});
+
+/* static frontend last */
+app.use(express.static(path.join(__dirname, 'public'), { index: 'index.html', maxAge: 0 }));
+
+app.use((err, _req, res, _next) => {
+  console.error('[http]', err);
+  if (res.headersSent) return;
+  res.status(err.status || 500).json({ error: err.status ? err.message : 'Server error' });
+});
+
+server.on('error', (err) => {
+  console.error('[server]', err);
+  process.exit(1);
+});
 
 server.listen(PORT, HOST, () => {
   console.log('[nest] listening on http://' + HOST + ':' + PORT);
-  console.log('[nest] using built-in room code (override with ROOM_SECRET)');
+  console.log('[nest] data: ' + DATA_DIR);
 });

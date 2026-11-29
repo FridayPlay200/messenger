@@ -1,14 +1,14 @@
 {
-  "name": "nest-voice-chat",
-  "version": "1.0.0",
+  "name": "nest-messenger",
+  "version": "2.0.0",
   "private": true,
-  "description": "Ultra-light self-hosted voice + text room for a handful of friends",
+  "description": "Self-hosted mobile messenger: accounts, DMs, groups, channels, media, voice messages and 1:1 calls",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=23.4.0"
   },
   "dependencies": {
     "express": "^4.19.2",
