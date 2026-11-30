@@ -3,8 +3,17 @@
 
   const $ = (id) => document.getElementById(id);
   const EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🔥', '🎉', '👀'];
-  const IMAGE_LIMIT = 10 * 1024 * 1024;
-  const FILE_LIMIT = 25 * 1024 * 1024;
+  /* Mirrors LIMITS in server.js. A mismatch here means the client silently refuses a file
+     the server would happily take, which is exactly how "video notes don't send" starts. */
+  const LIMITS = {
+    image: 25 * 1024 * 1024,
+    video: 50 * 1024 * 1024,
+    video_note: 50 * 1024 * 1024,
+    voice: 25 * 1024 * 1024,
+    audio: 25 * 1024 * 1024,
+    file: 50 * 1024 * 1024,
+    sticker: 8 * 1024 * 1024,
+  };
 
   const S = {
     token: '',
@@ -476,7 +485,16 @@
     try {
       const res = await fetchWithTimeout('/api/config', {}, 4000);
       if (!res.ok) return;
-      S.config = Object.assign(S.config || {}, await res.json());
+      const cfg = await res.json();
+      S.config = Object.assign(S.config || {}, cfg);
+      /* Adopt the server's limits so the client never refuses a file the server accepts.
+         The local defaults below are only the fallback for an older server. */
+      if (cfg.limits && typeof cfg.limits === 'object') {
+        for (const key of Object.keys(cfg.limits)) {
+          const value = Number(cfg.limits[key]);
+          if (Number.isFinite(value) && value > 0) LIMITS[key] = value;
+        }
+      }
     } catch (e) { /* offline or old server */ }
   }
 
@@ -856,6 +874,19 @@
     bar.onclick = openPinnedModal;
   }
 
+  /* Skeleton rows drawn while the history is on the wire. Without them the panel is simply
+     blank, which reads as "the app is broken" on a slow link rather than "it is loading". */
+  function showMessageSkeleton() {
+    const inner = $('messagesInner');
+    inner.innerHTML = '';
+    for (let i = 0; i < 6; i += 1) {
+      const row = document.createElement('div');
+      row.className = 'msg skeleton ' + (i % 2 ? 'out' : 'in');
+      row.innerHTML = '<div class="bubble"><span class="sk-line"></span><span class="sk-line short"></span></div>';
+      inner.appendChild(row);
+    }
+  }
+
   async function openChat(id) {
     S.activeId = id;
     S.reply = null;
@@ -870,15 +901,29 @@
     renderChatHeader();
     renderPinned();
 
+    /* Cached history first: switching chats between sessions is instant, and the network
+       refresh below only has to reconcile what changed. */
+    const cached = S.messages.get(id);
+    if (cached && cached.length) {
+      renderMessages();
+      scrollBottom(false);
+    } else {
+      showMessageSkeleton();
+    }
+
     try {
-      const data = await api('/api/chats/' + id);
+      /* Header and history are independent requests, so they travel together. One after the
+         other they cost two round trips on a mobile link, which is most of the visible wait
+         before the first message appears. */
+      const [data, hist] = await Promise.all([
+        api('/api/chats/' + id),
+        api('/api/chats/' + id + '/messages?limit=50'),
+      ]);
       if (S.activeId !== id) return;
       S.chats.set(id, data.chat);
       S.pinned = data.pins || [];
       renderChatHeader();
       renderPinned();
-      const hist = await api('/api/chats/' + id + '/messages?limit=50');
-      if (S.activeId !== id) return;
       S.messages.set(id, hist.messages);
       S.hasMore.set(id, !!hist.hasMore);
       renderMessages();
@@ -888,6 +933,9 @@
       markRead();
       renderChatList();
     } catch (err) {
+      /* The skeleton must not stay forever: an offline chat opens to an empty pane with the
+         error toast, which is honest, instead of pulsing bars that never resolve. */
+      if (S.activeId === id && !(S.messages.get(id) || []).length) renderMessages();
       toast(err.message);
     }
   }
@@ -921,14 +969,15 @@
     const id = S.activeId;
     if (!id) return;
     try {
-      const data = await api('/api/chats/' + id);
+      const [data, hist] = await Promise.all([
+        api('/api/chats/' + id),
+        api('/api/chats/' + id + '/messages?limit=50'),
+      ]);
       if (S.activeId !== id) return;
       S.chats.set(id, data.chat);
       S.pinned = data.pins || [];
       renderChatHeader();
       renderPinned();
-      const hist = await api('/api/chats/' + id + '/messages?limit=50');
-      if (S.activeId !== id) return;
       S.messages.set(id, hist.messages);
       S.hasMore.set(id, !!hist.hasMore);
       renderMessages();
@@ -1066,13 +1115,21 @@
         wrap.classList.add('sticker-wrap');
         wrap.appendChild(st);
       } else if (m.media.kind === 'voice') {
-        wrap.appendChild(buildAudioPlayer(url, m.media, { voice: true }));
+        wrap.appendChild(buildAudioPlayer(url, m.media, {
+          voice: true,
+          title: m.sender ? 'Voice message · ' + m.sender.displayName : 'Voice message',
+          artist: (S.chats.get(m.chatId) || {}).title || 'Nest',
+        }));
       } else if (m.media.kind === 'audio' || /^audio\//.test(m.media.mime || '')) {
         const title = document.createElement('div');
         title.className = 'audio-title';
         title.textContent = m.media.name || 'Audio';
         wrap.appendChild(title);
-        wrap.appendChild(buildAudioPlayer(url, m.media, { audio: true }));
+        wrap.appendChild(buildAudioPlayer(url, m.media, {
+          audio: true,
+          title: m.media.name || 'Audio',
+          artist: m.sender ? m.sender.displayName : 'Nest',
+        }));
       } else {
         wrap.appendChild(buildFileCard(m));
       }
@@ -1349,6 +1406,67 @@
     return Number.isFinite(n) && n > 0 ? n : 0;
   }
 
+  /* ------------------------------------------------------------------ */
+  /* background audio: Media Session + screen wake lock                   */
+  /* ------------------------------------------------------------------ */
+  /* A voice message that keeps playing with the phone locked is the whole
+     point of Media Session: the OS draws the notification/lock-screen card
+     from this metadata and routes its buttons back to the element. */
+  function setMediaSession(audio, meta) {
+    if (!('mediaSession' in navigator) || !window.MediaMetadata) return;
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: meta.title || 'Nest',
+        artist: meta.artist || '',
+        album: 'Nest',
+        artwork: meta.artwork || [],
+      });
+      navigator.mediaSession.setActionHandler('play', () => { audio.play().catch(() => {}); });
+      navigator.mediaSession.setActionHandler('pause', () => audio.pause());
+      if (typeof meta.onSeek === 'function') {
+        navigator.mediaSession.setActionHandler('seekto', (d) => {
+          if (typeof d.seekTime === 'number') meta.onSeek(d.seekTime);
+        });
+        navigator.mediaSession.setActionHandler('seekbackward', () => {
+          meta.onSeek(Math.max(0, audio.currentTime - 10));
+        });
+        navigator.mediaSession.setActionHandler('seekforward', () => {
+          meta.onSeek(Math.min(audio.duration || 1e9, audio.currentTime + 10));
+        });
+      }
+      navigator.mediaSession.playbackState = audio.paused ? 'paused' : 'playing';
+    } catch (e) { /* unsupported action names throw on older browsers */ }
+  }
+
+  /* The screen must not sleep during a call or a long voice note: the OS would suspend
+     the tab and drop the WebRTC connection or the playback stream. */
+  const wake = { lock: null, want: false };
+
+  async function acquireWakeLock() {
+    wake.want = true;
+    if (!('wakeLock' in navigator) || wake.lock) return;
+    try {
+      wake.lock = await navigator.wakeLock.request('screen');
+      wake.lock.addEventListener('release', () => { wake.lock = null; });
+    } catch (e) {
+      wake.lock = null;
+    }
+  }
+
+  function releaseWakeLock() {
+    wake.want = false;
+    if (wake.lock) {
+      try { wake.lock.release(); } catch (e) { /* ignore */ }
+      wake.lock = null;
+    }
+  }
+
+  /* A wake lock is dropped automatically when the page is hidden, so it has to be
+     re-requested on return — but only if something still needs it. */
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && wake.want) acquireWakeLock();
+  });
+
   function buildAudioPlayer(url, media, opts) {
     opts = opts || {};
     const wrap = document.createElement('div');
@@ -1418,10 +1536,26 @@
     audio.addEventListener('play', () => {
       btn.innerHTML = icon('pause');
       btn.title = 'Pause';
+      setMediaSession(audio, {
+        title: opts.title || 'Voice message',
+        artist: opts.artist || 'Nest',
+        artwork: opts.artwork || [],
+        onSeek: (t) => { try { audio.currentTime = t; } catch (e) { /* ignore */ } },
+      });
     });
     audio.addEventListener('pause', () => {
       btn.innerHTML = icon('play');
       btn.title = 'Play';
+      if ('mediaSession' in navigator && navigator.mediaSession.playbackState === 'playing') {
+        navigator.mediaSession.playbackState = 'paused';
+      }
+    });
+    audio.addEventListener('ended', () => {
+      if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'none';
+    });
+    audio.addEventListener('error', () => {
+      btn.innerHTML = icon('play');
+      time.textContent = 'error';
     });
     audio.addEventListener('loadedmetadata', () => {
       duration = finiteDuration(audio.duration) || duration;
@@ -1927,6 +2061,16 @@
     openModal(card, true);
   }
 
+  function downloadMedia(url, name) {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name || 'file';
+    a.rel = 'noopener';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
   function openLightbox(url) {
     const lb = $('lightbox');
     $('lightboxImg').src = url;
@@ -1997,7 +2141,7 @@
         toast('Choose a video for a video message');
         continue;
       }
-      const limit = kind === 'file' ? FILE_LIMIT : IMAGE_LIMIT;
+      const limit = LIMITS[kind] || LIMITS.file;
       if (file.size > limit) {
         toast((file.name || 'File') + ' is too large (max ' + fmtSize(limit) + ')');
         continue;
@@ -2124,7 +2268,9 @@
     setTimeout(() => caption.focus(), 80);
   }
 
-  async function uploadMedia(blob, kind, name, extra) {
+  async function uploadMedia(blob, kind, name, extra, chatId) {
+    const target = chatId || S.activeId;
+    if (!target) throw new Error('Open a chat first');
     const params = new URLSearchParams({ kind, name: name || 'file' });
     if (extra) {
       if (extra.duration) params.set('duration', String(extra.duration));
@@ -2132,7 +2278,7 @@
       if (extra.height) params.set('height', String(extra.height));
       if (extra.waveform && extra.waveform.length) params.set('waveform', extra.waveform.join(','));
     }
-    const res = await fetch('/api/chats/' + S.activeId + '/upload?' + params.toString(), {
+    const res = await fetch('/api/chats/' + target + '/upload?' + params.toString(), {
       method: 'POST',
       headers: {
         Authorization: 'Bearer ' + S.token,
@@ -2140,8 +2286,15 @@
       },
       body: blob,
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || 'Upload failed');
+    let data = {};
+    try { data = await res.json(); } catch (e) { data = {}; }
+    if (!res.ok) {
+      /* 413 means the server limit is lower than the client's copy of it; 401 means the
+         session died mid-upload. Both deserve a real message, not "Upload failed". */
+      if (res.status === 413) throw new Error('File too large for this server');
+      if (res.status === 415) throw new Error(data.error || 'Unsupported media format');
+      throw new Error(data.error || 'Upload failed (' + res.status + ')');
+    }
     return data.media;
   }
 
@@ -2160,10 +2313,11 @@
     return data.media;
   }
 
-  async function sendMediaMessage(media, type, text, replyTo) {
-    const chatId = S.activeId;
+  async function sendMediaMessage(media, type, text, replyTo, chatId) {
+    const target = chatId || S.activeId;
+    if (!target) throw new Error('Open a chat first');
     const payload = {
-      chatId,
+      chatId: target,
       type,
       text: text || null,
       mediaId: media.id,
@@ -2178,11 +2332,48 @@
         });
       });
     }
-    const res = await api('/api/chats/' + chatId + '/messages', {
+    const res = await api('/api/chats/' + target + '/messages', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
     return res.message;
+  }
+
+  /* Send a recorded blob straight to the chat. Voice notes and video notes never go through
+     the attachment preview: Telegram-like behaviour is "release → it is in the chat", and
+     the preview card was the place where slow mobile uploads looked like a failure. */
+  async function sendRecordedBlob(blob, kind, name, extra) {
+    const chatId = S.activeId;
+    if (!chatId) return toast('Open a chat first');
+    const label = kind === 'video_note' ? 'Video message' : kind === 'voice' ? 'Voice message' : 'File';
+    const pendingRow = showOutgoingPlaceholder(label);
+    S.uploading += 1;
+    try {
+      const media = await uploadMedia(blob, kind, name, extra);
+      await sendMediaMessage(media, kind === 'voice' ? 'voice' : kind === 'video_note' ? 'video_note' : kind, '', null, chatId);
+    } catch (err) {
+      toast(label + ': ' + (err.message || 'upload failed'));
+    } finally {
+      S.uploading -= 1;
+      removeOutgoingPlaceholder(pendingRow);
+    }
+  }
+
+  /* A tiny "Uploading…" bubble so a slow 3G upload is visibly in progress instead of looking
+     like the message vanished. It is removed as soon as the real message arrives. */
+  function showOutgoingPlaceholder(label) {
+    const inner = $('messagesInner');
+    if (!inner) return null;
+    const row = document.createElement('div');
+    row.className = 'msg out pending-upload';
+    row.innerHTML = '<div class="bubble"><span class="spin"></span> Uploading ' +
+      esc(label.toLowerCase()) + '…</div>';
+    inner.appendChild(row);
+    $('messages').scrollTop = $('messages').scrollHeight;
+    return row;
+  }
+  function removeOutgoingPlaceholder(row) {
+    if (row && row.parentNode) row.parentNode.removeChild(row);
   }
 
   async function sendPending() {
@@ -2194,6 +2385,7 @@
     S.pending = [];
     closeModal();
     clearComposerContext();
+    const chatId = S.activeId;
 
     S.uploading += items.length;
     for (let i = 0; i < items.length; i += 1) {
@@ -2226,7 +2418,7 @@
         }
         if (kind === 'audio') type = 'audio';
         const media = await uploadMedia(blob, kind, name, extra);
-        await sendMediaMessage(media, type, i === 0 ? caption : '', i === 0 && reply ? reply.id : null);
+        await sendMediaMessage(media, type, i === 0 ? caption : '', i === 0 && reply ? reply.id : null, chatId);
       } catch (err) {
         toast((item.name || 'File') + ': ' + (err.message || 'Upload failed'));
       } finally {
@@ -2505,7 +2697,7 @@
   /* unified record engine: voice or video note from one button          */
   /* ------------------------------------------------------------------ */
   const REC_MAX_VOICE = 300;
-  const REC_MAX_VIDEO = 60;
+  const REC_MAX_VIDEO = 90;
 
   function recActive() {
     return !!(S.rec && S.rec.active);
@@ -2533,11 +2725,49 @@
   function paintRecTimer() {
     const rec = S.rec;
     if (!rec) return;
-    const sec = Math.floor((Date.now() - rec.start) / 1000);
-    const el = $('recTime');
-    if (el) el.textContent = fmtDur(sec);
+    const elapsed = (Date.now() - rec.start) / 1000;
     const max = rec.mode === 'video' ? REC_MAX_VIDEO : REC_MAX_VOICE;
-    if (sec >= max) finishRecord(true);
+    const el = $('recTime');
+    if (el) {
+      /* Video counts down (what the user cares about), voice counts up. */
+      el.textContent = rec.mode === 'video'
+        ? fmtDur(Math.max(0, Math.ceil(max - elapsed)))
+        : fmtDur(Math.floor(elapsed));
+      el.classList.toggle('warn', rec.mode === 'video' && elapsed > max - 30);
+      el.classList.toggle('danger', rec.mode === 'video' && elapsed > max - 12);
+    }
+    paintRecProgress(rec, elapsed, max);
+    if (elapsed >= max) {
+      if (rec.mode === 'video') autoStopVideoNote();
+      else finishRecord(true);
+    }
+  }
+
+  /* The ring is drawn with stroke-dashoffset so it animates on the compositor instead of
+     repainting the canvas every frame. */
+  function paintRecProgress(rec, elapsed, max) {
+    const ring = $('recRing');
+    if (!ring) return;
+    const circle = ring.querySelector('circle.progress');
+    if (!circle) return;
+    const ratio = Math.max(0, Math.min(1, elapsed / max));
+    const circumference = 2 * Math.PI * 26;
+    circle.style.strokeDasharray = String(circumference);
+    circle.style.strokeDashoffset = String(circumference * (1 - ratio));
+    /* Three stages, not two: green while there is time, amber as a warning, red when the
+       clip is about to close itself. */
+    ring.classList.toggle('warn', rec.mode === 'video' && ratio > 0.62);
+    ring.classList.toggle('danger', rec.mode === 'video' && ratio > 0.86);
+  }
+
+  /* At the hard limit the clip stops by itself and goes to review — matching Telegram, where
+     the circle completes and you get one last chance to look at what you recorded. */
+  function autoStopVideoNote() {
+    const rec = S.rec;
+    if (!rec || rec.autoStopped) return;
+    rec.autoStopped = true;
+    if (navigator.vibrate) { try { navigator.vibrate([40, 60, 40]); } catch (e) { /* ignore */ } }
+    finishRecord(true);
   }
 
   /* Build the analyser used for the live waveform in voice mode and the level ring in
@@ -2596,9 +2826,16 @@
     $('recWave').hidden = mode === 'video';
     $('recFlip').hidden = mode !== 'video' || !isMobile();
     $('recLock').hidden = true;
-    $('recTime').textContent = '0:00';
+    $('recTime').textContent = mode === 'video' ? fmtDur(REC_MAX_VIDEO) : '0:00';
+    $('recTime').classList.remove('warn');
     $('recCancel').hidden = false;
     $('recSend').hidden = false;
+    const ring = $('recRing');
+    if (ring) {
+      ring.classList.remove('warn');
+      const circle = ring.querySelector('circle.progress');
+      if (circle) circle.style.strokeDashoffset = '163.4';
+    }
   }
 
   function hideRecBar() {
@@ -2810,19 +3047,83 @@
       if (mode === 'video') {
         if (blob.size < 2000) return toast('Video message too short');
         const ext = type.indexOf('mp4') >= 0 ? 'mp4' : 'webm';
-        addPendingBlob(blob, 'video_note', 'video-message.' + ext, {
+        openVideoReview(blob, {
           duration: dur,
           width: side || settings.width || 480,
           height: side || settings.height || 480,
+          ext,
         });
       } else {
         if (blob.size < 1200) return toast('Recording too short');
         const ext = type.indexOf('ogg') >= 0 ? 'ogg' : type.indexOf('mp4') >= 0 ? 'm4a' : 'webm';
         const waveform = resample(S.recWaveform, 48).map((v) => Math.max(4, Math.min(100, Math.round(v))));
-        addPendingBlob(blob, 'voice', 'voice.' + ext, { duration: dur, waveform });
+        /* Voice sends immediately: there is nothing to review that the waveform in the chat
+           does not already show. Only the video note gets a review screen, because its
+           framing is worth one look before it is permanent. */
+        sendRecordedBlob(blob, 'voice', 'voice.' + ext, { duration: dur, waveform });
       }
     };
     try { recorder.stop(); } catch (e) { /* already stopped */ }
+  }
+
+  function openVideoReview(blob, meta) {
+    const url = URL.createObjectURL(blob);
+    const card = document.createElement('div');
+    card.className = 'vn-review';
+
+    const stage = document.createElement('div');
+    stage.className = 'vn-review-stage';
+    const video = document.createElement('video');
+    video.src = url;
+    video.className = 'vn-review-video';
+    video.playsInline = true;
+    video.loop = true;
+    video.autoplay = true;
+    video.muted = false;
+    stage.appendChild(video);
+
+    const bar = document.createElement('div');
+    bar.className = 'vn-review-bar';
+    const timer = document.createElement('span');
+    timer.className = 'vn-review-time';
+    timer.textContent = fmtDur(meta.duration);
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'btn danger';
+    del.textContent = 'Delete';
+    const send = document.createElement('button');
+    send.type = 'button';
+    send.className = 'btn primary';
+    send.textContent = 'Send';
+    bar.appendChild(timer);
+    bar.appendChild(del);
+    bar.appendChild(send);
+
+    card.appendChild(stage);
+    card.appendChild(bar);
+    openModal(card, true);
+
+    let done = false;
+    const finish = (sendIt) => {
+      if (done) return;
+      done = true;
+      try { video.pause(); } catch (e) { /* ignore */ }
+      closeModal();
+      URL.revokeObjectURL(url);
+      if (!sendIt) return toast('Video message deleted');
+      sendRecordedBlob(blob, 'video_note', 'video-message.' + (meta.ext || 'webm'), {
+        duration: meta.duration,
+        width: meta.width,
+        height: meta.height,
+      });
+    };
+    del.addEventListener('click', () => finish(false));
+    send.addEventListener('click', () => finish(true));
+    card.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') finish(false);
+      if (e.key === 'Enter') finish(true);
+    });
+    setTimeout(() => send.focus(), 60);
   }
 
   function setRecLocked(on) {
@@ -3390,27 +3691,638 @@
       const pack = S.stickerPacks.find((p) => p.id === S.activePack);
       if (!pack) return toast('Create a pack first');
       if (pack.builtin) return toast('Create your own pack to add stickers');
-      const input = document.createElement('input');
-      input.type = 'file';
-      input.accept = 'image/png,image/webp,image/gif,image/jpeg';
-      input.addEventListener('change', async () => {
-        const file = input.files && input.files[0];
-        if (!file) return;
-        try {
-          const media = await uploadSticker(file);
-          await api('/api/stickers/packs/' + pack.id + '/stickers', {
-            method: 'POST',
-            body: JSON.stringify({ mediaId: media.id, emoji: '🙂' }),
-          });
-          await loadStickerPacks(true);
-          renderStickerGrid();
-          toast('Sticker added');
-        } catch (err) { toast(err.message); }
-      });
-      input.click();
+      /* The picker sits above the modal layer, so it has to go before the studio opens or
+         the studio is visible but untouchable. */
+      closePicker();
+      startStickerAdd(pack);
     });
 
     loadEmojiRecent();
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Sticker Studio                                                      */
+  /* ------------------------------------------------------------------ */
+  /* Canvas editor: fit/crop to 512×512, freehand brush, eraser, magic-wand
+     background removal, draggable text and emoji overlays with an optional
+     white contour. Animated sources (GIF, animated WebP, APNG) are never
+     flattened — the browser would decode one frame and destroy the animation,
+     so those are uploaded byte-for-byte after a confirmation. */
+
+  const STICKER_SIZE = 512;
+
+  function isAnimatedBytes(buf, mime) {
+    const b = new Uint8Array(buf);
+    const type = String(mime || '').toLowerCase();
+    if (type === 'image/gif') {
+      let frames = 0;
+      for (let i = 0; i + 2 < b.length; i += 1) {
+        if (b[i] === 0x21 && b[i + 1] === 0xf9 && b[i + 2] === 0x04) frames += 1;
+        if (frames > 1) return true;
+      }
+      return false;
+    }
+    const has = (tag) => {
+      const t = tag.split('').map((c) => c.charCodeAt(0));
+      outer: for (let i = 0; i + t.length <= b.length; i += 1) {
+        for (let j = 0; j < t.length; j += 1) if (b[i + j] !== t[j]) continue outer;
+        return true;
+      }
+      return false;
+    };
+    if (type === 'image/png' || type === 'image/apng') return has('acTL');
+    if (type === 'image/webp') return has('ANIM');
+    return false;
+  }
+
+  /* An animation can only survive if it is uploaded untouched, so this decides between the
+     canvas editor and a direct upload. Sniffing the container is the only honest answer:
+     decoding with createImageBitmap would hand back one frame and always look "static". */
+  async function isAnimatedFile(file) {
+    if (/^video\//.test(file.type || '')) return true;
+    if (!/^image\//.test(file.type || '')) return false;
+    try {
+      /* A GIF's loop block and frame descriptors live near the start; APNG's acTL and
+         WebP's ANIM chunk are in the first few KB too. */
+      const head = await file.slice(0, 256 * 1024).arrayBuffer();
+      return isAnimatedBytes(head, file.type);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /* Ask for the emoji tag that shows in the sticker drawer, then upload. */
+  function openStickerTagDialog(file, pack, animated) {
+    return new Promise((resolve) => {
+      const card = document.createElement('div');
+      card.innerHTML = '<h2>Add sticker</h2>';
+      const p = document.createElement('p');
+      p.className = 'muted';
+      p.textContent = animated
+        ? 'Animated sticker — it is uploaded as-is so the animation survives.'
+        : 'Pick the emoji that best matches this sticker.';
+      card.appendChild(p);
+
+      const emojiInput = document.createElement('input');
+      emojiInput.type = 'text';
+      emojiInput.value = '🙂';
+      emojiInput.maxLength = 8;
+      emojiInput.className = 'emoji-tag';
+      emojiInput.setAttribute('aria-label', 'Sticker emoji');
+      card.appendChild(emojiInput);
+
+      const preview = document.createElement('div');
+      preview.className = 'sticker-preview';
+      const url = URL.createObjectURL(file);
+      if (animated && /^video\//.test(file.type || '')) {
+        const v = document.createElement('video');
+        v.src = url; v.autoplay = true; v.loop = true; v.muted = true; v.playsInline = true;
+        preview.appendChild(v);
+      } else {
+        const img = document.createElement('img');
+        img.src = url; img.alt = '';
+        preview.appendChild(img);
+      }
+      card.appendChild(preview);
+
+      const actions = document.createElement('div');
+      actions.className = 'actions';
+      const done = (value) => { URL.revokeObjectURL(url); closeModal(); resolve(value); };
+      actions.appendChild(button('Cancel', 'ghost', () => done(null)));
+      actions.appendChild(button('Add to pack', 'primary', () => done({
+        emoji: emojiInput.value.trim() || '🙂',
+        file,
+      })));
+      card.appendChild(actions);
+      openModal(card);
+      setTimeout(() => emojiInput.focus(), 50);
+    });
+  }
+
+  async function saveStickerFile(blob, emoji, pack) {
+    const media = await uploadSticker(new File([blob], 'sticker.png', { type: blob.type || 'image/png' }));
+    await api('/api/stickers/packs/' + pack.id + '/stickers', {
+      method: 'POST',
+      body: JSON.stringify({ mediaId: media.id, emoji: emoji || '🙂' }),
+    });
+    await loadStickerPacks(true);
+    S.activePack = pack.id;
+    renderStickerPacks();
+    renderStickerGrid();
+  }
+
+  function openStickerStudio(file, pack) {
+    const stage = document.createElement('div');
+    stage.className = 'studio';
+    stage.innerHTML = [
+      '<div class="studio-top">',
+      '  <div class="studio-title">Sticker Studio</div>',
+      '  <div class="studio-emoji"><span class="muted">Tag</span><input id="stEmoji" class="emoji-tag" maxlength="8" value="🙂" aria-label="Sticker emoji" /></div>',
+      '</div>',
+      '<div class="studio-stage-wrap">',
+      '  <div class="studio-stage" id="stStage"><canvas id="stCanvas" width="512" height="512"></canvas></div>',
+      '</div>',
+      '<div class="studio-tools" role="toolbar" aria-label="Sticker tools">',
+      '  <button type="button" class="stool active" data-tool="move" title="Move / crop"><svg class="ic"><use href="#i-move"></use></svg></button>',
+      '  <button type="button" class="stool" data-tool="brush" title="Brush"><svg class="ic"><use href="#i-brush"></use></svg></button>',
+      '  <button type="button" class="stool" data-tool="eraser" title="Eraser"><svg class="ic"><use href="#i-eraser"></use></svg></button>',
+      '  <button type="button" class="stool" data-tool="wand" title="Remove background"><svg class="ic"><use href="#i-wand"></use></svg></button>',
+      '  <button type="button" class="stool" data-tool="text" title="Text"><svg class="ic"><use href="#i-text"></use></svg></button>',
+      '  <button type="button" class="stool" data-tool="emoji" title="Emoji"><svg class="ic"><use href="#i-smile"></use></svg></button>',
+      '  <button type="button" class="stool" data-tool="undo" title="Undo"><svg class="ic"><use href="#i-undo"></use></svg></button>',
+      '</div>',
+      '<div class="studio-opts" id="stOpts"></div>',
+      '<div class="studio-actions">',
+      '  <button type="button" class="btn ghost" id="stCancel">Cancel</button>',
+      '  <button type="button" class="btn primary" id="stSave">Save sticker</button>',
+      '</div>',
+    ].join('');
+
+    openModal(stage, true);
+    const canvas = stage.querySelector('#stCanvas');
+    const ctx = canvas.getContext('2d');
+    const stageEl = stage.querySelector('#stStage');
+
+    const st = {
+      tool: 'move',
+      img: null,
+      /* transform of the source image inside the 512 box */
+      scale: 1,
+      ox: 0,
+      oy: 0,
+      /* vector layers so undo is cheap and text stays crisp */
+      strokes: [],
+      texts: [],
+      emojis: [],
+      color: '#ff4d6d',
+      size: 14,
+      outline: false,
+      pendingText: '',
+      pendingEmoji: '🙂',
+      drag: null,
+      history: [],
+    };
+
+    function render() {
+      ctx.clearRect(0, 0, STICKER_SIZE, STICKER_SIZE);
+      if (st.img) {
+        ctx.save();
+        ctx.translate(st.ox, st.oy);
+        ctx.scale(st.scale, st.scale);
+        ctx.drawImage(st.img, 0, 0);
+        ctx.restore();
+      }
+      for (const stroke of st.strokes) drawStroke(stroke);
+      for (const t of st.texts) drawText(t);
+      for (const e of st.emojis) drawEmoji(e);
+      if (st.drag && st.drag.kind === 'text') {
+        ctx.save();
+        ctx.strokeStyle = 'rgba(143,211,255,.9)';
+        ctx.setLineDash([6, 6]);
+        ctx.lineWidth = 1.5;
+        const box = textBox(st.drag.item);
+        ctx.strokeRect(box.x - 4, box.y - 4, box.w + 8, box.h + 8);
+        ctx.restore();
+      }
+    }
+
+    function drawStroke(stroke) {
+      if (stroke.points.length < 1) return;
+      ctx.save();
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      ctx.lineWidth = stroke.size;
+      ctx.strokeStyle = stroke.color;
+      if (stroke.erase) ctx.globalCompositeOperation = 'destination-out';
+      ctx.beginPath();
+      const p0 = stroke.points[0];
+      ctx.moveTo(p0.x, p0.y);
+      if (stroke.points.length === 1) ctx.lineTo(p0.x + 0.01, p0.y);
+      for (let i = 1; i < stroke.points.length; i += 1) {
+        const p = stroke.points[i];
+        ctx.lineTo(p.x, p.y);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function drawText(t) {
+      ctx.save();
+      ctx.font = '700 ' + t.size + 'px system-ui, "Segoe UI", Roboto, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      if (t.outline) {
+        ctx.lineJoin = 'round';
+        ctx.lineWidth = Math.max(3, t.size * 0.16);
+        ctx.strokeStyle = '#fff';
+        ctx.strokeText(t.text, t.x, t.y);
+      }
+      ctx.fillStyle = t.color;
+      ctx.fillText(t.text, t.x, t.y);
+      ctx.restore();
+    }
+
+    function drawEmoji(e) {
+      ctx.save();
+      ctx.font = e.size + 'px "Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      if (e.outline) {
+        /* A white halo behind a colour emoji: draw the glyph as a stroke mask via shadow. */
+        ctx.shadowColor = '#fff';
+        ctx.shadowBlur = Math.max(4, e.size * 0.13);
+        ctx.fillStyle = '#fff';
+        ctx.fillText(e.ch, e.x, e.y);
+        ctx.fillText(e.ch, e.x, e.y);
+        ctx.shadowBlur = 0;
+      }
+      ctx.fillText(e.ch, e.x, e.y);
+      ctx.restore();
+    }
+
+    function textBox(t) {
+      ctx.save();
+      ctx.font = '700 ' + t.size + 'px system-ui, "Segoe UI", Roboto, sans-serif';
+      const w = ctx.measureText(t.text).width;
+      ctx.restore();
+      return { x: t.x - w / 2, y: t.y - t.size / 2, w, h: t.size };
+    }
+
+    /* --- coordinate mapping: pointer in stage px -> canvas px --- */
+    function toCanvas(ev) {
+      const r = canvas.getBoundingClientRect();
+      return {
+        x: ((ev.clientX - r.left) / r.width) * STICKER_SIZE,
+        y: ((ev.clientY - r.top) / r.height) * STICKER_SIZE,
+      };
+    }
+
+    function hitTest(pt) {
+      for (let i = st.texts.length - 1; i >= 0; i -= 1) {
+        const b = textBox(st.texts[i]);
+        if (pt.x >= b.x - 8 && pt.x <= b.x + b.w + 8 && pt.y >= b.y - 8 && pt.y <= b.y + b.h + 8) {
+          return { kind: 'text', item: st.texts[i], index: i };
+        }
+      }
+      for (let i = st.emojis.length - 1; i >= 0; i -= 1) {
+        const e = st.emojis[i];
+        if (Math.abs(pt.x - e.x) < e.size * 0.6 && Math.abs(pt.y - e.y) < e.size * 0.6) {
+          return { kind: 'emoji', item: e, index: i };
+        }
+      }
+      return null;
+    }
+
+    /* --- pointer handling --- */
+    canvas.addEventListener('pointerdown', (ev) => {
+      ev.preventDefault();
+      canvas.setPointerCapture(ev.pointerId);
+      const pt = toCanvas(ev);
+
+      if (st.tool === 'move') {
+        const hit = hitTest(pt);
+        if (hit) { st.drag = { ...hit, dx: pt.x - hit.item.x, dy: pt.y - hit.item.y, moved: true }; render(); return; }
+        /* Nothing under the pointer: drag the background image itself. */
+        st.drag = { kind: 'image', sx: pt.x, sy: pt.y, ox: st.ox, oy: st.oy, moved: true };
+        return;
+      }
+      if (st.tool === 'brush' || st.tool === 'eraser') {
+        snapshot();
+        const stroke = {
+          points: [pt],
+          color: st.color,
+          size: st.tool === 'eraser' ? st.size * 2.2 : st.size,
+          erase: st.tool === 'eraser',
+        };
+        st.strokes.push(stroke);
+        st.drag = { kind: 'stroke', stroke, moved: true };
+        render();
+        return;
+      }
+      if (st.tool === 'wand') {
+        snapshot();
+        magicWand(pt);
+        return;
+      }
+      if (st.tool === 'text' || st.tool === 'emoji') {
+        const hit = hitTest(pt);
+        if (hit) { st.drag = { ...hit, dx: pt.x - hit.item.x, dy: pt.y - hit.item.y, moved: true }; render(); return; }
+        addOverlayAt(pt);
+      }
+    });
+
+    canvas.addEventListener('pointermove', (ev) => {
+      if (!st.drag) return;
+      const pt = toCanvas(ev);
+      if (st.drag.kind === 'stroke') {
+        st.drag.stroke.points.push(pt);
+        render();
+        return;
+      }
+      if (st.drag.kind === 'image') {
+        st.ox = st.drag.ox + (pt.x - st.drag.sx);
+        st.oy = st.drag.oy + (pt.y - st.drag.sy);
+        render();
+        return;
+      }
+      st.drag.item.x = pt.x - st.drag.dx;
+      st.drag.item.y = pt.y - st.drag.dy;
+      render();
+    });
+
+    canvas.addEventListener('pointerup', (ev) => {
+      if (st.drag) {
+        /* A brush stroke that never moved is a dot; keep it, but a click with an empty
+           stroke list must not leave a no-op in the history. */
+        try { canvas.releasePointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
+        st.drag = null;
+        render();
+      }
+    });
+    canvas.addEventListener('pointercancel', () => { st.drag = null; render(); });
+
+    /* pinch / wheel zoom for the crop step */
+    stageEl.addEventListener('wheel', (ev) => {
+      if (st.tool !== 'move' || !st.img) return;
+      ev.preventDefault();
+      const pt = toCanvas(ev);
+      const factor = ev.deltaY < 0 ? 1.08 : 1 / 1.08;
+      zoomAt(pt, factor);
+    }, { passive: false });
+
+    function zoomAt(pt, factor) {
+      const next = Math.max(0.2, Math.min(8, st.scale * factor));
+      const k = next / st.scale;
+      st.ox = pt.x - (pt.x - st.ox) * k;
+      st.oy = pt.y - (pt.y - st.oy) * k;
+      st.scale = next;
+      render();
+    }
+
+    /* --- overlays --- */
+    /* Text and emoji are typed into the toolbar, not a dialog: a second modal would replace
+       the studio's own card (openModal reuses one container) and throw the work away. */
+    function addOverlayAt(pt) {
+      if (st.tool === 'text') {
+        const text = (st.pendingText || '').trim();
+        if (!text) {
+          const field = stage.querySelector('#stText');
+          if (field) field.focus();
+          return toast('Type the text first, then tap the canvas');
+        }
+        snapshot();
+        st.texts.push({ text, x: pt.x, y: pt.y, size: st.size * 3, color: st.color, outline: st.outline });
+        render();
+        return;
+      }
+      if (st.tool === 'emoji') {
+        const ch = (st.pendingEmoji || '🙂').trim() || '🙂';
+        snapshot();
+        st.emojis.push({ ch, x: pt.x, y: pt.y, size: st.size * 4, outline: st.outline });
+        render();
+      }
+    }
+
+    /* --- magic wand: flood-fill transparent from the clicked pixel --- */
+    function magicWand(pt) {
+      const data = ctx.getImageData(0, 0, STICKER_SIZE, STICKER_SIZE);
+      const w = STICKER_SIZE;
+      const idx = (Math.round(pt.y) * w + Math.round(pt.x)) * 4;
+      const target = [data.data[idx], data.data[idx + 1], data.data[idx + 2], data.data[idx + 3]];
+      const tol = 42;
+      const stack = [[Math.round(pt.x), Math.round(pt.y)]];
+      const seen = new Uint8Array(w * w);
+      let removed = 0;
+      while (stack.length) {
+        const [x, y] = stack.pop();
+        if (x < 0 || y < 0 || x >= w || y >= w) continue;
+        const p = y * w + x;
+        if (seen[p]) continue;
+        seen[p] = 1;
+        const i = p * 4;
+        const d = data.data;
+        const dist = Math.abs(d[i] - target[0]) + Math.abs(d[i + 1] - target[1]) +
+          Math.abs(d[i + 2] - target[2]) + Math.abs(d[i + 3] - target[3]);
+        if (dist > tol) continue;
+        d[i + 3] = 0;
+        removed += 1;
+        stack.push([x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]);
+      }
+      if (!removed) return toast('Nothing to remove here');
+      /* getImageData was taken from the fully rendered frame, so writing it back *is* the
+         result: the removed pixels now have alpha 0 and everything else is untouched.
+         The overlays that were drawn into that frame are baked in, so the vector layers
+         are cleared to avoid drawing them a second time. */
+      const patch = document.createElement('canvas');
+      patch.width = STICKER_SIZE;
+      patch.height = STICKER_SIZE;
+      patch.getContext('2d').putImageData(data, 0, 0);
+      st.img = patch;
+      st.strokes = [];
+      st.texts = [];
+      st.emojis = [];
+      st.scale = 1;
+      st.ox = 0;
+      st.oy = 0;
+      render();
+      toast('Background removed');
+    }
+
+    /* --- toolbar --- */
+    const tools = stage.querySelectorAll('.stool');
+    tools.forEach((b) => b.addEventListener('click', () => {
+      const tool = b.dataset.tool;
+      if (tool === 'undo') return undo();
+      st.tool = tool;
+      tools.forEach((x) => x.classList.toggle('active', x === b));
+      refreshToolOpts();
+    }));
+
+    /* Undo works on whole-state snapshots: a stroke, a text, a delete and a background
+       removal are all one step each, in the order the user did them. Deep-copying the
+       layers is cheap at this size and avoids per-tool bookkeeping. */
+    function snapshot() {
+      st.history.push({
+        strokes: st.strokes.map((x) => ({ ...x, points: x.points.map((p) => ({ ...p })) })),
+        texts: st.texts.map((x) => ({ ...x })),
+        emojis: st.emojis.map((x) => ({ ...x })),
+        img: st.img,
+        scale: st.scale,
+        ox: st.ox,
+        oy: st.oy,
+      });
+      if (st.history.length > 40) st.history.shift();
+    }
+
+    function undo() {
+      if (st.drag || !st.history.length) return;
+      const prev = st.history.pop();
+      st.strokes = prev.strokes;
+      st.texts = prev.texts;
+      st.emojis = prev.emojis;
+      st.img = prev.img;
+      st.scale = prev.scale;
+      st.ox = prev.ox;
+      st.oy = prev.oy;
+      render();
+      refreshToolOpts();
+    }
+
+    function refreshToolOpts() {
+      const box = stage.querySelector('#stOpts');
+      box.innerHTML = '';
+      if (st.tool === 'text' || st.tool === 'emoji' || st.tool === 'brush') {
+        const colors = ['#ffffff', '#0b1118', '#ff4d6d', '#ffb020', '#3ddc84', '#4ea8ff', '#b06cff'];
+        const row = document.createElement('div');
+        row.className = 'st-colors';
+        for (const c of colors) {
+          const sw = document.createElement('button');
+          sw.type = 'button';
+          sw.className = 'st-color' + (c === st.color ? ' active' : '');
+          sw.style.background = c;
+          sw.setAttribute('aria-label', 'Colour ' + c);
+          sw.addEventListener('click', () => { st.color = c; refreshToolOpts(); });
+          row.appendChild(sw);
+        }
+        box.appendChild(row);
+      }
+      if (st.tool === 'brush' || st.tool === 'eraser' || st.tool === 'text' || st.tool === 'emoji') {
+        const wrap = document.createElement('label');
+        wrap.className = 'st-size';
+        wrap.innerHTML = '<span>Size</span>';
+        const range = document.createElement('input');
+        range.type = 'range';
+        range.min = '3';
+        range.max = '48';
+        range.value = String(st.size);
+        range.addEventListener('input', () => { st.size = Number(range.value); });
+        wrap.appendChild(range);
+        box.appendChild(wrap);
+      }
+      if (st.tool === 'text') {
+        const wrap = document.createElement('label');
+        wrap.className = 'st-field';
+        wrap.innerHTML = '<span>Text</span>';
+        const field = document.createElement('input');
+        field.id = 'stText';
+        field.type = 'text';
+        field.placeholder = 'Type, then tap the sticker';
+        field.maxLength = 40;
+        field.value = st.pendingText || '';
+        field.addEventListener('input', () => { st.pendingText = field.value; });
+        field.addEventListener('keydown', (e) => {
+          e.stopPropagation();
+          if (e.key === 'Enter') { e.preventDefault(); field.blur(); }
+        });
+        wrap.appendChild(field);
+        box.appendChild(wrap);
+      }
+      if (st.tool === 'emoji') {
+        const wrap = document.createElement('label');
+        wrap.className = 'st-field';
+        wrap.innerHTML = '<span>Emoji</span>';
+        const field = document.createElement('input');
+        field.type = 'text';
+        field.className = 'emoji-tag';
+        field.maxLength = 8;
+        field.value = st.pendingEmoji || '🙂';
+        field.addEventListener('input', () => { st.pendingEmoji = field.value; });
+        field.addEventListener('keydown', (e) => e.stopPropagation());
+        wrap.appendChild(field);
+        box.appendChild(wrap);
+      }
+      if (st.tool === 'text' || st.tool === 'emoji') {
+        const lbl = document.createElement('label');
+        lbl.className = 'st-check';
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = st.outline;
+        cb.addEventListener('change', () => { st.outline = cb.checked; });
+        lbl.appendChild(cb);
+        lbl.appendChild(document.createTextNode('White contour'));
+        box.appendChild(lbl);
+      }
+      if (st.tool === 'move') {
+        const hint = document.createElement('span');
+        hint.className = 'muted st-hint';
+        hint.textContent = 'Drag to reposition · scroll to zoom';
+        box.appendChild(hint);
+      }
+      if (st.tool === 'wand') {
+        const hint = document.createElement('span');
+        hint.className = 'muted st-hint';
+        hint.textContent = 'Tap a colour in the picture to erase it';
+        box.appendChild(hint);
+      }
+    }
+
+    stage.querySelector('#stCancel').addEventListener('click', closeModal);
+    stage.querySelector('#stSave').addEventListener('click', async () => {
+      if (!st.img) return toast('Pick an image first');
+      const emoji = stage.querySelector('#stEmoji').value.trim() || '🙂';
+      const btn = stage.querySelector('#stSave');
+      btn.disabled = true;
+      btn.textContent = 'Saving…';
+      try {
+        const out = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+        if (!out) throw new Error('Could not export the sticker');
+        await saveStickerFile(out, emoji, pack);
+        closeModal();
+        toast('Sticker added');
+      } catch (err) {
+        toast(err.message);
+        btn.disabled = false;
+        btn.textContent = 'Save sticker';
+      }
+    });
+
+    /* --- load the source --- */
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      /* "cover" fit: the shortest side fills the box, so no transparent margins. */
+      const scale = Math.max(STICKER_SIZE / img.width, STICKER_SIZE / img.height);
+      st.img = img;
+      st.scale = scale;
+      st.ox = (STICKER_SIZE - img.width * scale) / 2;
+      st.oy = (STICKER_SIZE - img.height * scale) / 2;
+      URL.revokeObjectURL(url);
+      render();
+      refreshToolOpts();
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      closeModal();
+      toast('That file could not be decoded');
+    };
+    img.src = url;
+    refreshToolOpts();
+    render();
+  }
+
+  /* Entry point used by the picker: animated files skip the editor. */
+  async function startStickerAdd(pack) {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'image/png,image/webp,image/jpeg,image/gif,image/apng,image/*';
+    input.addEventListener('change', async () => {
+      const file = input.files && input.files[0];
+      if (!file) return;
+      if (file.size > 8 * 1024 * 1024) return toast('Sticker must be under 8 MB');
+      let animated = false;
+      try { animated = await isAnimatedFile(file); } catch (e) { animated = false; }
+      if (animated) {
+        const tag = await openStickerTagDialog(file, pack, true);
+        if (!tag) return;
+        try {
+          await saveStickerFile(tag.file, tag.emoji, pack);
+          toast('Sticker added');
+        } catch (err) { toast(err.message); }
+        return;
+      }
+      openStickerStudio(file, pack);
+    });
+    input.click();
   }
 
   /* ------------------------------------------------------------------ */
@@ -3763,49 +4675,104 @@
       card.querySelectorAll('#ncSeg button').forEach((b) => b.classList.toggle('active', b.dataset.t === type));
       body.innerHTML = '';
       if (type === 'dm') {
+        /* The directory: everybody the server knows, sorted A→Z with sticky letter
+           headers. Typing filters the same list instead of switching to a different
+           endpoint, so results never disagree with what is on screen. */
+        const searchWrap = document.createElement('div');
+        searchWrap.className = 'dir-search';
         const input = document.createElement('input');
-        input.placeholder = '@username';
+        input.type = 'search';
+        input.placeholder = 'Search people';
         input.autocomplete = 'off';
-        const results = document.createElement('div');
-        results.style.marginTop = '8px';
-        body.appendChild(input);
-        body.appendChild(results);
-        let timer = null;
-        const search = async () => {
-          const q = input.value.trim().replace(/^@/, '');
-          results.innerHTML = '';
-          if (q.length < 2) return;
-          try {
-            const data = await api('/api/users?q=' + encodeURIComponent(q));
-            for (const u of data.users) {
-              if (u.id === S.me.id) continue;
-              const row = document.createElement('button');
-              row.type = 'button';
-              row.className = 'list-item';
-              const av = document.createElement('div');
-              av.className = 'avatar sm';
-              applyAvatar(av, u.displayName, u.color);
-              const txt = document.createElement('div');
-              txt.className = 'grow';
-              txt.innerHTML = '<div>' + esc(u.displayName) + '</div><div class="muted">@' + esc(u.username) + '</div>';
-              row.appendChild(av);
-              row.appendChild(txt);
-              row.addEventListener('click', () => createDM(u.username));
-              results.appendChild(row);
+        searchWrap.appendChild(input);
+        const list = document.createElement('div');
+        list.className = 'dir-list';
+        body.appendChild(searchWrap);
+        body.appendChild(list);
+
+        let people = null;
+        let loading = true;
+
+        const rowFor = (u) => {
+          const row = document.createElement('button');
+          row.type = 'button';
+          row.className = 'list-item';
+          const av = document.createElement('div');
+          av.className = 'avatar sm';
+          applyAvatar(av, u.displayName, u.color);
+          if (u.online) av.classList.add('online');
+          const txt = document.createElement('div');
+          txt.className = 'grow';
+          txt.innerHTML = '<div>' + esc(u.displayName) + '</div><div class="muted">@' +
+            esc(u.username) + (u.online ? ' · online' : '') + '</div>';
+          row.appendChild(av);
+          row.appendChild(txt);
+          row.addEventListener('click', () => {
+            if (u.directChatId) {
+              closeModal();
+              openChat(u.directChatId);
+            } else {
+              createDM(u.username);
             }
-            if (!data.users.length) {
-              const p = document.createElement('p');
-              p.className = 'muted';
-              p.textContent = 'No users found';
-              results.appendChild(p);
-            }
-          } catch (err) { toast(err.message); }
+          });
+          return row;
         };
-        input.addEventListener('input', () => {
-          clearTimeout(timer);
-          timer = setTimeout(search, 250);
-        });
-        input.focus();
+
+        const renderList = () => {
+          list.innerHTML = '';
+          if (loading) {
+            for (let i = 0; i < 5; i += 1) {
+              const sk = document.createElement('div');
+              sk.className = 'list-item skeleton';
+              sk.innerHTML = '<span class="sk-av"></span><span class="sk-lines"><i></i><i></i></span>';
+              list.appendChild(sk);
+            }
+            return;
+          }
+          const q = input.value.trim().toLowerCase().replace(/^@/, '');
+          const rows = (people || []).filter((u) => !q ||
+            u.displayName.toLowerCase().includes(q) || u.username.toLowerCase().includes(q));
+          if (!rows.length) {
+            const p = document.createElement('p');
+            p.className = 'dir-empty';
+            p.textContent = people && people.length ? 'Nobody matches “' + input.value.trim() + '”' : 'No other accounts yet. Invite someone by sharing the URL.';
+            list.appendChild(p);
+            return;
+          }
+          /* Section by the first character that actually forms a letter (A–Z, А–Я), with
+             everything else under "#". */
+          let current = '';
+          for (const u of rows) {
+            const ch = (u.displayName || u.username || '#').trim().charAt(0).toUpperCase();
+            const letter = /[A-ZА-ЯЁ]/.test(ch) ? ch : '#';
+            if (letter !== current) {
+              current = letter;
+              const head = document.createElement('div');
+              head.className = 'dir-letter';
+              head.textContent = letter;
+              list.appendChild(head);
+            }
+            list.appendChild(rowFor(u));
+          }
+        };
+
+        input.addEventListener('input', renderList);
+        renderList();
+        api('/api/users/directory')
+          .then((data) => {
+            /* SQLite's NOCASE collation is ASCII-only, so a Russian name sorts after "Z"
+               no matter what. Sorting here with the user's own locale interleaves Latin and
+               Cyrillic correctly: А, Б, В … Z is the order a person reading the list expects. */
+            people = (data.users || []).slice().sort((a, b) => {
+              const an = a.displayName || a.username || '';
+              const bn = b.displayName || b.username || '';
+              const byName = an.localeCompare(bn, undefined, { sensitivity: 'base', numeric: true });
+              return byName !== 0 ? byName : (a.username || '').localeCompare(b.username || '');
+            });
+          })
+          .catch((err) => { people = []; toast(err.message); })
+          .finally(() => { loading = false; renderList(); });
+        setTimeout(() => input.focus(), 40);
       } else {
         const title = document.createElement('input');
         title.placeholder = type === 'group' ? 'Group name' : 'Channel name';
@@ -3852,6 +4819,340 @@
       renderChatList();
       openChat(data.chat.id);
     } catch (err) { toast(err.message); }
+  }
+
+  /* The three-dot button opens a small menu, not a full modal: profile, mute, in-chat
+     search, clear history and delete/leave. Everything it needs already exists on the
+     server, so each item is one call and one list refresh. */
+  let chatMenuEl = null;
+
+  function closeChatMenu() {
+    if (!chatMenuEl) return;
+    chatMenuEl.remove();
+    chatMenuEl = null;
+    document.removeEventListener('pointerdown', onChatMenuOutside, true);
+    document.removeEventListener('keydown', onChatMenuKey, true);
+  }
+
+  function onChatMenuOutside(e) {
+    if (!chatMenuEl) return;
+    if (chatMenuEl.contains(e.target) || e.target.closest('#chatMenuBtn')) return;
+    closeChatMenu();
+  }
+
+  function onChatMenuKey(e) {
+    if (e.key === 'Escape') { e.stopPropagation(); closeChatMenu(); }
+  }
+
+  function openChatMenu() {
+    if (!S.activeId) return;
+    if (chatMenuEl) return closeChatMenu();
+    const chat = S.chats.get(S.activeId);
+    if (!chat) return;
+
+    const menu = document.createElement('div');
+    menu.className = 'menu-pop';
+    menu.setAttribute('role', 'menu');
+
+    const item = (iconName, label, opts, onClick) => {
+      opts = opts || {};
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.setAttribute('role', 'menuitem');
+      if (opts.danger) b.className = 'danger';
+      if (opts.checked) b.setAttribute('aria-checked', 'true');
+      b.innerHTML = '<svg class="ic"><use href="#i-' + iconName + '"></use></svg><span>' + esc(label) + '</span>';
+      b.addEventListener('click', () => { closeChatMenu(); onClick(); });
+      return b;
+    };
+
+    if (chat.type === 'dm' && chat.other) {
+      menu.appendChild(item('user', 'View profile', {}, () => openProfileSheet(chat.other.id)));
+    } else {
+      menu.appendChild(item('users', chat.type === 'channel' ? 'Channel info' : 'Group info', {}, openChatInfo));
+    }
+    menu.appendChild(item(chat.muted ? 'volume' : 'bell-off', chat.muted ? 'Unmute notifications' : 'Mute notifications', {}, () => toggleChatMute(chat)));
+    menu.appendChild(item('search', 'Search in chat', {}, openChatSearch));
+    menu.appendChild(document.createElement('hr'));
+    menu.appendChild(item('trash', 'Clear history', {}, clearChatHistory));
+    menu.appendChild(item('x', chat.type === 'dm' || chat.role === 'owner' ? 'Delete chat' : 'Leave chat', { danger: true }, () => {
+      const label = chat.type === 'dm' || chat.role === 'owner' ? 'Delete this chat for everyone?' : 'Leave this chat?';
+      if (!confirm(label)) return;
+      const req = chat.type === 'dm' || chat.role === 'owner'
+        ? api('/api/chats/' + chat.id, { method: 'DELETE' })
+        : api('/api/chats/' + chat.id + '/members/' + S.me.id, { method: 'DELETE' });
+      req.then(() => { if (S.activeId === chat.id) closeChat(); }).catch((err) => toast(err.message));
+    }));
+
+    document.body.appendChild(menu);
+    chatMenuEl = menu;
+    placeChatMenu(menu);
+    setTimeout(() => {
+      const first = menu.querySelector('button');
+      if (first) first.focus({ preventScroll: true });
+    }, 30);
+    document.addEventListener('pointerdown', onChatMenuOutside, true);
+    document.addEventListener('keydown', onChatMenuKey, true);
+  }
+
+  function placeChatMenu(menu) {
+    const btn = $('chatMenuBtn');
+    if (!btn) return;
+    if (window.matchMedia('(max-width: 860px)').matches) return; /* CSS pins it as a sheet */
+    const r = btn.getBoundingClientRect();
+    const w = menu.offsetWidth || 246;
+    const h = menu.offsetHeight || 220;
+    let left = r.right - w;
+    let top = r.bottom + 6;
+    left = Math.max(8, Math.min(left, window.innerWidth - w - 8));
+    if (top + h > window.innerHeight - 8) top = Math.max(8, r.top - h - 6);
+    menu.style.left = left + 'px';
+    menu.style.top = top + 'px';
+  }
+
+  async function toggleChatMute(chat) {
+    const muted = !!chat.muted;
+    try {
+      const res = await api('/api/chats/' + chat.id + '/mute', {
+        method: 'POST',
+        body: JSON.stringify({ hours: muted ? 0 : 8 * 365 }),
+      });
+      chat.muted = !!res.mutedUntil;
+      chat.mutedUntil = res.mutedUntil;
+      S.chats.set(chat.id, chat);
+      renderChatList();
+      renderChatHeader();
+      toast(chat.muted ? 'Notifications muted' : 'Notifications on');
+    } catch (err) { toast(err.message); }
+  }
+
+  async function clearChatHistory() {
+    if (!S.activeId) return;
+    if (!confirm('Clear this history for you? Other members keep their copy.')) return;
+    try {
+      await api('/api/chats/' + S.activeId + '/messages', { method: 'DELETE' });
+      S.messages.set(S.activeId, []);
+      S.hasMore.set(S.activeId, false);
+      S.lastDay = null;
+      renderMessages();
+      toast('History cleared');
+    } catch (err) { toast(err.message); }
+  }
+
+  /* In-chat search: a small sheet listing matches; tapping one jumps to that message. */
+  function openChatSearch() {
+    const card = document.createElement('div');
+    card.innerHTML = '<h2>Search in chat</h2>';
+    const input = document.createElement('input');
+    input.type = 'search';
+    input.placeholder = 'Find a message';
+    const results = document.createElement('div');
+    results.style.marginTop = '10px';
+    card.appendChild(input);
+    card.appendChild(results);
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    actions.appendChild(button('Close', '', closeModal));
+    card.appendChild(actions);
+    openModal(card);
+    setTimeout(() => input.focus(), 40);
+
+    let timer = null;
+    const run = async () => {
+      const q = input.value.trim();
+      results.innerHTML = '';
+      if (q.length < 2) return;
+      try {
+        const data = await api('/api/chats/' + S.activeId + '/search?q=' + encodeURIComponent(q));
+        if (!data.messages.length) {
+          const p = document.createElement('p');
+          p.className = 'muted';
+          p.textContent = 'Nothing found';
+          results.appendChild(p);
+          return;
+        }
+        for (const m of data.messages) {
+          const row = document.createElement('button');
+          row.type = 'button';
+          row.className = 'list-item';
+          const txt = document.createElement('div');
+          txt.className = 'grow';
+          txt.innerHTML = '<div>' + esc(summary(m)) + '</div><div class="muted">' +
+            esc(m.sender.displayName) + ' · ' + esc(fmtTime(m.createdAt)) + '</div>';
+          row.appendChild(txt);
+          row.addEventListener('click', () => {
+            closeModal();
+            jumpToMessage(m.id);
+          });
+          results.appendChild(row);
+        }
+      } catch (err) { toast(err.message); }
+    };
+    input.addEventListener('input', () => {
+      clearTimeout(timer);
+      timer = setTimeout(run, 220);
+    });
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { clearTimeout(timer); run(); } });
+  }
+
+  function jumpToMessage(id) {
+    const node = document.querySelector('[data-id="' + id + '"]');
+    if (node) {
+      node.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      node.classList.add('flash');
+      setTimeout(() => node.classList.remove('flash'), 1400);
+      return;
+    }
+    toast('That message is older than the loaded page');
+  }
+
+  /* User profile sheet: identity, presence, bio, shared media tabs and the four quick
+     actions. Media tabs are filled from /api/users/:id, which only counts chats the viewer
+     also belongs to. */
+  async function openProfileSheet(userId) {
+    let data;
+    try { data = await api('/api/users/' + userId); }
+    catch (err) { return toast(err.message); }
+    const user = data.user;
+
+    const card = document.createElement('div');
+    card.className = 'profile-sheet';
+
+    const head = document.createElement('div');
+    head.className = 'profile-head';
+    const av = document.createElement('div');
+    av.className = 'avatar xl';
+    applyAvatar(av, user.displayName, user.color);
+    if (user.avatarUrl) {
+      const img = document.createElement('img');
+      img.src = user.avatarUrl;
+      img.alt = '';
+      av.textContent = '';
+      av.appendChild(img);
+    }
+    const meta = document.createElement('div');
+    meta.className = 'profile-meta';
+    meta.innerHTML = '<div class="profile-name">' + esc(user.displayName) + '</div>' +
+      '<div class="muted">@' + esc(user.username) + '</div>' +
+      '<div class="profile-status ' + (user.online ? 'on' : '') + '">' +
+      (user.online ? 'online' : timeAgo(user.lastSeen)) + '</div>';
+    head.appendChild(av);
+    head.appendChild(meta);
+    card.appendChild(head);
+
+    if (user.bio) {
+      const bio = document.createElement('p');
+      bio.className = 'profile-bio';
+      bio.textContent = user.bio;
+      card.appendChild(bio);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'profile-actions';
+    const act = (iconName, label, handler) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'profile-act';
+      b.innerHTML = '<svg class="ic"><use href="#i-' + iconName + '"></use></svg><span>' + esc(label) + '</span>';
+      b.addEventListener('click', handler);
+      return b;
+    };
+    actions.appendChild(act('send', 'Message', async () => {
+      closeModal();
+      if (data.directChatId) return openChat(data.directChatId);
+      try {
+        const res = await api('/api/chats', { method: 'POST', body: JSON.stringify({ type: 'dm', username: user.username }) });
+        await loadChats();
+        openChat(res.chat.id);
+      } catch (err) { toast(err.message); }
+    }));
+    actions.appendChild(act('phone', 'Call', () => {
+      closeModal();
+      if (!data.directChatId) return toast('Open a direct chat to call');
+      openChat(data.directChatId).then(() => startCall('audio'));
+    }));
+    actions.appendChild(act('video', 'Video', () => {
+      closeModal();
+      if (!data.directChatId) return toast('Open a direct chat to call');
+      openChat(data.directChatId).then(() => startCall('video'));
+    }));
+    actions.appendChild(act('bell-off', 'Mute', async () => {
+      if (!data.directChatId) return toast('Open a direct chat first');
+      const chat = S.chats.get(data.directChatId);
+      if (chat) toggleChatMute(chat);
+      closeModal();
+    }));
+    card.appendChild(actions);
+
+    /* Shared media tabs. Empty tabs stay visible with a count so the layout never jumps. */
+    const tabs = document.createElement('div');
+    tabs.className = 'profile-tabs';
+    const panes = document.createElement('div');
+    panes.className = 'profile-media';
+    const groups = [
+      ['photo', 'Photos'],
+      ['video', 'Videos'],
+      ['voice', 'Voice'],
+      ['file', 'Files'],
+    ];
+    let active = 'photo';
+    const renderPane = () => {
+      tabs.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.k === active));
+      panes.innerHTML = '';
+      const items = (data.media && data.media[active]) || [];
+      if (!items.length) {
+        const p = document.createElement('p');
+        p.className = 'muted';
+        p.textContent = 'Nothing shared yet';
+        panes.appendChild(p);
+        return;
+      }
+      const grid = document.createElement('div');
+      grid.className = 'media-grid';
+      for (const item of items) {
+        const cell = document.createElement('button');
+        cell.type = 'button';
+        cell.className = 'media-cell';
+        if (active === 'photo') {
+          const img = document.createElement('img');
+          img.src = item.url;
+          img.loading = 'lazy';
+          img.alt = '';
+          cell.appendChild(img);
+          cell.addEventListener('click', () => openLightbox(item.url));
+        } else {
+          cell.innerHTML = '<svg class="ic"><use href="#i-' +
+            (active === 'video' ? 'video' : active === 'voice' ? 'mic' : 'file') + '"></use></svg>' +
+            '<span>' + esc(item.name || (active === 'voice' ? 'Voice message' : 'File')) + '</span>';
+          cell.addEventListener('click', () => {
+            if (active === 'voice' || active === 'video') window.open(item.url, '_blank');
+            else downloadMedia(item.url, item.name);
+          });
+        }
+        grid.appendChild(cell);
+      }
+      panes.appendChild(grid);
+    };
+    for (const [key, label] of groups) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.dataset.k = key;
+      const count = ((data.media && data.media[key]) || []).length;
+      b.textContent = label + (count ? ' · ' + count : '');
+      b.addEventListener('click', () => { active = key; renderPane(); });
+      tabs.appendChild(b);
+    }
+    card.appendChild(tabs);
+    card.appendChild(panes);
+    renderPane();
+
+    const close = document.createElement('div');
+    close.className = 'actions';
+    close.appendChild(button('Close', '', closeModal));
+    card.appendChild(close);
+    openModal(card);
+
+    if (!S.chats.has(data.directChatId) && data.directChatId) loadChats();
   }
 
   async function openChatInfo() {
@@ -4060,20 +5361,101 @@
 
   function openProfile() {
     const card = document.createElement('div');
-    card.innerHTML = '<h2>Profile</h2>' +
-      '<p class="muted">@' + esc(S.me.username) + '</p>';
-    const input = document.createElement('input');
-    input.value = S.me.displayName;
-    input.maxLength = 40;
-    const save = button('Save name', 'primary', async () => {
+    card.innerHTML = '<h2>My profile</h2>';
+
+    /* Avatar + identity block, mirroring the sheet shown for other people. */
+    const head = document.createElement('div');
+    head.className = 'profile-head';
+    const av = document.createElement('div');
+    av.className = 'avatar xl';
+    applyAvatar(av, S.me.displayName, S.me.color);
+    if (S.me.avatarUrl) {
+      const img = document.createElement('img');
+      img.src = S.me.avatarUrl;
+      img.alt = '';
+      av.textContent = '';
+      av.appendChild(img);
+    }
+    const avatarPick = document.createElement('button');
+    avatarPick.type = 'button';
+    avatarPick.className = 'btn ghost small';
+    avatarPick.textContent = 'Change photo';
+    avatarPick.addEventListener('click', () => {
+      const fileInput = document.createElement('input');
+      fileInput.type = 'file';
+      fileInput.accept = 'image/png,image/jpeg,image/webp';
+      fileInput.addEventListener('change', async () => {
+        const file = fileInput.files && fileInput.files[0];
+        if (!file) return;
+        if (file.size > 8 * 1024 * 1024) return toast('Photo must be under 8 MB');
+        avatarPick.disabled = true;
+        avatarPick.textContent = 'Uploading…';
+        try {
+          const out = await compressImage(file);
+          /* Standalone endpoint: a profile photo is not tied to a chat, so it must not need
+             an open conversation the way uploadMedia does. */
+          const res = await fetch('/api/me/avatar', {
+            method: 'POST',
+            headers: { Authorization: 'Bearer ' + S.token, 'Content-Type': out.blob.type || 'image/jpeg' },
+            body: out.blob,
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.error || 'Upload failed');
+          S.me = data.user;
+          applyAvatar($('profileBtn'), S.me.displayName, S.me.color);
+          if (S.me.avatarUrl) {
+            const img = document.createElement('img');
+            img.src = S.me.avatarUrl;
+            img.alt = '';
+            av.textContent = '';
+            av.appendChild(img);
+          }
+          avatarPick.textContent = 'Change photo';
+          avatarPick.disabled = false;
+          toast('Photo updated');
+        } catch (err) {
+          toast(err.message);
+          avatarPick.textContent = 'Change photo';
+          avatarPick.disabled = false;
+        }
+      });
+      fileInput.click();
+    });
+    head.appendChild(av);
+    head.appendChild(avatarPick);
+    card.appendChild(head);
+
+    const handle = document.createElement('p');
+    handle.className = 'muted';
+    handle.textContent = '@' + S.me.username;
+    card.appendChild(handle);
+
+    const nameInput = document.createElement('input');
+    nameInput.value = S.me.displayName;
+    nameInput.maxLength = 40;
+    nameInput.placeholder = 'Display name';
+    card.appendChild(nameInput);
+
+    const bioInput = document.createElement('textarea');
+    bioInput.rows = 3;
+    bioInput.maxLength = 300;
+    bioInput.placeholder = 'About me';
+    bioInput.value = S.me.bio || '';
+    bioInput.style.marginTop = '8px';
+    card.appendChild(bioInput);
+
+    const save = button('Save profile', 'primary', async () => {
       try {
-        const data = await api('/api/me', { method: 'PATCH', body: JSON.stringify({ displayName: input.value.trim() }) });
+        const data = await api('/api/me', {
+          method: 'PATCH',
+          body: JSON.stringify({ displayName: nameInput.value.trim(), bio: bioInput.value }),
+        });
         S.me = data.user;
         applyAvatar($('profileBtn'), S.me.displayName, S.me.color);
         toast('Saved');
       } catch (err) { toast(err.message); }
     });
-    card.appendChild(input);
+    save.style.marginTop = '8px';
     card.appendChild(save);
 
     const pwTitle = document.createElement('div');
@@ -4167,6 +5549,7 @@
 
   function showCall() {
     pauseOtherPlayers(null);
+    acquireWakeLock();
     $('call').hidden = false;
     renderCall();
   }
@@ -4238,6 +5621,73 @@
     } else {
       add('phone-off', 'Close', { end: true }, () => endCall(true));
     }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* call audio visualizer                                              */
+  /* ------------------------------------------------------------------ */
+  let vizState = null;
+
+  function startCallViz(stream) {
+    stopCallViz();
+    const canvas = $('callViz');
+    if (!canvas || !stream) return;
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return;
+    let ctx;
+    try { ctx = new Ctx(); } catch (e) { return; }
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+    const src = ctx.createMediaStreamSource(stream);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 256;
+    analyser.smoothingTimeConstant = 0.75;
+    src.connect(analyser);
+    /* Deliberately not connected to ctx.destination: that would play the remote voice twice. */
+    const bins = new Uint8Array(analyser.frequencyBinCount);
+    const g = canvas.getContext('2d');
+    const bars = 24;
+    const state = { ctx, raf: 0, alive: true };
+    vizState = state;
+
+    const draw = () => {
+      if (!state.alive) return;
+      analyser.getByteFrequencyData(bins);
+      const w = canvas.width;
+      const h = canvas.height;
+      g.clearRect(0, 0, w, h);
+      const bw = w / bars;
+      for (let i = 0; i < bars; i += 1) {
+        const from = Math.floor((i / bars) * bins.length * 0.62);
+        const to = Math.floor(((i + 1) / bars) * bins.length * 0.62);
+        let sum = 0;
+        for (let k = from; k < to; k += 1) sum += bins[k];
+        const level = sum / Math.max(1, to - from) / 255;
+        const bh = Math.max(3, level * h * 1.35);
+        const x = i * bw + 1;
+        const y = (h - bh) / 2;
+        const grad = g.createLinearGradient(0, y, 0, y + bh);
+        grad.addColorStop(0, 'rgba(143,211,255,.95)');
+        grad.addColorStop(1, 'rgba(139,124,246,.5)');
+        g.fillStyle = grad;
+        const r = Math.min(bw / 2 - 1, 4);
+        g.beginPath();
+        if (g.roundRect) g.roundRect(x, y, Math.max(2, bw - 2), bh, r);
+        else g.rect(x, y, Math.max(2, bw - 2), bh);
+        g.fill();
+      }
+      state.raf = requestAnimationFrame(draw);
+    };
+    draw();
+  }
+
+  function stopCallViz() {
+    if (!vizState) return;
+    vizState.alive = false;
+    cancelAnimationFrame(vizState.raf);
+    try { vizState.ctx.close(); } catch (e) { /* ignore */ }
+    vizState = null;
+    const canvas = $('callViz');
+    if (canvas) canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
   }
 
   async function acceptCall() {
@@ -4336,6 +5786,7 @@
         video.muted = true;
         video.play().catch(() => {});
       }
+      startCallViz(stream);
     };
     pc.onconnectionstatechange = () => {
       if (!S.call) return;
@@ -4542,6 +5993,8 @@
   }
 
   function cleanupCall() {
+    releaseWakeLock();
+    stopCallViz();
     closeCallNote();
     clearInterval(S.callTimer);
     S.callTimer = null;
@@ -4760,7 +6213,7 @@
     $('emptyNewBtn').addEventListener('click', openNewChat);
     $('profileBtn').addEventListener('click', openProfile);
     $('backBtn').addEventListener('click', closeChat);
-    $('chatMenuBtn').addEventListener('click', openChatInfo);
+    $('chatMenuBtn').addEventListener('click', openChatMenu);
     $('chatAvatar').addEventListener('click', openChatInfo);
     $('callBtn').addEventListener('click', () => startCall('audio'));
     $('videoCallBtn').addEventListener('click', () => startCall('video'));
@@ -4871,6 +6324,24 @@
         if (S.pending.length) cancelPending();
         closeModal();
       }
+    });
+
+    /* Escape closes whatever is on top: the chat menu, the lightbox, then the modal. The video
+       review owns its own Escape (it has a blob URL to revoke), so it is left alone here. */
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      if (chatMenuEl) return closeChatMenu();
+      if (!$('lightbox').hidden) {
+        $('lightbox').hidden = true;
+        $('lightboxImg').src = '';
+        return;
+      }
+      if ($('modal').hidden) return;
+      if ($('modalCard').querySelector('.vn-review')) return;
+      if (S.pending.length) cancelPending();
+      closeModal();
+      const back = $('chatMenuBtn');
+      if (back) back.focus({ preventScroll: true });
     });
 
     $('lightbox').addEventListener('click', () => {

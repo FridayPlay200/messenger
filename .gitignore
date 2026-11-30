@@ -7,3 +7,12 @@ data/
 *.db
 *.db-wal
 *.db-shm
+
+# packaging artifacts
+mobile/android/
+mobile/node_modules/
+desktop/dist/
+desktop/build/
+desktop/node_modules/
+*.keystore
+key.properties

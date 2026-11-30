@@ -1,8 +1,8 @@
 {
   "name": "nest-messenger",
-  "version": "3.0.0",
+  "version": "4.0.0",
   "private": true,
-  "description": "Self-hosted mobile messenger: accounts, DMs, groups, channels, media, stickers, GIFs, a unified record button, circular video notes, Web Push and 1:1 audio/video calls",
+  "description": "Self-hosted mobile messenger: profiles and a directory, a canvas Sticker Studio, Telegram-style voice and 90 s circular video messages, Media Session playback, Web Push and 1:1 audio/video calls",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"

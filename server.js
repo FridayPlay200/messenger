@@ -4,6 +4,7 @@ const http = require('http');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
+const zlib = require('zlib');
 const express = require('express');
 const { Server } = require('socket.io');
 
@@ -23,8 +24,37 @@ const HOST = process.env.HOST || '0.0.0.0';
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const MEDIA_DIR = path.join(DATA_DIR, 'media');
 const MAX_TEXT = 4000;
-const MAX_FILE = 25 * 1024 * 1024;
-const MAX_MEDIA = 10 * 1024 * 1024;
+/* Per-kind ceilings. Photos are compressed client-side before upload, so a generous
+   number only ever helps the fallback path; voice/video notes need real room. */
+const LIMITS = {
+  image: 25 * 1024 * 1024,
+  video: 50 * 1024 * 1024,
+  video_note: 50 * 1024 * 1024,
+  voice: 25 * 1024 * 1024,
+  audio: 25 * 1024 * 1024,
+  file: 50 * 1024 * 1024,
+  sticker: 8 * 1024 * 1024,
+};
+const MAX_FILE = LIMITS.file;
+const MAX_MEDIA = LIMITS.video;
+
+/* Accepted MIME types per upload kind. Anything outside the list is refused with 415 so a
+   mislabelled container cannot be stored and later fail to play. */
+const MIME_ALLOW = {
+  image: /^image\/(png|jpeg|jpg|webp|gif|apng|avif)$/,
+  video: /^video\/(webm|mp4|quicktime|x-matroska|ogg)$/,
+  video_note: /^video\/(webm|mp4|quicktime)$/,
+  voice: /^audio\/(webm|ogg|mp4|mpeg|m4a|x-m4a|aac|wav)$/,
+  audio: /^audio\/(webm|ogg|mp4|mpeg|m4a|x-m4a|aac|wav)$/,
+  file: /^./,
+  sticker: /^(image|video)\/(png|jpeg|jpg|webp|gif|apng|avif|webm|mp4)$/,
+};
+const ANIMATED_MIME = /^image\/(gif|apng)$/;
+
+function mimeAllowed(kind, mime) {
+  const re = MIME_ALLOW[kind] || MIME_ALLOW.file;
+  return re.test(String(mime || ''));
+}
 const INVITE_CODE = String(process.env.INVITE_CODE || '').trim();
 const COOKIE_NAME = 'nest_session';
 const SESSION_TTL = 90 * 24 * 60 * 60 * 1000;
@@ -74,6 +104,71 @@ try {
 }
 
 fs.mkdirSync(MEDIA_DIR, { recursive: true });
+
+/* Uploads live under media/<kind>/<id> so a filesystem backup or a look inside the data
+   directory is readable. Older installs kept everything flat in media/<id>; mediaPath()
+   checks both, so no migration step can break existing chats. */
+const MEDIA_KINDS = ['image', 'video', 'video_note', 'voice', 'audio', 'file', 'sticker', 'gif'];
+for (const kind of MEDIA_KINDS) fs.mkdirSync(path.join(MEDIA_DIR, kind), { recursive: true });
+
+function mediaPath(media) {
+  if (!media) return null;
+  const id = String(media.id || '');
+  if (!/^[a-z0-9]+$/i.test(id)) return null;
+  if (media.kind && MEDIA_KINDS.includes(media.kind)) {
+    const nested = path.join(MEDIA_DIR, media.kind, id);
+    if (fs.existsSync(nested)) return nested;
+  }
+  const flat = path.join(MEDIA_DIR, id);
+  return fs.existsSync(flat) ? flat : null;
+}
+
+function storeMedia(id, kind, buf) {
+  const dir = MEDIA_KINDS.includes(kind) ? path.join(MEDIA_DIR, kind) : MEDIA_DIR;
+  fs.writeFileSync(path.join(dir, id), buf);
+}
+
+function readMediaBytes(media) {
+  try {
+    const file = mediaPath(media);
+    if (!file) return null;
+    return fs.readFileSync(file);
+  } catch (err) {
+    return null;
+  }
+}
+
+/* Animation detection without an image library: read the container markers directly.
+   - GIF: several image descriptors / a NETSCAPE loop block means more than one frame.
+   - PNG/APNG: an `acTL` chunk declares the frame count.
+   - WebP: a `VP8X` header with the animation flag, or an `ANIM` chunk.
+   This decides whether the UI renders a video-like looping element and whether the editor
+   is allowed to flatten the file (it must not flatten an animation). */
+function isAnimatedImage(buf, mime) {
+  if (!Buffer.isBuffer(buf) || buf.length < 16) return false;
+  const type = String(mime || '').toLowerCase();
+  if (type === 'image/gif') {
+    let frames = 0;
+    for (let i = 0; i + 3 < buf.length; i += 1) {
+      if (buf[i] === 0x21 && buf[i + 1] === 0xf9 && buf[i + 2] === 0x04) frames += 1;
+      if (frames > 1) return true;
+    }
+    return false;
+  }
+  if (type === 'image/png' || type === 'image/apng') {
+    return buf.includes(Buffer.from('acTL', 'ascii'));
+  }
+  if (type === 'image/webp') {
+    if (buf.slice(0, 4).toString('ascii') !== 'RIFF') return false;
+    if (buf.includes(Buffer.from('ANIM', 'ascii'))) return true;
+    /* VP8X: animation flag is bit 1 of the feature byte at offset 20. */
+    if (buf.slice(12, 16).toString('ascii') === 'VP8X' && buf.length > 20) {
+      return (buf[20] & 0x02) !== 0;
+    }
+    return false;
+  }
+  return false;
+}
 
 const db = new DatabaseSync(path.join(DATA_DIR, 'nest.db'));
 db.exec(`
@@ -219,8 +314,80 @@ CREATE TABLE IF NOT EXISTS stickers (
 /* migrations for databases created by older Nest versions */
 try { db.exec('ALTER TABLE media ADD COLUMN waveform TEXT'); } catch (err) { /* already present */ }
 try { db.exec('ALTER TABLE sessions ADD COLUMN remember INTEGER NOT NULL DEFAULT 1'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE users ADD COLUMN bio TEXT'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE users ADD COLUMN avatar_media_id TEXT'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE chat_members ADD COLUMN muted_until INTEGER'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE sticker_packs ADD COLUMN creator_id INTEGER'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE sticker_packs ADD COLUMN title TEXT'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE sticker_packs ADD COLUMN slug TEXT'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE sticker_packs ADD COLUMN cover_url TEXT'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE sticker_packs ADD COLUMN is_animated INTEGER NOT NULL DEFAULT 0'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE stickers ADD COLUMN file_url TEXT'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE stickers ADD COLUMN mime_type TEXT'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE stickers ADD COLUMN is_animated INTEGER NOT NULL DEFAULT 0'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE stickers ADD COLUMN order_index INTEGER NOT NULL DEFAULT 0'); } catch (err) { /* already present */ }
 
+/* A user keeps their own list/order of installed packs. The builtin pack is installed for
+   everybody on first boot, and existing owners are backfilled so nothing disappears. */
+db.exec(`
+CREATE TABLE IF NOT EXISTS user_sticker_packs (
+  user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  pack_id    INTEGER NOT NULL REFERENCES sticker_packs(id) ON DELETE CASCADE,
+  position   INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, pack_id)
+);
+CREATE INDEX IF NOT EXISTS idx_usp_user ON user_sticker_packs(user_id, position);
+`);
 
+/* Keep the old columns working as the single source of truth for new writes is the new
+   schema; these helpers mirror the two representations so either can be read. */
+/* One-time backfill for packs created by v3, which only had owner_id/name/icon. Without
+   this the new columns stay NULL and the drawer shows blank titles after an upgrade. */
+try {
+  db.exec("UPDATE sticker_packs SET title = name WHERE title IS NULL AND name IS NOT NULL");
+  db.exec('UPDATE sticker_packs SET creator_id = owner_id WHERE creator_id IS NULL AND owner_id IS NOT NULL');
+  db.exec("UPDATE sticker_packs SET slug = 'pack-' || id WHERE slug IS NULL AND builtin = 0");
+  db.exec('UPDATE stickers SET mime_type = (SELECT mime FROM media WHERE media.id = stickers.media_id) WHERE mime_type IS NULL AND media_id IS NOT NULL');
+  db.exec('UPDATE stickers SET file_url = \'/media/\' || media_id WHERE file_url IS NULL AND media_id IS NOT NULL');
+  /* order_index defaults to 0 for every legacy row; number them so the pack keeps the order
+     it was created in instead of an arbitrary tie-break. */
+  const legacy = db.prepare('SELECT id FROM sticker_packs').all();
+  for (const pack of legacy) {
+    const rows = db.prepare('SELECT id FROM stickers WHERE pack_id = ? ORDER BY id ASC').all(pack.id);
+    rows.forEach((row, index) => {
+      db.prepare('UPDATE stickers SET order_index = ? WHERE id = ? AND order_index = 0').run(index, row.id);
+    });
+  }
+} catch (err) {
+  console.warn('[migrate stickers]', err.message);
+}
+
+function packCreatorId(row) {
+  return row.creator_id != null ? row.creator_id : row.owner_id;
+}
+function packTitle(row) {
+  return row.title != null ? row.title : row.name;
+}
+function ensurePackInstalled(userId, packId, position) {
+  const existing = db.prepare('SELECT 1 FROM user_sticker_packs WHERE user_id = ? AND pack_id = ?').get(userId, packId);
+  if (existing) return;
+  const max = db.prepare('SELECT COALESCE(MAX(position), -1) AS m FROM user_sticker_packs WHERE user_id = ?').get(userId).m;
+  /* Always append at the end. A caller-supplied position is ignored on purpose: explicit
+     positions used to collide with the ones already stored. */
+  db.prepare('INSERT INTO user_sticker_packs(user_id,pack_id,position,created_at) VALUES(?,?,?,?)')
+    .run(userId, packId, max + 1, now());
+}
+function installBuiltinForAll() {
+  const builtin = db.prepare('SELECT id FROM sticker_packs WHERE builtin = 1').all();
+  const users = db.prepare('SELECT id FROM users').all();
+  for (const user of users) {
+    for (const pack of builtin) installPackSafely(user.id, pack.id);
+  }
+}
+function installPackSafely(userId, packId) {
+  try { ensurePackInstalled(userId, packId); } catch (err) { /* duplicate */ }
+}
 
 /* ------------------------------------------------------------------ */
 /* helpers                                                             */
@@ -230,21 +397,28 @@ const now = () => Date.now();
 /* A starter sticker pack so the picker is never empty; image stickers are added per user. */
 function ensureStarterPack() {
   try {
-    const existing = db.prepare('SELECT id FROM sticker_packs WHERE builtin = 1').get();
-    if (existing) return;
+    const existing = db.prepare('SELECT id, name, title FROM sticker_packs WHERE builtin = 1').get();
+    if (existing) {
+      /* Backfill the new columns on installs created before they existed. */
+      if (!existing.title) db.prepare("UPDATE sticker_packs SET title = ?, slug = 'nest-basics' WHERE id = ?").run(existing.name || 'Nest Basics', existing.id);
+      return;
+    }
     const info = db
-      .prepare("INSERT INTO sticker_packs(owner_id,name,icon,builtin,created_at) VALUES(NULL,'Nest Basics','🙂',1,?)")
+      .prepare("INSERT INTO sticker_packs(owner_id,creator_id,name,title,slug,icon,builtin,is_animated,created_at) VALUES(NULL,NULL,'Nest Basics','Nest Basics','nest-basics','🙂',1,0,?)")
       .run(now());
     const packId = Number(info.lastInsertRowid);
     const faces = ['🙂', '😄', '😎', '🤔', '😴', '😭', '🤯', '🥳', '👍', '🙏', '🔥', '💯'];
+    let order = 0;
     for (const f of faces) {
-      db.prepare('INSERT INTO stickers(pack_id,emoji,media_id,created_at) VALUES(?,?,NULL,?)').run(packId, f, now());
+      db.prepare('INSERT INTO stickers(pack_id,emoji,media_id,order_index,created_at) VALUES(?,?,NULL,?,?)').run(packId, f, order, now());
+      order += 1;
     }
   } catch (err) {
     console.warn('[stickers]', err.message);
   }
 }
 ensureStarterPack();
+installBuiltinForAll();
 const USERNAME_RE = /^[a-z0-9_]{3,24}$/;
 
 function cleanText(value, max) {
@@ -352,6 +526,8 @@ function publicUser(row) {
     username: row.username,
     displayName: row.display_name,
     color: row.color,
+    bio: row.bio || '',
+    avatarUrl: row.avatar_media_id ? '/media/' + row.avatar_media_id : null,
     lastSeen: row.last_seen,
     online: isOnline(row.id),
   };
@@ -510,6 +686,9 @@ function pushNewMessage(chatId, message) {
     if (isOnline(member.id)) continue;
     const mem = membership(chatId, member.id);
     if (mem && message.seq <= (mem.last_read_seq || 0)) continue;
+    /* Mute silences the push but nothing else: the unread counter still grows, so the chat
+       badge stays truthful when the user comes back. */
+    if (mem && mem.muted_until && mem.muted_until > now()) continue;
     sendPushToUser(member.id, payload).catch((err) => console.warn('[push]', err.message));
   }
 }
@@ -569,6 +748,8 @@ function chatPayload(chatId, viewerId) {
     members,
     other,
     unread,
+    mutedUntil: mem.muted_until || null,
+    muted: !!(mem.muted_until && mem.muted_until > now()),
     lastMessage: last ? serializeMessage(last) : null,
     pinnedCount: db.prepare('SELECT COUNT(*) AS c FROM pins WHERE chat_id = ?').get(chatId).c,
     color: other ? other.color : chat.type === 'channel' ? '#6c8ebf' : '#5aa9e6',
@@ -858,8 +1039,12 @@ app.get('/api/config', (_req, res) => {
     push: !!webpush,
     vapidPublicKey,
     turn: !!TURN_URLS.length,
+    /* Per-kind limits are the single source of truth; the client mirrors them so a file the
+       server would accept is never refused by the browser first. */
+    limits: LIMITS,
     maxMedia: MAX_MEDIA,
     maxFile: MAX_FILE,
+    callRingSeconds: 35,
     /* The GIF picker talks only to this origin: the backend proxies and caches Tenor
        thumbnails, so the client never needs an external host in img-src/connect-src. */
     gifs: true,
@@ -951,8 +1136,12 @@ app.get('/media/:id', (req, res) => {
   if (!user) return res.status(401).send('Unauthorized');
   const media = db.prepare('SELECT * FROM media WHERE id = ?').get(req.params.id);
   if (!media) return res.status(404).send('Not found');
+  /* Sticker images are shared by design: a pack installed from another account (or a
+     sticker someone sent) has to render for the recipient, and the same file backs every
+     copy of it. IDs are 128-bit random, so this is not a listing surface. */
   const allowed =
     media.owner_id === user.id ||
+    media.kind === 'sticker' ||
     !!db
       .prepare(
         `SELECT 1 FROM messages m
@@ -961,28 +1150,79 @@ app.get('/media/:id', (req, res) => {
       )
       .get(user.id, media.id);
   if (!allowed) return res.status(403).send('Forbidden');
-  const file = path.join(MEDIA_DIR, media.id);
-  if (!fs.existsSync(file)) return res.status(404).send('Not found');
+  const file = mediaPath(media);
+  if (!file) return res.status(404).send('Not found');
   const inline = /^(image|video|audio)\//.test(media.mime);
   const safeName = String(media.name || media.id).replace(/["\r\n]/g, '_');
   res.setHeader('Content-Type', media.mime);
   res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+  res.setHeader('Accept-Ranges', 'bytes');
   res.setHeader(
     'Content-Disposition',
     (inline ? 'inline' : 'attachment') +
       '; filename="' + safeName.replace(/[^\x20-\x7e]/g, '_') + '"; filename*=UTF-8\'\'' + encodeURIComponent(safeName)
   );
-  res.sendFile(file, (err) => {
-    if (err && !res.headersSent) res.status(404).end();
+  /* sendFile handles Range/206/416 itself once Accept-Ranges is advertised, which is what
+     makes seeking in audio and video notes work in Safari and Android Chrome.
+
+     The callback must forward the real status: an unsatisfiable range is a 416 and a
+     permission/system error is a 500. Collapsing everything to 404 made a truncated seek
+     look like a deleted file, and the player gave up instead of clamping the range. */
+  res.sendFile(mediaPath(media), (err) => {
+    if (!err || res.headersSent) return;
+    const status = err.status || err.statusCode || 500;
+    if (status === 404) return res.status(404).end();
+    if (status === 416) return res.status(416).set('Content-Range', 'bytes */' + media.size).end();
+    if (status === 412) return res.status(412).end();
+    res.status(status >= 400 && status < 600 ? status : 500).end();
   });
 });
+
+/* Per-user upload budget. A phone stuck in a retry loop (or a stolen token) can otherwise
+   fill the disk with silent 16000-byte aborts. The bucket is deliberately generous —
+   120 uploads / 10 minutes per user — because a normal chat never comes close, and it is
+   in-memory so a restart clears it. */
+const UPLOAD_BUDGET = { max: 120, windowMs: 10 * 60 * 1000 };
+const uploadBuckets = new Map();
+
+function uploadAllowed(userId) {
+  const nowMs = now();
+  const state = uploadBuckets.get(userId);
+  if (!state || nowMs - state.start > UPLOAD_BUDGET.windowMs) {
+    uploadBuckets.set(userId, { start: nowMs, count: 1 });
+    return { ok: true, retryAfter: 0 };
+  }
+  state.count += 1;
+  if (state.count > UPLOAD_BUDGET.max) {
+    return { ok: false, retryAfter: Math.ceil((state.start + UPLOAD_BUDGET.windowMs - nowMs) / 1000) };
+  }
+  return { ok: true, retryAfter: 0 };
+}
+
+/* Stale buckets would leak one entry per user forever; a periodic sweep is cheaper than
+   wiring a timer per entry. */
+setInterval(() => {
+  const cutoff = now() - UPLOAD_BUDGET.windowMs;
+  for (const [userId, state] of uploadBuckets) {
+    if (state.start < cutoff) uploadBuckets.delete(userId);
+  }
+}, 5 * 60 * 1000).unref();
+
+function uploadGate(req, res) {
+  const verdict = uploadAllowed(req.user.id);
+  if (verdict.ok) return true;
+  res.set('Retry-After', String(verdict.retryAfter));
+  res.status(429).json({ error: 'Too many uploads. Try again in ' + Math.ceil(verdict.retryAfter / 60) + ' min.' });
+  return false;
+}
 
 /* raw upload (must be before express.json) */
 app.post(
   '/api/chats/:id/upload',
   requireAuth,
-  express.raw({ type: () => true, limit: '26mb' }),
+  express.raw({ type: () => true, limit: '52mb' }),
   (req, res) => {
+    if (!uploadGate(req, res)) return;
     try {
       const chatId = Number(req.params.id);
       if (!membership(chatId, req.user.id)) return res.status(403).json({ error: 'Not a member' });
@@ -991,7 +1231,7 @@ app.post(
 
       let kind = String(req.query.kind || 'file');
       if (!['image', 'video', 'video_note', 'voice', 'audio', 'file', 'sticker'].includes(kind)) kind = 'file';
-      const mime = String(req.headers['content-type'] || 'application/octet-stream').split(';')[0].trim();
+      const mime = String(req.headers['content-type'] || 'application/octet-stream').split(';')[0].trim().toLowerCase();
       const name = cleanText(req.query.name, 120).replace(/[\/\\]/g, '_') || 'file';
       const duration = Math.max(0, Math.min(3600, Number(req.query.duration) || 0));
       const width = Math.max(0, Math.min(20000, Number(req.query.width) || 0));
@@ -1005,23 +1245,22 @@ app.post(
         : [];
       const waveformJson = waveform.length ? JSON.stringify(waveform) : null;
 
-      if (kind === 'image' && !/^image\/(png|jpeg|gif|webp|avif)$/.test(mime)) {
-        return res.status(415).json({ error: 'Unsupported image type' });
+      if (!mime || mime === 'application/octet-stream') {
+        return res.status(415).json({ error: 'Missing content type' });
       }
-      if ((kind === 'video' || kind === 'video_note') && !/^video\//.test(mime)) {
-        return res.status(415).json({ error: 'Unsupported video type' });
+      /* A recorder that produced no data still sends a valid Content-Type; a truncated
+         upload must not be stored as a playable-looking file that fails in the player. */
+      if (buf.length < 32) return res.status(400).json({ error: 'Upload too small' });
+      if (!mimeAllowed(kind, mime)) {
+        return res.status(415).json({ error: 'Unsupported ' + kind + ' type: ' + mime });
       }
-      if ((kind === 'voice' || kind === 'audio') && !/^audio\//.test(mime)) {
-        return res.status(415).json({ error: 'Unsupported audio type' });
+      const limit = LIMITS[kind] || LIMITS.file;
+      if (buf.length > limit) {
+        return res.status(413).json({ error: 'File too large (max ' + Math.round(limit / 1048576) + ' MB)' });
       }
-      if (kind === 'sticker' && !/^(image|video)\//.test(mime)) {
-        return res.status(415).json({ error: 'Unsupported sticker type' });
-      }
-      const limit = kind === 'file' ? MAX_FILE : MAX_MEDIA;
-      if (buf.length > limit) return res.status(413).json({ error: 'File too large' });
 
       const id = crypto.randomBytes(16).toString('hex');
-      fs.writeFileSync(path.join(MEDIA_DIR, id), buf);
+      storeMedia(id, kind, buf);
       db.prepare(
         'INSERT INTO media(id,owner_id,kind,mime,size,name,duration,width,height,waveform,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)'
       ).run(id, req.user.id, kind, mime, buf.length, name, duration || null, width || null, height || null, waveformJson, now());
@@ -1053,21 +1292,27 @@ app.use(express.json({ limit: '2mb' }));
 app.post(
   '/api/stickers/upload',
   requireAuth,
-  express.raw({ type: () => true, limit: '6mb' }),
+  express.raw({ type: () => true, limit: '9mb' }),
   (req, res) => {
+    if (!uploadGate(req, res)) return;
     try {
       const buf = req.body;
       if (!Buffer.isBuffer(buf) || !buf.length) return res.status(400).json({ error: 'Empty upload' });
-      const mime = String(req.headers['content-type'] || 'application/octet-stream').split(';')[0].trim();
-      if (!/^(image|video)\//.test(mime)) return res.status(415).json({ error: 'Stickers must be image or video' });
-      if (buf.length > 5 * 1024 * 1024) return res.status(413).json({ error: 'Sticker too large (max 5 MB)' });
+      const mime = String(req.headers['content-type'] || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+      if (!mimeAllowed('sticker', mime)) {
+        return res.status(415).json({ error: 'Stickers must be PNG, WebP, JPEG, GIF, APNG or a short video' });
+      }
+      if (buf.length > LIMITS.sticker) {
+        return res.status(413).json({ error: 'Sticker too large (max ' + Math.round(LIMITS.sticker / 1048576) + ' MB)' });
+      }
       const name = cleanText(req.query.name, 120).replace(/[\/\\]/g, '_') || 'sticker';
       const id = crypto.randomBytes(16).toString('hex');
-      fs.writeFileSync(path.join(MEDIA_DIR, id), buf);
+      storeMedia(id, 'sticker', buf);
+      const animated = isAnimatedImage(buf, mime);
       db.prepare(
         'INSERT INTO media(id,owner_id,kind,mime,size,name,created_at) VALUES(?,?,?,?,?,?,?)'
       ).run(id, req.user.id, 'sticker', mime, buf.length, name, now());
-      res.json({ media: { id, kind: 'sticker', mime, size: buf.length, name } });
+      res.json({ media: { id, kind: 'sticker', mime, size: buf.length, name, animated } });
     } catch (err) {
       console.error('[sticker upload]', err);
       res.status(500).json({ error: 'Upload failed' });
@@ -1214,10 +1459,58 @@ app.patch('/api/me', requireAuth, (req, res) => {
   if (displayName) {
     db.prepare('UPDATE users SET display_name = ? WHERE id = ?').run(displayName, req.user.id);
   }
+  /* Bio is free text: keep the line breaks, cap the length, and allow clearing it. */
+  if (typeof req.body.bio === 'string') {
+    const bio = cleanText(req.body.bio, 300);
+    db.prepare('UPDATE users SET bio = ? WHERE id = ?').run(bio || null, req.user.id);
+  }
+  /* Avatar is an uploaded image id owned by this user; passing null clears it. */
+  if (req.body.avatarMediaId !== undefined) {
+    const mediaId = req.body.avatarMediaId ? cleanText(req.body.avatarMediaId, 64) : null;
+    if (mediaId) {
+      const media = db.prepare('SELECT * FROM media WHERE id = ?').get(mediaId);
+      if (!media || media.owner_id !== req.user.id || !/^image\//.test(media.mime)) {
+        return res.status(400).json({ error: 'Avatar must be an image you uploaded' });
+      }
+    }
+    db.prepare('UPDATE users SET avatar_media_id = ? WHERE id = ?').run(mediaId, req.user.id);
+  }
   const updated = publicUser(userById(req.user.id));
   io.emit('user:updated', updated);
   res.json({ user: updated });
 });
+
+/* Avatar upload. Deliberately not routed through /api/chats/:id/upload: a profile photo is
+   not attached to any chat, and requiring an open chat to change it was a real dead end. */
+app.post(
+  '/api/me/avatar',
+  requireAuth,
+  express.raw({ type: () => true, limit: '10mb' }),
+  (req, res) => {
+    if (!uploadGate(req, res)) return;
+    try {
+      const buf = req.body;
+      if (!Buffer.isBuffer(buf) || buf.length < 32) return res.status(400).json({ error: 'Empty upload' });
+      const mime = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+      if (!/^image\/(png|jpeg|webp)$/.test(mime)) {
+        return res.status(415).json({ error: 'Avatar must be PNG, JPEG or WebP' });
+      }
+      if (buf.length > LIMITS.image) return res.status(413).json({ error: 'Avatar too large' });
+      const id = crypto.randomBytes(16).toString('hex');
+      storeMedia(id, 'image', buf);
+      db.prepare(
+        'INSERT INTO media(id,owner_id,kind,mime,size,name,created_at) VALUES(?,?,?,?,?,?,?)'
+      ).run(id, req.user.id, 'image', mime, buf.length, 'avatar', now());
+      db.prepare('UPDATE users SET avatar_media_id = ? WHERE id = ?').run(id, req.user.id);
+      const updated = publicUser(userById(req.user.id));
+      io.emit('user:updated', updated);
+      res.json({ user: updated });
+    } catch (err) {
+      console.error('[avatar]', err);
+      res.status(500).json({ error: 'Upload failed' });
+    }
+  }
+);
 
 app.post('/api/me/password', requireAuth, (req, res) => {
   try {
@@ -1611,15 +1904,121 @@ app.post('/api/messages/:id/forward', requireAuth, (req, res) => {
   }
 });
 
+/* ---------------- profiles & directory ---------------- */
+
+/* The New Chat screen wants everybody, alphabetically, with presence. Paging is not
+   needed for a friends-and-family server, but the cap keeps a runaway insert out. */
+app.get('/api/users/directory', requireAuth, (req, res) => {
+  const rows = db
+    .prepare('SELECT * FROM users ORDER BY display_name COLLATE NOCASE ASC, username ASC LIMIT 2000')
+    .all();
+  const users = rows
+    .filter((u) => u.id !== req.user.id)
+    .map((u) => ({
+      ...publicUser(u),
+      directChatId: db
+        .prepare(
+          `SELECT c.id FROM chats c
+             JOIN chat_members a ON a.chat_id = c.id AND a.user_id = ?
+             JOIN chat_members b ON b.chat_id = c.id AND b.user_id = ?
+            WHERE c.type = 'dm' LIMIT 1`
+        )
+        .get(req.user.id, u.id)?.id || null,
+    }));
+  res.json({ users });
+});
+
+app.get('/api/users/:id', requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  const user = userById(id);
+  if (!user) return res.status(404).json({ error: 'User not found' });
+  /* Shared chats, so a profile can offer Message / Call immediately. */
+  const shared = db
+    .prepare(
+      `SELECT c.id, c.type FROM chats c
+         JOIN chat_members me ON me.chat_id = c.id AND me.user_id = ?
+         JOIN chat_members them ON them.chat_id = c.id AND them.user_id = ?
+        ORDER BY c.id DESC`
+    )
+    .all(req.user.id, id);
+  const dm = shared.find((c) => c.type === 'dm') || null;
+
+  /* Shared media across the chats both people belong to, grouped for the profile tabs. */
+  const mediaRows = db
+    .prepare(
+      `SELECT m.kind, m.id, m.mime, m.name, m.duration, msg.created_at
+         FROM messages msg
+         JOIN media m ON m.id = msg.media_id
+         JOIN chat_members cm ON cm.chat_id = msg.chat_id AND cm.user_id = ?
+        WHERE msg.sender_id = ? AND msg.deleted_at IS NULL
+        ORDER BY msg.created_at DESC LIMIT 120`
+    )
+    .all(req.user.id, id);
+  const bucket = { photo: [], video: [], voice: [], file: [] };
+  for (const row of mediaRows) {
+    const key = row.kind === 'image' || row.kind === 'sticker' ? 'photo'
+      : row.kind === 'video' || row.kind === 'video_note' ? 'video'
+        : row.kind === 'voice' || row.kind === 'audio' ? 'voice' : 'file';
+    if (bucket[key].length < 48) {
+      bucket[key].push({ id: row.id, url: '/media/' + row.id, kind: row.kind, mime: row.mime, name: row.name, duration: row.duration, createdAt: row.created_at });
+    }
+  }
+  res.json({
+    user: publicUser(user),
+    directChatId: dm ? dm.id : null,
+    sharedChats: shared,
+    media: bucket,
+  });
+});
+
+/* ---------------- chat actions from the header menu ---------------- */
+
+app.post('/api/chats/:id/mute', requireAuth, (req, res) => {
+  const chatId = Number(req.params.id);
+  if (!membership(chatId, req.user.id)) return res.status(404).json({ error: 'Chat not found' });
+  const hours = Number(req.body && req.body.hours);
+  /* 0 or negative unmutes; anything else is a duration in hours. */
+  const until = hours > 0 ? now() + Math.min(hours, 24 * 365) * 3600 * 1000 : null;
+  db.prepare('UPDATE chat_members SET muted_until = ? WHERE chat_id = ? AND user_id = ?').run(until, chatId, req.user.id);
+  res.json({ ok: true, mutedUntil: until });
+});
+
+/* Clear history for me only: messages are hidden from my list, untouched for everyone else. */
+app.delete('/api/chats/:id/messages', requireAuth, (req, res) => {
+  const chatId = Number(req.params.id);
+  if (!membership(chatId, req.user.id)) return res.status(404).json({ error: 'Chat not found' });
+  const rows = db.prepare('SELECT id FROM messages WHERE chat_id = ?').all(chatId);
+  const stmt = db.prepare('INSERT OR IGNORE INTO hidden_messages(user_id, message_id) VALUES(?,?)');
+  tx(() => { for (const row of rows) stmt.run(req.user.id, row.id); });
+  res.json({ ok: true, hidden: rows.length });
+});
+
+/* Search inside one chat. Results carry the sequence so the client can scroll to them. */
+app.get('/api/chats/:id/search', requireAuth, (req, res) => {
+  const chatId = Number(req.params.id);
+  if (!membership(chatId, req.user.id)) return res.status(403).json({ error: 'Not a member' });
+  const q = cleanText(req.query.q, 80);
+  if (q.length < 2) return res.json({ messages: [] });
+  const rows = db
+    .prepare(
+      `SELECT * FROM messages
+        WHERE chat_id = ? AND deleted_at IS NULL AND text LIKE ?
+          AND id NOT IN (SELECT message_id FROM hidden_messages WHERE user_id = ?)
+        ORDER BY seq DESC LIMIT 50`
+    )
+    .all(chatId, '%' + q.replace(/[%_]/g, (c) => '\\' + c) + '%', req.user.id);
+  res.json({ messages: rows.map(serializeMessage) });
+});
+
 /* ------------------------------------------------------------------ */
 /* ---------------- stickers ---------------- */
 function serializePack(row) {
   if (!row) return null;
   const stickers = db
     .prepare(
-      `SELECT s.id, s.emoji, s.media_id, m.mime, m.size
+      `SELECT s.id, s.emoji, s.media_id, s.is_animated, s.order_index, m.mime, m.size
        FROM stickers s LEFT JOIN media m ON m.id = s.media_id
-       WHERE s.pack_id = ? ORDER BY s.id ASC`
+       WHERE s.pack_id = ? ORDER BY s.order_index ASC, s.id ASC`
     )
     .all(row.id)
     .map((s) => ({
@@ -1627,63 +2026,145 @@ function serializePack(row) {
       emoji: s.emoji,
       mediaId: s.media_id,
       mime: s.mime || '',
+      animated: !!(s.is_animated || ANIMATED_MIME.test(s.mime || '')),
       url: s.media_id ? '/media/' + s.media_id : null,
     }));
+  const animated = stickers.some((s) => s.animated);
   return {
     id: row.id,
-    name: row.name,
+    name: packTitle(row),
+    title: packTitle(row),
+    slug: row.slug || null,
     icon: row.icon,
+    coverUrl: row.cover_url || (stickers[0] && stickers[0].url) || null,
+    isAnimated: !!(row.is_animated || animated),
     builtin: !!row.builtin,
-    ownerId: row.owner_id,
+    ownerId: packCreatorId(row),
+    creatorId: packCreatorId(row),
     stickers,
   };
 }
 
 app.get('/api/stickers', requireAuth, (req, res) => {
+  /* Installed packs in the user's own order; the owner's packs are auto-installed so a
+     freshly created pack never has to be "added" manually. */
+  const own = db.prepare('SELECT id FROM sticker_packs WHERE builtin = 0 AND (creator_id = ? OR owner_id = ?)').all(req.user.id, req.user.id);
+  for (const row of own) installPackSafely(req.user.id, row.id);
+  for (const row of db.prepare('SELECT id FROM sticker_packs WHERE builtin = 1').all()) installPackSafely(req.user.id, row.id);
+
   const packs = db
-    .prepare('SELECT * FROM sticker_packs WHERE builtin = 1 OR owner_id = ? ORDER BY builtin DESC, id ASC')
+    .prepare(
+      `SELECT p.* FROM user_sticker_packs usp
+       JOIN sticker_packs p ON p.id = usp.pack_id
+       WHERE usp.user_id = ?
+       ORDER BY p.builtin DESC, usp.position ASC, usp.created_at ASC`
+    )
     .all(req.user.id)
     .map(serializePack);
   res.json({ packs });
 });
 
 app.post('/api/stickers/packs', requireAuth, (req, res) => {
-  const name = cleanText(req.body && req.body.name, 40);
+  const name = cleanText((req.body && (req.body.title || req.body.name)), 40);
   const icon = cleanText(req.body && req.body.icon, 16) || '⭐';
   if (!name) return res.status(400).json({ error: 'Pack name required' });
   const info = db
-    .prepare('INSERT INTO sticker_packs(owner_id,name,icon,builtin,created_at) VALUES(?,?,?,0,?)')
-    .run(req.user.id, name, icon, now());
-  res.json({ pack: serializePack(db.prepare('SELECT * FROM sticker_packs WHERE id = ?').get(Number(info.lastInsertRowid))) });
+    .prepare('INSERT INTO sticker_packs(owner_id,creator_id,name,title,icon,builtin,is_animated,created_at) VALUES(?,?,?,?,?,0,0,?)')
+    .run(req.user.id, req.user.id, name, name, icon, now());
+  const id = Number(info.lastInsertRowid);
+  installPackSafely(req.user.id, id);
+  res.json({ pack: serializePack(db.prepare('SELECT * FROM sticker_packs WHERE id = ?').get(id)) });
+});
+
+app.patch('/api/stickers/packs/:id', requireAuth, (req, res) => {
+  const pack = db.prepare('SELECT * FROM sticker_packs WHERE id = ?').get(Number(req.params.id));
+  if (!pack || pack.builtin || packCreatorId(pack) !== req.user.id) {
+    return res.status(404).json({ error: 'Pack not found' });
+  }
+  const title = cleanText(req.body && req.body.title, 40);
+  const icon = cleanText(req.body && req.body.icon, 16);
+  if (title) db.prepare('UPDATE sticker_packs SET title = ?, name = ? WHERE id = ?').run(title, title, pack.id);
+  if (icon) db.prepare('UPDATE sticker_packs SET icon = ? WHERE id = ?').run(icon, pack.id);
+  res.json({ pack: serializePack(db.prepare('SELECT * FROM sticker_packs WHERE id = ?').get(pack.id)) });
 });
 
 app.delete('/api/stickers/packs/:id', requireAuth, (req, res) => {
-  const pack = db
-    .prepare('SELECT * FROM sticker_packs WHERE id = ? AND owner_id = ? AND builtin = 0')
-    .get(Number(req.params.id), req.user.id);
-  if (!pack) return res.status(404).json({ error: 'Pack not found' });
+  const pack = db.prepare('SELECT * FROM sticker_packs WHERE id = ?').get(Number(req.params.id));
+  if (!pack || pack.builtin || packCreatorId(pack) !== req.user.id) {
+    return res.status(404).json({ error: 'Pack not found' });
+  }
   db.prepare('DELETE FROM sticker_packs WHERE id = ?').run(pack.id);
   res.json({ ok: true });
 });
 
-app.post('/api/stickers/packs/:id/stickers', requireAuth, (req, res) => {
-  const pack = db
-    .prepare('SELECT * FROM sticker_packs WHERE id = ? AND owner_id = ? AND builtin = 0')
-    .get(Number(req.params.id), req.user.id);
+/* Install / uninstall someone else's pack: the junction table is per user, so an uninstall
+   only hides it for that account. */
+app.post('/api/stickers/packs/:id/install', requireAuth, (req, res) => {
+  const pack = db.prepare('SELECT * FROM sticker_packs WHERE id = ?').get(Number(req.params.id));
   if (!pack) return res.status(404).json({ error: 'Pack not found' });
+  if (pack.builtin === 0 && packCreatorId(pack) !== req.user.id && pack.private) {
+    return res.status(403).json({ error: 'This pack is private' });
+  }
+  ensurePackInstalled(req.user.id, pack.id);
+  res.json({ ok: true, pack: serializePack(pack) });
+});
+
+app.delete('/api/stickers/packs/:id/install', requireAuth, (req, res) => {
+  const pack = db.prepare('SELECT * FROM sticker_packs WHERE id = ?').get(Number(req.params.id));
+  if (!pack) return res.status(404).json({ error: 'Pack not found' });
+  if (pack.builtin) return res.status(400).json({ error: 'The built-in pack cannot be removed' });
+  db.prepare('DELETE FROM user_sticker_packs WHERE user_id = ? AND pack_id = ?').run(req.user.id, pack.id);
+  res.json({ ok: true });
+});
+
+/* Persist the drawer order from a drag or a "move up" action. */
+app.patch('/api/stickers/order', requireAuth, (req, res) => {
+  const ids = Array.isArray(req.body && req.body.packIds) ? req.body.packIds.map(Number).filter(Number.isFinite) : [];
+  if (!ids.length) return res.status(400).json({ error: 'packIds required' });
+  /* The client sends only the packs it can see. Everything it did not mention is appended
+     in its previous order, so the result is a total order with no duplicate positions —
+     duplicates made the drawer shuffle between reloads. */
+  const rest = db
+    .prepare(
+      `SELECT pack_id FROM user_sticker_packs
+        WHERE user_id = ? AND pack_id NOT IN (${ids.map(() => '?').join(',')})
+        ORDER BY position ASC, created_at ASC`
+    )
+    .all(req.user.id, ...ids)
+    .map((r) => r.pack_id);
+  const finalOrder = ids.concat(rest);
+  tx(() => {
+    finalOrder.forEach((packId, index) => {
+      db.prepare('UPDATE user_sticker_packs SET position = ? WHERE user_id = ? AND pack_id = ?')
+        .run(index, req.user.id, packId);
+    });
+  });
+  res.json({ ok: true, order: finalOrder });
+});
+
+app.post('/api/stickers/packs/:id/stickers', requireAuth, (req, res) => {
+  const pack = db.prepare('SELECT * FROM sticker_packs WHERE id = ?').get(Number(req.params.id));
+  if (!pack || pack.builtin || packCreatorId(pack) !== req.user.id) {
+    return res.status(404).json({ error: 'Pack not found' });
+  }
   const mediaId = cleanText(req.body && req.body.mediaId, 64);
   const emoji = cleanText(req.body && req.body.emoji, 16) || '🙂';
   const media = mediaId ? db.prepare('SELECT * FROM media WHERE id = ?').get(mediaId) : null;
   if (!media) return res.status(400).json({ error: 'Sticker media required' });
+  if (media.owner_id !== req.user.id) return res.status(403).json({ error: 'Not your media' });
+  const animated = isAnimatedImage(readMediaBytes(media), media.mime);
+  const max = db.prepare('SELECT COALESCE(MAX(order_index), -1) AS m FROM stickers WHERE pack_id = ?').get(pack.id).m;
   const info = db
-    .prepare('INSERT INTO stickers(pack_id,emoji,media_id,created_at) VALUES(?,?,?,?)')
-    .run(pack.id, emoji, mediaId, now());
+    .prepare('INSERT INTO stickers(pack_id,emoji,media_id,file_url,mime_type,is_animated,order_index,created_at) VALUES(?,?,?,?,?,?,?,?)')
+    .run(pack.id, emoji, mediaId, '/media/' + mediaId, media.mime, animated ? 1 : 0, max + 1, now());
+  if (animated) db.prepare('UPDATE sticker_packs SET is_animated = 1 WHERE id = ?').run(pack.id);
   res.json({
     sticker: {
       id: Number(info.lastInsertRowid),
       emoji,
       mediaId,
       mime: media.mime,
+      animated,
       url: '/media/' + mediaId,
     },
   });
@@ -1692,11 +2173,11 @@ app.post('/api/stickers/packs/:id/stickers', requireAuth, (req, res) => {
 app.delete('/api/stickers/:id', requireAuth, (req, res) => {
   const sticker = db
     .prepare(
-      `SELECT s.*, p.owner_id, p.builtin FROM stickers s
+      `SELECT s.*, p.owner_id, p.creator_id, p.builtin FROM stickers s
        JOIN sticker_packs p ON p.id = s.pack_id WHERE s.id = ?`
     )
     .get(Number(req.params.id));
-  if (!sticker || sticker.builtin || sticker.owner_id !== req.user.id) {
+  if (!sticker || sticker.builtin || packCreatorId(sticker) !== req.user.id) {
     return res.status(404).json({ error: 'Sticker not found' });
   }
   db.prepare('DELETE FROM stickers WHERE id = ?').run(sticker.id);
@@ -1999,8 +2480,70 @@ app.get('/emoji-index.json', (_req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'emoji-index.json'));
 });
 
-/* static frontend last */
-app.use(express.static(path.join(__dirname, 'public'), { index: 'index.html', maxAge: 0 }));
+/* Static frontend, served through a gzip cache.
+
+   app.js is ~230 KB of plain JavaScript and the HTML shell ~80 KB. On a phone over mobile
+   data that is seconds of blocking transfer, which is the real cause of "refresh is
+   extremely slow". Compression is done with node:zlib rather than the `compression`
+   package so the server keeps its three dependencies and works offline on Termux.
+
+   The gzip buffer is cached in memory keyed by path+mtime+size, so a deploy invalidates it
+   automatically and no stale bytes are ever served. */
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const COMPRESSIBLE = /\.(js|css|html?|json|svg|webmanifest|txt|map)$/i;
+const gzipCache = new Map();
+
+function gzipFor(filePath) {
+  const stat = fs.statSync(filePath);
+  const key = filePath + ':' + stat.mtimeMs + ':' + stat.size;
+  const hit = gzipCache.get(key);
+  if (hit) return hit;
+  const raw = fs.readFileSync(filePath);
+  const buf = zlib.gzipSync(raw, { level: 6 });
+  gzipCache.set(key, buf);
+  /* Bound the cache: a handful of assets, but never let a pathological deploy grow it. */
+  if (gzipCache.size > 64) {
+    for (const k of gzipCache.keys()) {
+      gzipCache.delete(k);
+      if (gzipCache.size <= 48) break;
+    }
+  }
+  return buf;
+}
+
+app.use((req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+  if (!COMPRESSIBLE.test(req.path)) return next();
+  const rel = decodeURIComponent(req.path).replace(/^\/+/, '') || 'index.html';
+  const filePath = path.resolve(PUBLIC_DIR, rel);
+  if (!filePath.startsWith(PUBLIC_DIR + path.sep)) return next();
+  let stat;
+  try { stat = fs.statSync(filePath); } catch (err) { return next(); }
+  if (!stat.isFile()) return next();
+
+  const etag = 'W/"' + stat.size.toString(16) + '-' + Math.floor(stat.mtimeMs).toString(16) + '"';
+  const cacheControl = /\.html?$/i.test(filePath) ? 'no-cache' : 'public, max-age=300, must-revalidate';
+  res.setHeader('Cache-Control', cacheControl);
+  res.setHeader('ETag', etag);
+  res.setHeader('Vary', 'Accept-Encoding');
+  res.setHeader('Last-Modified', stat.mtime.toUTCString());
+  if (req.headers['if-none-match'] === etag) return res.status(304).end();
+
+  const type = express.static.mime.lookup(filePath);
+  if (type) res.setHeader('Content-Type', type);
+  const accepts = String(req.headers['accept-encoding'] || '');
+  if (!/\bgzip\b/.test(accepts)) {
+    res.setHeader('Content-Length', stat.size);
+    return res.sendFile(filePath);
+  }
+  let buf;
+  try { buf = gzipFor(filePath); } catch (err) { return next(); }
+  res.setHeader('Content-Encoding', 'gzip');
+  res.setHeader('Content-Length', buf.length);
+  res.end(req.method === 'HEAD' ? undefined : buf);
+});
+
+app.use(express.static(PUBLIC_DIR, { index: 'index.html', maxAge: 0 }));
 
 app.use((err, _req, res, _next) => {
   /* A phone on mobile data drops the connection halfway through an upload all the time:
@@ -2010,6 +2553,14 @@ app.use((err, _req, res, _next) => {
   const aborted = err && (err.code === 'ECONNABORTED' || err.type === 'request.aborted' || err.message === 'request aborted');
   if (aborted) {
     if (!res.headersSent && !res.writableEnded) res.status(499).end();
+    return;
+  }
+  /* A body-parser 413 is a normal client mistake (a 60 MB file), not a server fault: answer
+     with a useful message and do not dump a stack trace for it. */
+  if (err && (err.status === 413 || err.type === 'entity.too.large')) {
+    if (!res.headersSent && !res.writableEnded) {
+      res.status(413).json({ error: 'Upload exceeds the ' + Math.round(MAX_FILE / 1048576) + ' MB ceiling' });
+    }
     return;
   }
   console.error('[http]', err);

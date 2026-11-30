@@ -1,6 +1,9 @@
 /* Nest service worker: Web Push delivery, notification clicks, offline shell. */
-const VERSION = 'nest-v3';
-const SHELL = ['/', '/app.js', '/icon.svg', '/manifest.webmanifest', '/emoji-index.json'];
+const VERSION = 'nest-v4';
+/* Only the offline fallback shell is precached. app.js and index.html are fetched
+   network-first: a cache-first app.js is how a deploy keeps running old code on a phone
+   for days, which is exactly the bug this version fixes. */
+const SHELL = ['/', '/icon.svg', '/manifest.webmanifest', '/emoji-index.json'];
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
@@ -26,24 +29,44 @@ self.addEventListener('fetch', (event) => {
 
   if (req.mode === 'navigate') {
     event.respondWith(
-      fetch(req)
-        .then((res) => {
+      (async () => {
+        try {
+          const res = await Promise.race([
+            fetch(req),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 8000)),
+          ]);
           const copy = res.clone();
           caches.open(VERSION).then((c) => c.put('/', copy)).catch(() => undefined);
           return res;
-        })
-        .catch(() => caches.match('/').then((r) => r || fetch(req)))
+        } catch (err) {
+          return (await caches.match('/')) || fetch(req);
+        }
+      })()
     );
     return;
   }
 
-  if (SHELL.includes(url.pathname)) {
+  /* Network-first with a cache fallback for the app code too, and a hard 6 s guard so a
+     flaky radio cannot leave the page waiting on a request that is never going to finish. */
+  if (SHELL.includes(url.pathname) || url.pathname === '/app.js' || url.pathname === '/styles.css') {
     event.respondWith(
-      caches.match(req).then((hit) => hit || fetch(req).then((res) => {
-        const copy = res.clone();
-        caches.open(VERSION).then((c) => c.put(req, copy)).catch(() => undefined);
-        return res;
-      }))
+      (async () => {
+        try {
+          const res = await Promise.race([
+            fetch(req),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 6000)),
+          ]);
+          if (res && res.ok) {
+            const copy = res.clone();
+            caches.open(VERSION).then((c) => c.put(req, copy)).catch(() => undefined);
+          }
+          return res;
+        } catch (err) {
+          const hit = await caches.match(req);
+          if (hit) return hit;
+          throw err;
+        }
+      })()
     );
   }
 });

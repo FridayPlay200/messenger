@@ -14,9 +14,20 @@ Built for a Tecno Spark 20 running Termux 24/7, reachable from any phone through
 - Pinned messages, forwarding
 - Photos (auto-compressed), video, files, GIFs, voice messages, stickers
 - **One smart record button**: tap to switch voice ↔ video, hold to record, swipe up to lock, slide away to cancel
-- **Voice messages with a real Telegram-style waveform** (recorded from the microphone)
-- **Circular video messages** that expand to a full-screen circle and unmute on tap; front/rear camera flip mid-recording
+- **Voice messages with a real Telegram-style waveform** (recorded from the microphone) — sent on release
+- **Circular video messages**, 90 s max, with a live SVG ring that turns amber then red; at the limit the
+  clip stops itself and opens a review sheet (Send / Delete) where you can watch it before it is permanent
 - **Unified emoji / sticker / GIF picker**: 1100+ searchable emoji in 8 categories, sticker packs, GIF grid
+- **Sticker Studio**: crop/fit to 512×512, freehand brush with colour + size, background eraser,
+  magic-wand remove, draggable text and emoji with a white contour — saves straight into a pack.
+  Animated GIF / WebP / APNG are uploaded untouched so the animation survives
+- **Profiles and directory**: avatar, @username, bio, online / last seen, shared media tabs;
+  New Chat shows everyone A–Z (and А–Я in Russian) with letter headers and a live filter
+- **Chat menu**: view profile, mute for 8 h / 1 week / forever, search inside the chat,
+  clear history for yourself, delete or leave
+- **Background playback**: Media Session metadata with lock-screen controls, plus a Screen Wake Lock
+  during calls
+- **Packaging**: Capacitor Android shell in `mobile/`, Electron app in `desktop/`
 - **Web Push notifications** that arrive with the tab and browser closed (VAPID, no third-party service)
 - **TURN relay support** for calls that cannot connect peer-to-peer
 - **Custom audio player** with waveform seeking and 1× / 1.5× / 2× speed
@@ -279,14 +290,19 @@ The **+** button at the end of the quick row opens the full picker in reaction m
 | Item | Limit |
 |---|---|
 | Text message | 4000 characters |
-| Photo / video / voice / video message | 10 MB each |
-| Other files | 25 MB each |
-| Sticker upload | 5 MB |
+| Photo, sticker | 25 MB, 8 MB |
+| Video, video message, other files | 50 MB each |
+| Voice / audio | 25 MB |
 | Voice recording | 5 minutes |
-| Video message | 60 seconds |
+| Video message | 90 seconds |
 | Photo resize | longest side 1600 px, JPEG |
+| Uploads | 120 per user per 10 minutes |
 
-Photos are compressed in the browser before upload. Videos are uploaded as-is.
+Photos are compressed in the browser before upload. Videos, voice notes and animated stickers are
+uploaded as-is. The server refuses a file whose MIME type does not belong to the upload kind (415),
+too-large bodies (413, with the ceiling in the message) and truncated uploads (400). The numeric
+limits live in one place — `LIMITS` in `server.js` — and are published to the client through
+`/api/config`, so the browser never refuses a file the server would accept.
 
 ## Configuration
 
@@ -437,14 +453,21 @@ chats.
 ```
 server.js                 Express + Socket.IO + node:sqlite backend
 public/index.html         UI shell, styles and inline SVG icon sprite
-public/app.js             frontend logic (chats, media, players, calls)
+public/app.js             frontend logic (chats, media, players, studio, calls)
 public/sw.js              service worker: Web Push, notification clicks, offline shell
 public/emoji-index.json   CLDR keyword index for emoji search (1138 emoji)
 public/manifest.webmanifest
 public/icon.svg, icon-192.png, icon-512.png
+mobile/                   Capacitor Android shell + manifest template (see mobile/README.md)
+desktop/                  Electron app + electron-builder config (see desktop/README.md)
+TODO-V4.md                the v4 checklist, every line verified against a running server
 data/                     created on first run (ignored by git)
   nest.db                 SQLite database
-  media/                  uploaded photos, video, voice, files, stickers
+  media/<kind>/           uploaded files, one directory per kind:
+                          image/ video/ video_note/ voice/ audio/ file/ sticker/ gif/
   gifs/                   cached GIF thumbnails
   vapid.json              Web Push key pair (back this up)
 ```
+
+`media/<kind>/<id>` is the current layout; files from older versions that still sit flat in
+`data/media/` keep working, `/media/:id` checks both locations.
