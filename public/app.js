@@ -3,9 +3,11 @@
 
   const $ = (id) => document.getElementById(id);
   const EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🔥', '🎉', '👀'];
+  const IMAGE_LIMIT = 10 * 1024 * 1024;
+  const FILE_LIMIT = 25 * 1024 * 1024;
 
   const S = {
-    token: localStorage.getItem('nest_token') || '',
+    token: '',
     me: null,
     loggingOut: false,
     socket: null,
@@ -25,9 +27,12 @@
     typingSentAt: 0,
     authMode: 'login',
     uploading: 0,
+    pending: [],
+    previewReturn: false,
     call: null,
     pc: null,
     localStream: null,
+    remoteStream: null,
     pendingIce: [],
     callTimer: null,
     ringTimer: null,
@@ -37,13 +42,36 @@
     recChunks: [],
     recStart: 0,
     recTimer: null,
+    recRAF: 0,
+    recAnalyser: null,
+    recSource: null,
+    recWaveform: [],
     recording: false,
     search: '',
+    swReg: null,
+    dragDepth: 0,
+    vnRecorder: null,
+    vnStream: null,
+    vnTimer: null,
+    vnStart: 0,
+    vnChunks: [],
+    vnRAF: 0,
   };
 
   /* ------------------------------------------------------------------ */
-  /* utils                                                               */
+  /* icons / utils                                                       */
   /* ------------------------------------------------------------------ */
+  function icon(name) {
+    return '<svg class="ic" aria-hidden="true"><use href="#i-' + name + '"></use></svg>';
+  }
+  function iconEl(name) {
+    const tpl = document.createElement('template');
+    tpl.innerHTML = icon(name).trim();
+    return tpl.content.firstChild;
+  }
+  function setIcon(el, name) {
+    if (el) el.innerHTML = icon(name);
+  }
   function esc(value) {
     return String(value == null ? '' : value).replace(/[&<>"']/g, (c) => ({
       '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
@@ -116,15 +144,27 @@
     el.textContent = msg;
     el.classList.add('show');
     clearTimeout(toast._t);
-    toast._t = setTimeout(() => el.classList.remove('show'), 2600);
+    toast._t = setTimeout(() => el.classList.remove('show'), 2800);
+  }
+  function summaryIcon(m) {
+    if (!m || m.type === 'system') return '';
+    if (m.type === 'image') return 'image';
+    if (m.type === 'video') return 'film';
+    if (m.type === 'video_note') return 'video';
+    if (m.type === 'voice') return 'mic';
+    if (m.type === 'audio') return 'music';
+    if (m.type === 'file') return 'file';
+    return '';
   }
   function summary(m) {
     if (!m) return '';
     if (m.type === 'system') return m.text || '';
-    if (m.type === 'image') return '📷 Photo';
-    if (m.type === 'video') return '🎬 Video';
-    if (m.type === 'voice') return '🎤 Voice';
-    if (m.type === 'file') return '📎 ' + (m.media ? m.media.name : 'File');
+    if (m.type === 'image') return 'Photo';
+    if (m.type === 'video') return 'Video';
+    if (m.type === 'video_note') return 'Video message';
+    if (m.type === 'voice') return 'Voice message';
+    if (m.type === 'audio') return m.media && m.media.name ? m.media.name : 'Audio';
+    if (m.type === 'file') return m.media ? m.media.name : 'File';
     return m.text || '';
   }
   function audioCtx() {
@@ -147,7 +187,7 @@
     osc.type = 'sine';
     osc.frequency.setValueAtTime(freq, t0);
     gain.gain.setValueAtTime(0.0001, t0);
-    gain.gain.linearRampToValueAtTime(vol || 0.04, t0 + 0.02);
+    gain.gain.linearRampToValueAtTime(vol || 0.14, t0 + 0.02);
     gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
     osc.connect(gain);
     gain.connect(ctx.destination);
@@ -156,10 +196,87 @@
   }
   function sfx(kind) {
     try {
-      if (kind === 'msg') tone(880, 0, 0.06, 0.02);
-      else if (kind === 'join') { tone(523, 0, 0.1); tone(784, 0.08, 0.12); }
-      else if (kind === 'call') { tone(660, 0, 0.12); tone(880, 0.14, 0.12); }
+      if (kind === 'msg') { tone(1046, 0, 0.09, 0.34); tone(1318, 0.08, 0.12, 0.28); }
+      else if (kind === 'join') { tone(523, 0, 0.12, 0.3); tone(784, 0.09, 0.14, 0.26); }
+      else if (kind === 'call') { tone(660, 0, 0.18, 0.32); tone(880, 0.2, 0.18, 0.32); }
     } catch (e) { /* ignore */ }
+  }
+
+  function notifySupported() {
+    return typeof window.Notification !== 'undefined' && window.isSecureContext !== false;
+  }
+  function updateNotifyBanner() {
+    const el = $('notifyBanner');
+    if (!el) return;
+    el.hidden = !notifySupported() || Notification.permission !== 'default' || !S.me;
+  }
+  async function requestNotifications() {
+    if (!notifySupported()) return toast('Notifications need HTTPS in this browser');
+    if (Notification.permission === 'granted') return toast('Notifications are already enabled');
+    if (Notification.permission === 'denied') return toast('Notifications are blocked in browser settings');
+    try {
+      const permission = await Notification.requestPermission();
+      updateNotifyBanner();
+      toast(permission === 'granted' ? 'Notifications enabled' : 'Notifications not enabled');
+    } catch (e) {
+      toast('Could not request notifications');
+    }
+  }
+  async function notifyMessage(chat, message) {
+    if (!chat || !message || !message.sender || message.sender.id === S.me.id) return;
+    if (!notifySupported() || Notification.permission !== 'granted') return;
+    const title = chat.title || 'Nest';
+    const prefix = chat.type !== 'dm' && message.sender ? message.sender.displayName + ': ' : '';
+    const body = (prefix + (summary(message) || 'New message')).slice(0, 180);
+    const options = {
+      body,
+      tag: 'nest-chat-' + chat.id,
+      icon: '/icon.svg',
+      badge: '/icon.svg',
+      data: { chatId: chat.id },
+      silent: false,
+    };
+    try {
+      if (S.swReg && S.swReg.showNotification) {
+        await S.swReg.showNotification(title, options);
+      } else {
+        const n = new Notification(title, options);
+        n.onclick = () => { window.focus(); if (chat.id !== S.activeId) openChat(chat.id); n.close(); };
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  function notifyIncomingCall(call) {
+    if (!call || !notifySupported() || Notification.permission !== 'granted') return;
+    try {
+      S.callNote = new Notification(call.kind === 'video' ? 'Incoming video call' : 'Incoming call', {
+        body: call.caller ? call.caller.displayName : 'Nest',
+        tag: 'nest-call-' + call.id,
+        icon: '/icon.svg',
+        silent: true,
+      });
+    } catch (e) { /* ignore */ }
+  }
+
+  function closeCallNote() {
+    if (S.callNote) {
+      try { S.callNote.close(); } catch (e) { /* ignore */ }
+      S.callNote = null;
+    }
+  }
+
+  function getStoredToken() {
+    return localStorage.getItem('nest_token') || sessionStorage.getItem('nest_token') || '';
+  }
+  function saveToken(token, remember) {
+    clearStoredToken();
+    (remember ? localStorage : sessionStorage).setItem('nest_token', token);
+    S.token = token;
+  }
+  function clearStoredToken() {
+    localStorage.removeItem('nest_token');
+    sessionStorage.removeItem('nest_token');
+    S.token = '';
   }
 
   /* ------------------------------------------------------------------ */
@@ -207,20 +324,20 @@
     const password = $('authPassword').value;
     const displayName = $('authDisplay').value.trim();
     const inviteCode = $('authInvite').value.trim();
+    const remember = $('rememberMe').checked;
     if (!username || !password) return;
     $('authSubmit').disabled = true;
     $('authError').textContent = '';
     try {
       const body = S.authMode === 'register'
-        ? { username, password, displayName: displayName || username, inviteCode }
-        : { username, password };
+        ? { username, password, displayName: displayName || username, inviteCode, remember }
+        : { username, password, remember };
       const data = await api('/api/' + S.authMode, {
         method: 'POST',
         body: JSON.stringify(body),
       });
-      S.token = data.token;
+      saveToken(data.token, remember);
       S.me = data.user;
-      localStorage.setItem('nest_token', data.token);
       $('authPassword').value = '';
       enterApp();
     } catch (err) {
@@ -234,6 +351,8 @@
     $('auth').hidden = true;
     $('app').hidden = false;
     applyAvatar($('profileBtn'), S.me.displayName, S.me.color);
+    updateNotifyBanner();
+    registerServiceWorker();
     connectSocket();
   }
 
@@ -255,14 +374,16 @@
       cleanupCall(false);
       closeModal();
       closeSheet();
-      S.token = '';
+      closeAttachSheet();
+      clearStoredToken();
       S.me = null;
       S.chats.clear();
       S.messages.clear();
       S.hasMore.clear();
       S.activeId = null;
       S.pinned = [];
-      localStorage.removeItem('nest_token');
+      S.pending.forEach((p) => { if (p.url) URL.revokeObjectURL(p.url); });
+      S.pending = [];
       $('chatList').innerHTML = '';
       $('chat').hidden = true;
       $('empty').hidden = false;
@@ -273,15 +394,29 @@
   }
 
   async function boot() {
+    S.token = getStoredToken();
     if (!S.token) return showAuth();
     try {
       const data = await api('/api/me');
       S.me = data.user;
       enterApp();
     } catch (err) {
-      S.token = '';
-      localStorage.removeItem('nest_token');
+      clearStoredToken();
       showAuth();
+    }
+  }
+
+  function registerServiceWorker() {
+    if (!('serviceWorker' in navigator)) return;
+    navigator.serviceWorker.register('/sw.js').then((reg) => {
+      S.swReg = reg;
+    }).catch(() => { /* ignore */ });
+    if (!registerServiceWorker.bound) {
+      registerServiceWorker.bound = true;
+      navigator.serviceWorker.addEventListener('message', (event) => {
+        const data = event.data || {};
+        if (data.type === 'open-chat' && data.chatId && S.me) openChat(Number(data.chatId));
+      });
     }
   }
 
@@ -306,6 +441,9 @@
       $('connBar').hidden = true;
       loadChats();
       if (S.activeId) reloadActive();
+      if (S.swReg && S.swReg.active) {
+        S.swReg.active.postMessage({ type: 'token', token: S.token });
+      }
     });
 
     socket.on('disconnect', () => {
@@ -333,7 +471,7 @@
 
     socket.on('call:ringing', (payload) => {
       if (S.call) return;
-      S.call = { call: payload.call, role: 'caller', phase: 'ringing' };
+      S.call = { call: payload.call, role: 'caller', phase: 'ringing', kind: payload.call.kind || 'audio' };
       showCall();
     });
     socket.on('call:incoming', (payload) => {
@@ -341,15 +479,17 @@
         socket.emit('call:decline', { callId: payload.call.id });
         return;
       }
-      S.call = { call: payload.call, role: 'callee', phase: 'incoming' };
+      S.call = { call: payload.call, role: 'callee', phase: 'incoming', kind: payload.call.kind || 'audio' };
       showCall();
       sfx('call');
       startRingtone();
+      notifyIncomingCall(payload.call);
     });
     socket.on('call:accepted', () => {
       if (!S.call) return;
       S.call.phase = 'connecting';
       stopRingtone();
+      closeCallNote();
       renderCall();
       if (S.call.role === 'caller') beginCaller();
     });
@@ -357,7 +497,7 @@
       if (!S.call || payload.call.id !== S.call.call.id) return;
       const reason = payload.reason;
       cleanupCall(false);
-      toast(reason === 'declined' ? 'Call declined' : reason === 'missed' ? 'Missed call' : 'Call ended');
+      toast(reason === 'declined' ? 'Call declined' : reason === 'missed' ? 'Missed call' : reason === 'disconnected' ? 'Call disconnected' : 'Call ended');
     });
     socket.on('rtc:signal', (payload) => handleSignal(payload));
   }
@@ -447,6 +587,8 @@
         dot.className = 'online-dot';
         prev.appendChild(dot);
       }
+      const ic = c.lastMessage ? summaryIcon(c.lastMessage) : '';
+      if (ic) prev.appendChild(iconEl(ic));
       const p = document.createElement('span');
       p.textContent = preview(c);
       prev.appendChild(p);
@@ -486,6 +628,7 @@
     $('chatTitle').textContent = chat.title;
     $('chatSub').textContent = chatSubtitle(chat);
     $('callBtn').hidden = chat.type !== 'dm';
+    $('videoCallBtn').hidden = chat.type !== 'dm';
     updateComposerState();
   }
 
@@ -504,7 +647,11 @@
     if (!S.pinned.length) { bar.hidden = true; bar.innerHTML = ''; return; }
     const latest = S.pinned[0];
     bar.hidden = false;
-    bar.innerHTML = '<b>📌</b><span>' + esc(summary(latest)) + '</span>';
+    bar.innerHTML = '';
+    bar.appendChild(iconEl('pin'));
+    const span = document.createElement('span');
+    span.textContent = summary(latest);
+    bar.appendChild(span);
     bar.onclick = openPinnedModal;
   }
 
@@ -603,6 +750,8 @@
   /* ------------------------------------------------------------------ */
   /* messages                                                            */
   /* ------------------------------------------------------------------ */
+  const activePlayers = new Set();
+
   function isGrouped(prev, m) {
     return !!(prev && m && prev.type !== 'system' && m.type !== 'system' &&
       prev.sender.id === m.sender.id &&
@@ -682,56 +831,32 @@
     if (m.media) {
       const wrap = document.createElement('div');
       wrap.className = 'msg-media';
+      const url = '/media/' + m.media.id;
       if (m.media.kind === 'image') {
         const img = document.createElement('img');
-        img.src = '/media/' + m.media.id;
+        img.src = url;
         img.alt = m.media.name || 'image';
         img.loading = 'lazy';
         img.addEventListener('click', (e) => {
           e.stopPropagation();
-          openLightbox('/media/' + m.media.id);
+          openLightbox(url);
         });
         img.addEventListener('load', () => { if (isNearBottom()) scrollBottom(false); });
         wrap.appendChild(img);
       } else if (m.media.kind === 'video') {
-        const video = document.createElement('video');
-        video.src = '/media/' + m.media.id;
-        video.controls = true;
-        video.preload = 'metadata';
-        video.playsInline = true;
-        wrap.appendChild(video);
+        wrap.appendChild(buildVideoPlayer(url, m.media));
+      } else if (m.media.kind === 'video_note') {
+        wrap.appendChild(buildVideoNote(url, m.media));
       } else if (m.media.kind === 'voice') {
-        const voice = document.createElement('div');
-        voice.className = 'voice';
-        const audio = document.createElement('audio');
-        audio.src = '/media/' + m.media.id;
-        audio.controls = true;
-        audio.preload = 'none';
-        voice.appendChild(audio);
-        wrap.appendChild(voice);
+        wrap.appendChild(buildAudioPlayer(url, m.media, { voice: true }));
+      } else if (m.media.kind === 'audio' || /^audio\//.test(m.media.mime || '')) {
+        const title = document.createElement('div');
+        title.className = 'audio-title';
+        title.textContent = m.media.name || 'Audio';
+        wrap.appendChild(title);
+        wrap.appendChild(buildAudioPlayer(url, m.media, { audio: true }));
       } else {
-        const a = document.createElement('a');
-        a.className = 'file-card';
-        a.href = '/media/' + m.media.id;
-        a.target = '_blank';
-        a.rel = 'noopener';
-        a.download = m.media.name || 'file';
-        const icon = document.createElement('div');
-        icon.className = 'file-icon';
-        icon.textContent = '📄';
-        const meta = document.createElement('div');
-        meta.className = 'file-meta';
-        const name = document.createElement('div');
-        name.className = 'file-name';
-        name.textContent = m.media.name || 'File';
-        const size = document.createElement('div');
-        size.className = 'file-size';
-        size.textContent = fmtSize(m.media.size);
-        meta.appendChild(name);
-        meta.appendChild(size);
-        a.appendChild(icon);
-        a.appendChild(meta);
-        wrap.appendChild(a);
+        wrap.appendChild(buildFileCard(m));
       }
       bubble.appendChild(wrap);
     }
@@ -758,7 +883,7 @@
     if (m.pinned) {
       const pin = document.createElement('span');
       pin.className = 'pin';
-      pin.textContent = '📌';
+      pin.appendChild(iconEl('pin'));
       meta.appendChild(pin);
     }
     if (m.editedAt) {
@@ -772,7 +897,8 @@
     if (out) {
       const ticks = document.createElement('span');
       ticks.className = 'ticks';
-      ticks.textContent = m.pending ? '🕓' : '✓';
+      ticks.innerHTML = icon(m.pending ? 'clock' : 'check');
+      if (!m.pending) ticks.classList.add('read');
       meta.appendChild(ticks);
     }
     bubble.appendChild(meta);
@@ -782,7 +908,8 @@
     const menu = document.createElement('button');
     menu.type = 'button';
     menu.className = 'msg-menu';
-    menu.textContent = '⋯';
+    menu.title = 'Message actions';
+    menu.innerHTML = icon('dots');
     menu.addEventListener('click', (e) => {
       e.stopPropagation();
       openSheet(m);
@@ -793,6 +920,10 @@
   }
 
   function renderMessages() {
+    for (const player of activePlayers) {
+      try { player.pause(); } catch (e) { /* ignore */ }
+    }
+    activePlayers.clear();
     const inner = $('messagesInner');
     inner.innerHTML = '';
     S.lastDay = null;
@@ -891,9 +1022,13 @@
       const m = byId.get(node.dataset.id);
       const ticks = node.querySelector('.ticks');
       if (!m || !ticks) return;
-      if (m.pending) { ticks.textContent = '🕓'; ticks.classList.remove('read'); return; }
+      if (m.pending) {
+        ticks.innerHTML = icon('clock');
+        ticks.classList.remove('read');
+        return;
+      }
       const state = tickState(m, chat);
-      ticks.textContent = state === 'sent' ? '✓' : '✓✓';
+      ticks.innerHTML = icon(state === 'sent' ? 'check' : 'check-check');
       ticks.classList.toggle('read', state === 'read');
     });
   }
@@ -904,7 +1039,7 @@
       if (node.dataset.id === String(id)) {
         node.scrollIntoView({ block: 'center', behavior: 'smooth' });
         node.style.transition = 'box-shadow .3s';
-        node.style.boxShadow = '0 0 0 2px rgba(90,169,230,.7)';
+        node.style.boxShadow = '0 0 0 2px rgba(97,169,232,.7)';
         setTimeout(() => { node.style.boxShadow = ''; }, 1200);
         return;
       }
@@ -927,12 +1062,856 @@
   }
 
   /* ------------------------------------------------------------------ */
+  /* media players                                                       */
+  /* ------------------------------------------------------------------ */
+  function resample(values, count) {
+    if (!values || !values.length) return [];
+    const out = [];
+    const step = values.length / count;
+    for (let i = 0; i < count; i += 1) {
+      const from = Math.floor(i * step);
+      const to = Math.max(from + 1, Math.floor((i + 1) * step));
+      let max = 0;
+      for (let j = from; j < to && j < values.length; j += 1) max = Math.max(max, Number(values[j]) || 0);
+      out.push(max);
+    }
+    return out;
+  }
+  function seedWave(seed, count) {
+    let h = 2166136261;
+    const str = String(seed || 'nest');
+    for (let i = 0; i < str.length; i += 1) h = Math.imul(h ^ str.charCodeAt(i), 16777619);
+    const out = [];
+    for (let i = 0; i < count; i += 1) {
+      h = Math.imul(h ^ (i + 1), 2246822519);
+      out.push(18 + Math.abs(h % 78));
+    }
+    return out;
+  }
+  function waveformValues(media) {
+    if (media && Array.isArray(media.waveform) && media.waveform.length) {
+      return resample(media.waveform, 44);
+    }
+    return seedWave(media ? media.id : 'nest', 44);
+  }
+  function pauseOtherPlayers(except) {
+    for (const player of activePlayers) {
+      if (player !== except && typeof player.pause === 'function') player.pause();
+    }
+  }
+  function fmtClock(sec) {
+    const n = Number(sec);
+    const s = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+    return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+  }
+  function finiteDuration(value) {
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }
+
+  function buildAudioPlayer(url, media, opts) {
+    opts = opts || {};
+    const wrap = document.createElement('div');
+    wrap.className = 'audio-player';
+    wrap.addEventListener('pointerdown', (e) => e.stopPropagation());
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ap-btn';
+    btn.title = 'Play';
+    btn.innerHTML = icon('play');
+
+    const wave = document.createElement('div');
+    wave.className = 'waveform';
+    const values = waveformValues(media);
+    const bars = values.map((v) => {
+      const bar = document.createElement('i');
+      bar.style.setProperty('--h', Math.max(10, Math.min(100, v)) + '%');
+      wave.appendChild(bar);
+      return bar;
+    });
+
+    const meta = document.createElement('div');
+    meta.className = 'ap-meta';
+    const time = document.createElement('span');
+    time.className = 'ap-time';
+    time.textContent = fmtClock(media && media.duration ? media.duration : 0);
+    const speed = document.createElement('button');
+    speed.type = 'button';
+    speed.className = 'ap-speed';
+    speed.title = 'Playback speed';
+    speed.textContent = '1x';
+    meta.appendChild(time);
+    meta.appendChild(speed);
+
+    wrap.appendChild(btn);
+    wrap.appendChild(wave);
+    wrap.appendChild(meta);
+
+    const audio = new Audio(url);
+    audio.preload = 'metadata';
+    audio.setAttribute('playsinline', '');
+    let duration = Number(media && media.duration) || 0;
+    let seeking = false;
+    let speedIndex = 0;
+    const speeds = [1, 1.5, 2];
+    const player = {
+      pause: () => audio.pause(),
+      element: audio,
+    };
+    activePlayers.add(player);
+
+    const paint = () => {
+      const total = duration || finiteDuration(audio.duration) || 0;
+      const ratio = total ? Math.min(1, audio.currentTime / total) : 0;
+      bars.forEach((bar, i) => bar.classList.toggle('on', i / bars.length <= ratio));
+    };
+
+    btn.addEventListener('click', () => {
+      if (audio.paused) {
+        pauseOtherPlayers(player);
+        audio.play().catch(() => toast('Could not play audio'));
+      } else {
+        audio.pause();
+      }
+    });
+    audio.addEventListener('play', () => {
+      btn.innerHTML = icon('pause');
+      btn.title = 'Pause';
+    });
+    audio.addEventListener('pause', () => {
+      btn.innerHTML = icon('play');
+      btn.title = 'Play';
+    });
+    audio.addEventListener('loadedmetadata', () => {
+      duration = finiteDuration(audio.duration) || duration;
+      time.textContent = fmtClock(duration);
+      paint();
+    });
+    audio.addEventListener('timeupdate', paint);
+    audio.addEventListener('ended', () => {
+      audio.currentTime = 0;
+      paint();
+    });
+
+    const seekAt = (clientX) => {
+      const rect = wave.getBoundingClientRect();
+      const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+      const total = duration || finiteDuration(audio.duration) || 0;
+      if (!total) return;
+      audio.currentTime = total * ratio;
+      paint();
+    };
+    wave.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      seeking = true;
+      wave.setPointerCapture(e.pointerId);
+      seekAt(e.clientX);
+    });
+    wave.addEventListener('pointermove', (e) => {
+      if (seeking) seekAt(e.clientX);
+    });
+    wave.addEventListener('pointerup', () => { seeking = false; });
+    wave.addEventListener('pointercancel', () => { seeking = false; });
+
+    speed.addEventListener('click', () => {
+      speedIndex = (speedIndex + 1) % speeds.length;
+      const rate = speeds[speedIndex];
+      audio.playbackRate = rate;
+      speed.textContent = rate + 'x';
+    });
+
+    return wrap;
+  }
+
+  function buildVideoPlayer(url, media) {
+    const wrap = document.createElement('div');
+    wrap.className = 'video-player';
+    wrap.addEventListener('pointerdown', (e) => e.stopPropagation());
+
+    const video = document.createElement('video');
+    video.src = url;
+    video.playsInline = true;
+    video.preload = 'metadata';
+    if (media && media.width && media.height) {
+      video.style.aspectRatio = media.width + ' / ' + media.height;
+    }
+
+    const overlay = document.createElement('div');
+    overlay.className = 'vp-overlay';
+    const big = document.createElement('button');
+    big.type = 'button';
+    big.className = 'vp-big';
+    big.title = 'Play';
+    big.innerHTML = icon('play');
+    big.querySelector('svg').classList.add('fill');
+    overlay.appendChild(big);
+
+    const controls = document.createElement('div');
+    controls.className = 'vp-controls';
+    const playBtn = document.createElement('button');
+    playBtn.type = 'button';
+    playBtn.className = 'icon-btn';
+    playBtn.innerHTML = icon('play');
+    const range = document.createElement('input');
+    range.type = 'range';
+    range.min = '0';
+    range.max = '1000';
+    range.value = '0';
+    range.className = 'vp-range';
+    const time = document.createElement('span');
+    time.className = 'vp-time';
+    time.textContent = '0:00';
+    const muteBtn = document.createElement('button');
+    muteBtn.type = 'button';
+    muteBtn.className = 'icon-btn vp-mute';
+    muteBtn.innerHTML = icon('volume');
+    const fsBtn = document.createElement('button');
+    fsBtn.type = 'button';
+    fsBtn.className = 'icon-btn';
+    fsBtn.innerHTML = icon('maximize');
+    controls.appendChild(playBtn);
+    controls.appendChild(range);
+    controls.appendChild(time);
+    controls.appendChild(muteBtn);
+    controls.appendChild(fsBtn);
+
+    wrap.appendChild(video);
+    wrap.appendChild(overlay);
+    wrap.appendChild(controls);
+
+    let duration = Number(media && media.duration) || 0;
+    let hideTimer = null;
+    const player = { pause: () => video.pause(), element: video };
+    activePlayers.add(player);
+
+    const paintTime = () => {
+      const total = duration || finiteDuration(video.duration) || 0;
+      const cur = video.currentTime || 0;
+      if (!range.matches(':active')) range.value = total ? String(Math.round((cur / total) * 1000)) : '0';
+      time.textContent = fmtClock(cur) + ' / ' + fmtClock(total);
+    };
+    const toggle = () => {
+      if (video.paused) {
+        pauseOtherPlayers(player);
+        video.play().catch(() => toast('Could not play video'));
+      } else {
+        video.pause();
+      }
+    };
+    const setPlaying = (playing) => {
+      wrap.classList.toggle('playing', playing);
+      playBtn.innerHTML = icon(playing ? 'pause' : 'play');
+      big.innerHTML = icon(playing ? 'pause' : 'play');
+      big.querySelector('svg').classList.add('fill');
+      if (playing) {
+        wrap.classList.remove('controls-off');
+        clearTimeout(hideTimer);
+        hideTimer = setTimeout(() => {
+          if (!video.paused) wrap.classList.add('controls-off');
+        }, 2600);
+      } else {
+        wrap.classList.remove('controls-off');
+      }
+    };
+
+    video.addEventListener('click', toggle);
+    big.addEventListener('click', toggle);
+    playBtn.addEventListener('click', toggle);
+    video.addEventListener('play', () => setPlaying(true));
+    video.addEventListener('pause', () => setPlaying(false));
+    video.addEventListener('timeupdate', paintTime);
+    video.addEventListener('loadedmetadata', () => {
+      duration = finiteDuration(video.duration) || duration;
+      paintTime();
+    });
+    video.addEventListener('ended', () => {
+      setPlaying(false);
+      video.currentTime = 0;
+      paintTime();
+    });
+    video.addEventListener('volumechange', () => {
+      muteBtn.innerHTML = icon(video.muted || video.volume === 0 ? 'volume-x' : 'volume');
+    });
+    range.addEventListener('input', () => {
+      const total = duration || finiteDuration(video.duration) || 0;
+      if (!total) return;
+      video.currentTime = (Number(range.value) / 1000) * total;
+      paintTime();
+    });
+    range.addEventListener('change', () => {
+      if (video.paused && Number(range.value) < 1000) {
+        // seeking should not auto-play; keep the frame visible
+        wrap.classList.remove('playing');
+      }
+    });
+    muteBtn.addEventListener('click', () => {
+      video.muted = !video.muted;
+    });
+    fsBtn.addEventListener('click', () => {
+      if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+      else if (wrap.requestFullscreen) wrap.requestFullscreen().catch(() => {});
+      else if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
+    });
+
+    return wrap;
+  }
+
+  function buildVideoNote(url, media) {
+    const wrap = document.createElement('div');
+    wrap.className = 'video-note';
+    wrap.addEventListener('pointerdown', (e) => e.stopPropagation());
+
+    const video = document.createElement('video');
+    video.src = url;
+    video.playsInline = true;
+    video.preload = 'metadata';
+    video.loop = false;
+
+    const ring = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    ring.setAttribute('class', 'vn-ring');
+    ring.setAttribute('viewBox', '0 0 100 100');
+    const track = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+    track.setAttribute('cx', '50');
+    track.setAttribute('cy', '50');
+    track.setAttribute('r', '48');
+    const progress = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+    progress.setAttribute('cx', '50');
+    progress.setAttribute('cy', '50');
+    progress.setAttribute('r', '48');
+    progress.setAttribute('class', 'on');
+    progress.setAttribute('pathLength', '100');
+    progress.setAttribute('stroke-dasharray', '100');
+    progress.setAttribute('stroke-dashoffset', '100');
+    ring.appendChild(track);
+    ring.appendChild(progress);
+
+    const play = document.createElement('button');
+    play.type = 'button';
+    play.className = 'vn-play';
+    play.title = 'Play video message';
+    const badge = document.createElement('span');
+    badge.className = 'vn-badge';
+    badge.innerHTML = icon('play');
+    badge.querySelector('svg').classList.add('fill');
+    play.appendChild(badge);
+
+    const mute = document.createElement('button');
+    mute.type = 'button';
+    mute.className = 'vn-mute';
+    mute.title = 'Mute';
+    mute.innerHTML = icon('volume');
+
+    const time = document.createElement('span');
+    time.className = 'vn-time';
+    time.textContent = fmtClock(media && media.duration ? media.duration : 0);
+
+    wrap.appendChild(video);
+    wrap.appendChild(ring);
+    wrap.appendChild(play);
+    wrap.appendChild(mute);
+    wrap.appendChild(time);
+
+    let duration = Number(media && media.duration) || 0;
+    const player = { pause: () => video.pause(), element: video };
+    activePlayers.add(player);
+
+    const paint = () => {
+      const total = duration || finiteDuration(video.duration) || 0;
+      const ratio = total ? Math.min(1, video.currentTime / total) : 0;
+      progress.setAttribute('stroke-dashoffset', String(100 - ratio * 100));
+      time.textContent = fmtClock(Math.max(0, total - video.currentTime));
+    };
+    const toggle = () => {
+      if (video.paused) {
+        pauseOtherPlayers(player);
+        video.play().catch(() => toast('Could not play video message'));
+      } else {
+        video.pause();
+      }
+    };
+    video.addEventListener('click', toggle);
+    play.addEventListener('click', toggle);
+    video.addEventListener('play', () => {
+      wrap.classList.add('playing');
+      badge.innerHTML = icon('pause');
+      badge.querySelector('svg').classList.add('fill');
+    });
+    video.addEventListener('pause', () => {
+      wrap.classList.remove('playing');
+      badge.innerHTML = icon('play');
+      badge.querySelector('svg').classList.add('fill');
+    });
+    video.addEventListener('timeupdate', paint);
+    video.addEventListener('loadedmetadata', () => {
+      duration = finiteDuration(video.duration) || duration;
+      time.textContent = fmtClock(duration);
+      paint();
+    });
+    video.addEventListener('ended', () => {
+      wrap.classList.remove('playing');
+      progress.setAttribute('stroke-dashoffset', '100');
+      time.textContent = fmtClock(duration);
+    });
+    mute.addEventListener('click', (e) => {
+      e.stopPropagation();
+      video.muted = !video.muted;
+      mute.innerHTML = icon(video.muted ? 'volume-x' : 'volume');
+      mute.title = video.muted ? 'Unmute' : 'Mute';
+    });
+    return wrap;
+  }
+
+  function fileIconFor(media) {
+    const mime = String((media && media.mime) || '');
+    const name = String((media && media.name) || '');
+    if (/^image\//.test(mime)) return 'image';
+    if (/^video\//.test(mime)) return 'film';
+    if (/^audio\//.test(mime)) return 'music';
+    if (/\.(txt|md|json|js|css|html?|csv|log|xml|ya?ml)$/i.test(name)) return 'file';
+    return 'file';
+  }
+
+  function buildFileCard(m) {
+    const media = m.media;
+    const card = document.createElement('div');
+    card.className = 'file-card';
+    card.setAttribute('role', 'button');
+    card.tabIndex = 0;
+    card.title = 'Open preview';
+
+    const ic = document.createElement('div');
+    ic.className = 'file-icon';
+    ic.innerHTML = icon(fileIconFor(media));
+    ic.querySelector('svg').classList.remove('ic');
+    ic.querySelector('svg').classList.add('ic');
+
+    const meta = document.createElement('div');
+    meta.className = 'file-meta';
+    const name = document.createElement('div');
+    name.className = 'file-name';
+    name.textContent = media.name || 'File';
+    const size = document.createElement('div');
+    size.className = 'file-size';
+    size.textContent = fmtSize(media.size);
+    meta.appendChild(name);
+    meta.appendChild(size);
+
+    const dl = document.createElement('button');
+    dl.type = 'button';
+    dl.className = 'icon-btn';
+    dl.title = 'Download';
+    dl.innerHTML = icon('download');
+    dl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const a = document.createElement('a');
+      a.href = '/media/' + media.id;
+      a.download = media.name || 'file';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    });
+
+    card.appendChild(ic);
+    card.appendChild(meta);
+    card.appendChild(dl);
+    const open = () => openFilePreview(m);
+    card.addEventListener('click', open);
+    card.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); }
+    });
+    return card;
+  }
+
+  function isTextMedia(media) {
+    const mime = String((media && media.mime) || '');
+    const name = String((media && media.name) || '');
+    return /^text\//.test(mime) || /\.(txt|md|json|js|css|html?|csv|log|xml|ya?ml|ini|conf)$/i.test(name);
+  }
+
+  async function openFilePreview(m) {
+    const media = m && m.media;
+    if (!media) return;
+    const url = '/media/' + media.id;
+    const card = document.createElement('div');
+    const title = document.createElement('h2');
+    title.textContent = media.name || 'File';
+    card.appendChild(title);
+    const subtitle = document.createElement('p');
+    subtitle.className = 'muted';
+    subtitle.style.marginTop = '-6px';
+    subtitle.textContent = fmtSize(media.size) + (media.mime ? ' · ' + media.mime : '');
+    card.appendChild(subtitle);
+
+    if (media.kind === 'image') {
+      const img = document.createElement('img');
+      img.src = url;
+      img.alt = media.name || 'image';
+      img.style.cssText = 'display:block;max-width:100%;max-height:60dvh;margin:0 auto;border-radius:12px;cursor:zoom-in';
+      img.addEventListener('click', () => openLightbox(url));
+      card.appendChild(img);
+    } else if (media.kind === 'video' || media.kind === 'video_note') {
+      const player = media.kind === 'video_note'
+        ? buildVideoNote(url, media)
+        : buildVideoPlayer(url, media);
+      player.style.margin = '10px auto 0';
+      card.appendChild(player);
+    } else if (media.kind === 'voice' || /^audio\//.test(media.mime || '')) {
+      card.appendChild(buildAudioPlayer(url, media, { audio: true }));
+    } else if (isTextMedia(media)) {
+      const pre = document.createElement('pre');
+      pre.className = 'text-preview';
+      pre.style.cssText = 'max-height:52dvh;overflow:auto;margin:10px 0 0;padding:12px;background:rgba(11,17,24,.7);border:1px solid var(--line);border-radius:10px;font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere';
+      pre.textContent = 'Loading…';
+      card.appendChild(pre);
+      try {
+        const res = await fetch(url, {
+          headers: S.token ? { Authorization: 'Bearer ' + S.token } : {},
+        });
+        if (!res.ok) throw new Error('Preview failed');
+        const text = await res.text();
+        pre.textContent = text.slice(0, 250000) + (text.length > 250000 ? '\n\n… preview truncated' : '');
+      } catch (err) {
+        pre.textContent = 'Could not load text preview. Download the file instead.';
+      }
+    } else {
+      const box = document.createElement('div');
+      box.style.cssText = 'display:flex;flex-direction:column;align-items:center;gap:10px;padding:24px 10px;color:var(--muted)';
+      box.innerHTML = icon(fileIconFor(media));
+      box.querySelector('svg').style.cssText = 'width:54px;height:54px';
+      const p = document.createElement('p');
+      p.textContent = 'Preview is not available for this type.';
+      box.appendChild(p);
+      card.appendChild(box);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    const dl = document.createElement('a');
+    dl.className = 'btn ghost';
+    dl.href = url;
+    dl.download = media.name || 'file';
+    dl.innerHTML = icon('download') + ' Download';
+    dl.style.textDecoration = 'none';
+    actions.appendChild(dl);
+    actions.appendChild(button('Close', '', closeModal));
+    card.appendChild(actions);
+    openModal(card, true);
+  }
+
+  function openLightbox(url) {
+    const lb = $('lightbox');
+    $('lightboxImg').src = url;
+    lb.hidden = false;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* attachments / preview                                               */
+  /* ------------------------------------------------------------------ */
+  function clipboardFiles(event) {
+    const dt = event && event.clipboardData;
+    if (!dt) return [];
+    if (dt.files && dt.files.length) return Array.from(dt.files);
+    const out = [];
+    const items = dt.items || [];
+    for (const item of items) {
+      if (item.kind === 'file' && item.type && item.type.indexOf('image/') === 0) {
+        const file = item.getAsFile();
+        if (file) out.push(file);
+      }
+    }
+    return out;
+  }
+
+  function attachmentKindFor(file) {
+    if (!file) return 'file';
+    if (/^image\//.test(file.type)) return 'image';
+    if (/^video\//.test(file.type)) return 'video';
+    if (/^audio\//.test(file.type)) return 'audio';
+    return 'file';
+  }
+
+  function probeAttachment(item) {
+    return new Promise((resolve) => {
+      if (item.kind === 'image') {
+        const img = new Image();
+        img.onload = () => { item.width = img.naturalWidth; item.height = img.naturalHeight; resolve(item); };
+        img.onerror = () => resolve(item);
+        img.src = item.url;
+      } else if (item.kind === 'video' || item.kind === 'video_note' || item.kind === 'audio') {
+        const el = document.createElement(item.kind === 'audio' ? 'audio' : 'video');
+        el.preload = 'metadata';
+        el.onloadedmetadata = () => {
+          item.duration = Math.round(el.duration || 0);
+          item.width = el.videoWidth || null;
+          item.height = el.videoHeight || null;
+          resolve(item);
+        };
+        el.onerror = () => resolve(item);
+        el.src = item.url;
+      } else {
+        resolve(item);
+      }
+    });
+  }
+
+  async function addPendingFiles(files, forceKind) {
+    if (!S.activeId) return toast('Open a chat first');
+    const list = Array.from(files || []).slice(0, 10);
+    if (!list.length) return;
+    const added = [];
+    for (const file of list) {
+      let kind = forceKind || attachmentKindFor(file);
+      if (kind === 'image' && !/^image\/(png|jpeg|gif|webp|avif)$/.test(file.type)) {
+        kind = 'file';
+      }
+      if (kind === 'video_note' && !/^video\//.test(file.type)) {
+        toast('Choose a video for a video message');
+        continue;
+      }
+      const limit = kind === 'file' ? FILE_LIMIT : IMAGE_LIMIT;
+      if (file.size > limit) {
+        toast((file.name || 'File') + ' is too large (max ' + fmtSize(limit) + ')');
+        continue;
+      }
+      const item = {
+        id: uid(),
+        file,
+        kind,
+        name: file.name || (kind === 'video_note' ? 'video-message' : kind),
+        url: URL.createObjectURL(file),
+        size: file.size,
+      };
+      await probeAttachment(item);
+      S.pending.push(item);
+      added.push(item);
+    }
+    if (added.length) openAttachmentPreview();
+  }
+
+  function addPendingBlob(blob, kind, name, extra) {
+    if (!S.activeId) return;
+    const item = {
+      id: uid(),
+      file: new File([blob], name, { type: blob.type || 'application/octet-stream' }),
+      kind,
+      name,
+      url: URL.createObjectURL(blob),
+      size: blob.size,
+      duration: extra && extra.duration,
+      width: extra && extra.width,
+      height: extra && extra.height,
+      waveform: extra && extra.waveform,
+    };
+    S.pending.push(item);
+    openAttachmentPreview();
+  }
+
+  function openAttachmentPreview() {
+    if (!S.pending.length) return;
+    const card = document.createElement('div');
+    const h2 = document.createElement('h2');
+    h2.textContent = S.pending.length === 1 ? 'Send attachment' : 'Send ' + S.pending.length + ' attachments';
+    card.appendChild(h2);
+
+    const list = document.createElement('div');
+    list.className = 'preview-list';
+    S.pending.forEach((item) => {
+      const row = document.createElement('div');
+      row.className = 'preview-item';
+      const thumb = document.createElement('div');
+      thumb.className = 'preview-thumb';
+      if (item.kind === 'image') {
+        const img = document.createElement('img');
+        img.src = item.url;
+        img.alt = '';
+        thumb.appendChild(img);
+      } else if (item.kind === 'video' || item.kind === 'video_note') {
+        const vid = document.createElement('video');
+        vid.src = item.url;
+        vid.muted = true;
+        vid.playsInline = true;
+        vid.preload = 'metadata';
+        thumb.appendChild(vid);
+      } else if (item.kind === 'audio') {
+        thumb.innerHTML = icon('music');
+      } else {
+        thumb.innerHTML = icon(fileIconFor(item));
+      }
+      const info = document.createElement('div');
+      info.className = 'preview-info';
+      const name = document.createElement('div');
+      name.className = 'preview-name';
+      name.textContent = item.name || 'File';
+      const size = document.createElement('div');
+      size.className = 'preview-size';
+      size.textContent = fmtSize(item.size) + (item.duration ? ' · ' + fmtDuration(item.duration) : '');
+      info.appendChild(name);
+      info.appendChild(size);
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'preview-remove';
+      remove.title = 'Remove';
+      remove.innerHTML = icon('x');
+      remove.addEventListener('click', () => {
+        S.pending = S.pending.filter((p) => p.id !== item.id);
+        if (item.url) URL.revokeObjectURL(item.url);
+        openAttachmentPreview();
+      });
+      row.appendChild(thumb);
+      row.appendChild(info);
+      row.appendChild(remove);
+      list.appendChild(row);
+    });
+    card.appendChild(list);
+
+    const caption = document.createElement('textarea');
+    caption.id = 'previewCaption';
+    caption.className = 'preview-caption';
+    caption.placeholder = 'Add a caption…';
+    caption.maxLength = 4000;
+    caption.rows = 2;
+    const previous = $('previewCaption');
+    if (previous) caption.value = previous.value;
+    card.appendChild(caption);
+
+    const actions = document.createElement('div');
+    actions.className = 'preview-actions';
+    const more = button('Add more', 'ghost', () => $('fileInput').click());
+    const spacer = document.createElement('span');
+    spacer.className = 'spacer';
+    const cancel = button('Cancel', '', () => {
+      closeModal();
+      S.pending.forEach((p) => { if (p.url) URL.revokeObjectURL(p.url); });
+      S.pending = [];
+    });
+    const send = button('Send', 'primary', sendPending);
+    actions.appendChild(more);
+    actions.appendChild(spacer);
+    actions.appendChild(cancel);
+    actions.appendChild(send);
+    card.appendChild(actions);
+
+    openModal(card);
+    setTimeout(() => caption.focus(), 80);
+  }
+
+  async function uploadMedia(blob, kind, name, extra) {
+    const params = new URLSearchParams({ kind, name: name || 'file' });
+    if (extra) {
+      if (extra.duration) params.set('duration', String(extra.duration));
+      if (extra.width) params.set('width', String(extra.width));
+      if (extra.height) params.set('height', String(extra.height));
+      if (extra.waveform && extra.waveform.length) params.set('waveform', extra.waveform.join(','));
+    }
+    const res = await fetch('/api/chats/' + S.activeId + '/upload?' + params.toString(), {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer ' + S.token,
+        'Content-Type': blob.type || 'application/octet-stream',
+      },
+      body: blob,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Upload failed');
+    return data.media;
+  }
+
+  async function sendMediaMessage(media, type, text, replyTo) {
+    const chatId = S.activeId;
+    const payload = {
+      chatId,
+      type,
+      text: text || null,
+      mediaId: media.id,
+      replyTo: replyTo || null,
+      clientId: uid(),
+    };
+    if (S.socket && S.socket.connected) {
+      return new Promise((resolve, reject) => {
+        S.socket.emit('message:send', payload, (ack) => {
+          if (ack && ack.ok) resolve(ack.message);
+          else reject(new Error((ack && ack.error) || 'Send failed'));
+        });
+      });
+    }
+    const res = await api('/api/chats/' + chatId + '/messages', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return res.message;
+  }
+
+  async function sendPending() {
+    const items = S.pending.slice();
+    if (!items.length) return;
+    const captionEl = $('previewCaption');
+    const caption = captionEl ? captionEl.value.trim() : '';
+    const reply = S.reply;
+    S.pending = [];
+    closeModal();
+    clearComposerContext();
+
+    S.uploading += items.length;
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      let kind = item.kind;
+      let blob = item.file;
+      let name = item.name;
+      let extra = {
+        duration: item.duration,
+        width: item.width,
+        height: item.height,
+        waveform: item.waveform,
+      };
+      let type = kind;
+      try {
+        if (kind === 'image' && item.file.type !== 'image/gif' && /^image\/(png|jpeg|webp|avif)$/.test(item.file.type)) {
+          try {
+            const out = await compressImage(item.file);
+            blob = out.blob;
+            name = (item.name || 'image').replace(/\.[^.]+$/, '') + '.jpg';
+            extra.width = out.width;
+            extra.height = out.height;
+          } catch (err) {
+            // fall back to the original image
+          }
+        }
+        if (kind === 'image' && !/^image\/(png|jpeg|gif|webp|avif)$/.test(blob.type || '')) {
+          kind = 'file';
+          type = 'file';
+        }
+        if (kind === 'audio') type = 'audio';
+        const media = await uploadMedia(blob, kind, name, extra);
+        await sendMediaMessage(media, type, i === 0 ? caption : '', i === 0 && reply ? reply.id : null);
+      } catch (err) {
+        toast((item.name || 'File') + ': ' + (err.message || 'Upload failed'));
+      } finally {
+        if (item.url) URL.revokeObjectURL(item.url);
+        S.uploading -= 1;
+      }
+    }
+    toast(items.length === 1 ? 'Sent' : 'Sent ' + items.length + ' attachments');
+  }
+
+  function openAttachSheet() {
+    $('attachSheet').hidden = false;
+  }
+  function closeAttachSheet() {
+    $('attachSheet').hidden = true;
+  }
+
+  function fmtDuration(sec) {
+    return fmtDur(sec);
+  }
+
+  /* ------------------------------------------------------------------ */
   /* composer                                                            */
   /* ------------------------------------------------------------------ */
   function autosize() {
     const ta = $('input');
     ta.style.height = 'auto';
-    ta.style.height = Math.min(ta.scrollHeight, 132) + 'px';
+    ta.style.height = Math.min(ta.scrollHeight, 136) + 'px';
   }
 
   function clearComposerContext() {
@@ -1001,7 +1980,6 @@
       reactions: [],
       createdAt: Date.now(),
       pending: true,
-      chatId,
     };
 
     const arr = S.messages.get(chatId) || [];
@@ -1067,7 +2045,7 @@
         ctx.fillStyle = '#0e1621';
         ctx.fillRect(0, 0, w, h);
         ctx.drawImage(img, 0, 0, w, h);
-        let q = 0.85;
+        let q = 0.86;
         const tryBlob = () => {
           canvas.toBlob((blob) => {
             if (!blob) return reject(new Error('Image conversion failed'));
@@ -1086,85 +2064,14 @@
     });
   }
 
-  async function uploadBlob(blob, kind, name, extra) {
-    if (!S.activeId) return;
-    const chatId = S.activeId;
-    const text = kind === 'voice' ? '' : $('input').value.trim();
-    if (text) { $('input').value = ''; autosize(); }
-    S.uploading += 1;
-    toast('Uploading ' + (name || 'file') + '…');
-    try {
-      const params = new URLSearchParams({ kind, name: name || 'file' });
-      if (extra) {
-        if (extra.duration) params.set('duration', String(extra.duration));
-        if (extra.width) params.set('width', String(extra.width));
-        if (extra.height) params.set('height', String(extra.height));
-      }
-      const res = await fetch('/api/chats/' + chatId + '/upload?' + params.toString(), {
-        method: 'POST',
-        headers: {
-          Authorization: 'Bearer ' + S.token,
-          'Content-Type': blob.type || 'application/octet-stream',
-        },
-        body: blob,
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || 'Upload failed');
-
-      const payload = {
-        chatId,
-        type: kind,
-        text: text || null,
-        mediaId: data.media.id,
-        replyTo: S.reply ? S.reply.id : null,
-        clientId: uid(),
-      };
-      clearComposerContext();
-
-      if (S.socket && S.socket.connected) {
-        S.socket.emit('message:send', payload, (ack) => {
-          if (!ack || !ack.ok) toast((ack && ack.error) || 'Send failed');
-        });
-      } else {
-        await api('/api/chats/' + chatId + '/messages', {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        });
-      }
-    } catch (err) {
-      toast(err.message || 'Upload failed');
-    } finally {
-      S.uploading -= 1;
-    }
-  }
-
-  async function handleFiles(files) {
-    const list = Array.from(files || []).slice(0, 6);
-    for (const file of list) {
-      try {
-        if (file.type.indexOf('image/') === 0) {
-          if (file.type === 'image/gif' && file.size < 8 * 1024 * 1024) {
-            await uploadBlob(file, 'image', file.name);
-            continue;
-          }
-          const out = await compressImage(file);
-          await uploadBlob(out.blob, 'image', file.name.replace(/\.[^.]+$/, '') + '.jpg', {
-            width: out.width,
-            height: out.height,
-          });
-        } else if (file.type.indexOf('video/') === 0) {
-          await uploadBlob(file, 'video', file.name);
-        } else {
-          await uploadBlob(file, 'file', file.name);
-        }
-      } catch (err) {
-        toast(err.message || 'Upload failed');
-      }
-    }
+  function handleFiles(files, forceKind) {
+    const list = Array.from(files || []);
+    if (!list.length) return;
+    addPendingFiles(list, forceKind);
   }
 
   /* ------------------------------------------------------------------ */
-  /* voice recording                                                     */
+  /* voice recording + waveform                                          */
   /* ------------------------------------------------------------------ */
   function pickAudioMime() {
     const candidates = [
@@ -1181,6 +2088,61 @@
     return '';
   }
 
+  function drawRecWave() {
+    const canvas = $('recWave');
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = canvas.clientWidth || 220;
+    const h = canvas.clientHeight || 40;
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    const samples = S.recWaveform.slice(-70);
+    const barW = Math.max(2, w / 70 - 2);
+    const mid = h / 2;
+    for (let i = 0; i < samples.length; i += 1) {
+      const v = Math.max(0.04, samples[i] / 100);
+      const bh = Math.max(3, v * (h - 6));
+      ctx.fillStyle = i >= samples.length - 3 ? '#8fd3ff' : 'rgba(97,168,232,.62)';
+      const x = (i / 70) * w;
+      const r = Math.min(barW / 2, 2);
+      ctx.beginPath();
+      ctx.roundRect ? ctx.roundRect(x, mid - bh / 2, barW, bh, r) : ctx.rect(x, mid - bh / 2, barW, bh);
+      ctx.fill();
+    }
+  }
+
+  function watchRecording() {
+    const analyser = S.recAnalyser;
+    if (!analyser) return;
+    const data = new Uint8Array(analyser.fftSize);
+    let lastSample = 0;
+    const tick = () => {
+      if (!S.recording) return;
+      analyser.getByteTimeDomainData(data);
+      let sum = 0;
+      for (let i = 0; i < data.length; i += 1) {
+        const v = (data[i] - 128) / 128;
+        sum += v * v;
+      }
+      const rms = Math.sqrt(sum / data.length);
+      const level = Math.max(3, Math.min(100, Math.round(rms * 280)));
+      const nowTs = Date.now();
+      if (nowTs - lastSample >= 90) {
+        lastSample = nowTs;
+        S.recWaveform.push(level);
+        if (S.recWaveform.length > 1200) S.recWaveform.shift();
+      }
+      drawRecWave();
+      S.recRAF = requestAnimationFrame(tick);
+    };
+    S.recRAF = requestAnimationFrame(tick);
+  }
+
   async function toggleRecording() {
     if (S.recording) { stopRecording(true); return; }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -1188,18 +2150,32 @@
     }
     if (!window.MediaRecorder) return toast('Recording is not supported here');
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+      pauseOtherPlayers(null);
       const mime = pickAudioMime();
       const rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
       S.recorder = rec;
       S.recStream = stream;
       S.recChunks = [];
+      S.recWaveform = [];
       S.recStart = Date.now();
       S.recording = true;
+
+      const ctx = audioCtx();
+      if (ctx) {
+        S.recSource = ctx.createMediaStreamSource(stream);
+        S.recAnalyser = ctx.createAnalyser();
+        S.recAnalyser.fftSize = 1024;
+        S.recSource.connect(S.recAnalyser);
+      }
+
       rec.ondataavailable = (e) => { if (e.data && e.data.size) S.recChunks.push(e.data); };
-      rec.start(250);
+      rec.start(200);
       $('recordBar').hidden = false;
       $('recTime').textContent = '0:00';
+      watchRecording();
       S.recTimer = setInterval(() => {
         const sec = Math.floor((Date.now() - S.recStart) / 1000);
         $('recTime').textContent = fmtDur(sec);
@@ -1214,26 +2190,141 @@
     if (!S.recording) return;
     const rec = S.recorder;
     const stream = S.recStream;
-    const dur = Math.round((Date.now() - S.recStart) / 1000);
+    const dur = Math.max(1, Math.round((Date.now() - S.recStart) / 1000));
     S.recording = false;
     clearInterval(S.recTimer);
+    cancelAnimationFrame(S.recRAF);
     $('recordBar').hidden = true;
 
+    if (S.recSource) { try { S.recSource.disconnect(); } catch (e) { /* ignore */ } }
+    S.recSource = null;
+    S.recAnalyser = null;
+
     rec.onstop = async () => {
-      stream.getTracks().forEach((t) => t.stop());
+      if (stream) stream.getTracks().forEach((t) => t.stop());
       if (!send) return;
       const blob = new Blob(S.recChunks, { type: rec.mimeType || 'audio/webm' });
       if (blob.size < 1200) return toast('Recording too short');
       const ext = blob.type.indexOf('ogg') >= 0 ? 'ogg' : blob.type.indexOf('mp4') >= 0 ? 'm4a' : 'webm';
-      await uploadBlob(blob, 'voice', 'voice.' + ext, { duration: dur });
+      const waveform = resample(S.recWaveform, 48).map((v) => Math.max(4, Math.min(100, Math.round(v))));
+      addPendingBlob(blob, 'voice', 'voice.' + ext, { duration: dur, waveform });
     };
     rec.stop();
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* video message recording                                             */
+  /* ------------------------------------------------------------------ */
+  function pickVideoMime() {
+    const candidates = [
+      'video/webm;codecs=vp9,opus',
+      'video/webm;codecs=vp8,opus',
+      'video/webm',
+      'video/mp4',
+    ];
+    for (const mime of candidates) {
+      try {
+        if (MediaRecorder.isTypeSupported(mime)) return mime;
+      } catch (e) { /* ignore */ }
+    }
+    return '';
+  }
+
+  function stopVideoNote(send) {
+    if (!S.vnRecorder) return;
+    const rec = S.vnRecorder;
+    const stream = S.vnStream;
+    const dur = Math.max(1, Math.round((Date.now() - S.vnStart) / 1000));
+    const settings = stream && stream.getVideoTracks()[0]
+      ? stream.getVideoTracks()[0].getSettings()
+      : { width: 480, height: 480 };
+    clearInterval(S.vnTimer);
+    cancelAnimationFrame(S.vnRAF);
+    S.vnRecorder = null;
+
+    rec.onstop = () => {
+      if (stream) stream.getTracks().forEach((t) => t.stop());
+      S.vnStream = null;
+      const blob = new Blob(S.vnChunks, { type: rec.mimeType || 'video/webm' });
+      if (!send) { closeModal(); return; }
+      if (blob.size < 2000) { closeModal(); return toast('Video message too short'); }
+      closeModal();
+      const ext = blob.type.indexOf('mp4') >= 0 ? 'mp4' : 'webm';
+      addPendingBlob(blob, 'video_note', 'video-message.' + ext, {
+        duration: dur,
+        width: settings.width || 480,
+        height: settings.height || 480,
+      });
+    };
+    rec.stop();
+  }
+
+  async function startVideoNote() {
+    if (S.vnRecorder) { stopVideoNote(true); return; }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      return toast('Camera needs HTTPS');
+    }
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true },
+        video: { facingMode: 'user', width: { ideal: 720 }, height: { ideal: 720 } },
+      });
+    } catch (err) {
+      $('videoNoteInput').click();
+      return;
+    }
+    if (!window.MediaRecorder) {
+      stream.getTracks().forEach((t) => t.stop());
+      $('videoNoteInput').click();
+      return;
+    }
+
+    const card = document.createElement('div');
+    const title = document.createElement('h2');
+    title.textContent = 'Video message';
+    card.appendChild(title);
+    const stage = document.createElement('div');
+    stage.className = 'vn-record';
+    const preview = document.createElement('video');
+    preview.autoplay = true;
+    preview.muted = true;
+    preview.playsInline = true;
+    preview.srcObject = stream;
+    stage.appendChild(preview);
+    card.appendChild(stage);
+    const time = document.createElement('div');
+    time.className = 'vn-record-time';
+    time.textContent = '0:00';
+    card.appendChild(time);
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    actions.appendChild(button('Cancel', 'ghost', () => stopVideoNote(false)));
+    actions.appendChild(button('Send', 'primary', () => stopVideoNote(true)));
+    card.appendChild(actions);
+    openModal(card);
+
+    pauseOtherPlayers(null);
+    const mime = pickVideoMime();
+    const rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+    S.vnRecorder = rec;
+    S.vnStream = stream;
+    S.vnChunks = [];
+    S.vnStart = Date.now();
+    rec.ondataavailable = (e) => { if (e.data && e.data.size) S.vnChunks.push(e.data); };
+    rec.start(250);
+    S.vnTimer = setInterval(() => {
+      const sec = Math.floor((Date.now() - S.vnStart) / 1000);
+      time.textContent = fmtDur(sec);
+      if (sec >= 60) stopVideoNote(true);
+    }, 400);
   }
 
   /* ------------------------------------------------------------------ */
   /* message actions                                                     */
   /* ------------------------------------------------------------------ */
   function openSheet(m) {
+    if (!m) return;
     S.sheetMsg = m;
     const own = m.sender.id === S.me.id;
     const chat = S.chats.get(m.chatId || S.activeId);
@@ -1243,6 +2334,8 @@
     sheet.querySelector('[data-act="delete"]').hidden = !(own || admin);
     sheet.querySelector('[data-act="pin"]').hidden = !(chat && (chat.type === 'dm' || admin));
     sheet.querySelector('[data-act="copy"]').hidden = !m.text;
+    sheet.querySelector('[data-act="reply"]').hidden = false;
+    sheet.querySelector('[data-act="forward"]').hidden = false;
 
     const row = $('sheetEmojis');
     row.innerHTML = '';
@@ -1250,11 +2343,16 @@
       const b = document.createElement('button');
       b.type = 'button';
       b.textContent = emoji;
+      b.setAttribute('aria-label', 'React ' + emoji);
       b.addEventListener('click', () => {
         toggleReaction(m, emoji);
         closeSheet();
       });
       row.appendChild(b);
+    }
+    if (!m.reactions || !m.reactions.length) {
+      // show reactions row only where it is useful
+      row.hidden = false;
     }
     $('sheet').hidden = false;
   }
@@ -1282,35 +2380,23 @@
     actions.className = 'actions';
     actions.style.flexWrap = 'wrap';
 
-    const me = document.createElement('button');
-    me.className = 'btn ghost';
-    me.textContent = 'Delete for me';
-    me.onclick = async () => {
+    actions.appendChild(button('Delete for me', 'ghost', async () => {
       try {
         await api('/api/messages/' + m.id + '?scope=me', { method: 'DELETE' });
         removeFromLocal(m.id);
         closeModal();
       } catch (err) { toast(err.message); }
-    };
-    actions.appendChild(me);
+    }));
 
     if (m.sender.id === S.me.id || admin) {
-      const all = document.createElement('button');
-      all.className = 'btn danger';
-      all.textContent = 'Delete for everyone';
-      all.onclick = async () => {
+      actions.appendChild(button('Delete for everyone', 'danger', async () => {
         try {
           await api('/api/messages/' + m.id, { method: 'DELETE' });
           closeModal();
         } catch (err) { toast(err.message); }
-      };
-      actions.appendChild(all);
+      }));
     }
-    const cancel = document.createElement('button');
-    cancel.className = 'btn';
-    cancel.textContent = 'Cancel';
-    cancel.onclick = closeModal;
-    actions.appendChild(cancel);
+    actions.appendChild(button('Cancel', '', closeModal));
     card.appendChild(actions);
     openModal(card);
   }
@@ -1356,9 +2442,10 @@
   /* ------------------------------------------------------------------ */
   /* modals                                                              */
   /* ------------------------------------------------------------------ */
-  function openModal(node) {
+  function openModal(node, wide) {
     const card = $('modalCard');
     card.innerHTML = '';
+    card.classList.toggle('wide', !!wide);
     if (typeof node === 'string') card.innerHTML = node;
     else card.appendChild(node);
     $('modal').hidden = false;
@@ -1366,6 +2453,7 @@
   function closeModal() {
     $('modal').hidden = true;
     $('modalCard').innerHTML = '';
+    $('modalCard').classList.remove('wide');
   }
 
   function button(text, cls, onClick) {
@@ -1501,7 +2589,7 @@
     const info = document.createElement('div');
     info.className = 'grow';
     info.innerHTML = '<div style="font-weight:650">' + esc(chat.title) + '</div>' +
-      '<div class="muted">' + (chat.type === 'dm' ? '@' + esc(chat.other ? chat.other.username : '') : chat.type) + '</div>';
+      '<div class="muted">' + (chat.type === 'dm' ? '@' + esc(chat.other ? chat.other.username : '') : esc(chat.type)) + '</div>';
     head.appendChild(av);
     head.appendChild(info);
     card.appendChild(head);
@@ -1514,15 +2602,14 @@
       const input = document.createElement('input');
       input.value = chat.title || '';
       input.maxLength = 64;
-      const save = button('Save', 'small', async () => {
+      rename.appendChild(input);
+      rename.appendChild(button('Save', 'small', async () => {
         try {
           await api('/api/chats/' + chat.id, { method: 'PATCH', body: JSON.stringify({ title: input.value.trim() }) });
           toast('Saved');
           openChatInfo();
         } catch (err) { toast(err.message); }
-      });
-      rename.appendChild(input);
-      rename.appendChild(save);
+      }));
       card.appendChild(rename);
     }
 
@@ -1542,7 +2629,7 @@
         const name = document.createElement('div');
         name.className = 'grow';
         name.innerHTML = '<div>' + esc(m.displayName) + (m.id === S.me.id ? ' (you)' : '') + '</div>' +
-          '<div class="muted">@' + esc(m.username) + ' · ' + m.role + '</div>';
+          '<div class="muted">@' + esc(m.username) + ' · ' + esc(m.role) + '</div>';
         row.appendChild(a);
         row.appendChild(name);
 
@@ -1581,7 +2668,8 @@
         addRow.className = 'row';
         const input = document.createElement('input');
         input.placeholder = '@username';
-        const add = button('Add', 'small', async () => {
+        addRow.appendChild(input);
+        addRow.appendChild(button('Add', 'small', async () => {
           try {
             await api('/api/chats/' + chat.id + '/members', {
               method: 'POST',
@@ -1590,9 +2678,7 @@
             toast('Member added');
             openChatInfo();
           } catch (err) { toast(err.message); }
-        });
-        addRow.appendChild(input);
-        addRow.appendChild(add);
+        }));
         card.appendChild(addRow);
       }
     }
@@ -1625,8 +2711,7 @@
     const card = document.createElement('div');
     card.innerHTML = '<h2>Forward to…</h2>';
     const list = document.createElement('div');
-    const chats = Array.from(S.chats.values());
-    for (const c of chats) {
+    for (const c of S.chats.values()) {
       const row = document.createElement('button');
       row.type = 'button';
       row.className = 'list-item';
@@ -1741,6 +2826,12 @@
 
     const actions = document.createElement('div');
     actions.className = 'actions';
+    const notifyBtn = button(
+      notifySupported() && Notification.permission === 'granted' ? 'Notifications on' : 'Enable notifications',
+      '',
+      requestNotifications
+    );
+    actions.appendChild(notifyBtn);
     actions.appendChild(button('Log out', 'danger', logout));
     actions.appendChild(button('Close', '', closeModal));
     card.appendChild(actions);
@@ -1750,92 +2841,149 @@
   /* ------------------------------------------------------------------ */
   /* calls                                                               */
   /* ------------------------------------------------------------------ */
-  function ensureMic() {
-    if (S.localStream && S.localStream.getAudioTracks().some((t) => t.readyState === 'live')) {
-      return Promise.resolve(S.localStream);
-    }
+  function ensureCallMedia(video) {
+    const hasAudio = S.localStream &&
+      S.localStream.getAudioTracks().some((t) => t.readyState === 'live');
+    const hasVideo = S.localStream &&
+      S.localStream.getVideoTracks().some((t) => t.readyState === 'live');
+    if (hasAudio && (!video || hasVideo)) return Promise.resolve(S.localStream);
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      return Promise.reject(new Error('Microphone needs HTTPS'));
+      return Promise.reject(new Error('Camera and microphone need HTTPS'));
     }
-    return navigator.mediaDevices.getUserMedia({
+    const constraints = {
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-    }).then((stream) => {
+      video: video ? {
+        facingMode: S.facingMode || 'user',
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
+        frameRate: { ideal: 30, max: 30 },
+      } : false,
+    };
+    return navigator.mediaDevices.getUserMedia(constraints).then((stream) => {
+      if (S.localStream) S.localStream.getTracks().forEach((t) => t.stop());
       S.localStream = stream;
+      const local = $('localVideo');
+      local.srcObject = stream;
+      local.play().catch(() => {});
       return stream;
     });
   }
 
-  function startCall() {
+  function startCall(kind) {
+    kind = kind === 'video' ? 'video' : 'audio';
     const chat = S.chats.get(S.activeId);
     if (!chat || chat.type !== 'dm') return;
     if (S.call) return toast('Already in a call');
     if (!S.socket || !S.socket.connected) return toast('Not connected');
-    S.socket.emit('call:start', { chatId: chat.id, kind: 'audio' }, (ack) => {
+    S.socket.emit('call:start', { chatId: chat.id, kind }, (ack) => {
       if (!ack || !ack.ok) toast((ack && ack.error) || 'Call failed');
     });
   }
 
   function showCall() {
+    pauseOtherPlayers(null);
     $('call').hidden = false;
     renderCall();
   }
 
   function renderCall() {
     if (!S.call) return;
-    const call = S.call;
-    const other = call.role === 'caller' ? call.call.callee : call.call.caller;
+    const session = S.call;
+    const call = session.call;
+    const other = session.role === 'caller' ? call.callee : call.caller;
     applyAvatar($('callAvatar'), other.displayName, other.color);
     $('callName').textContent = other.displayName;
-    let status = '';
-    if (call.phase === 'incoming') status = 'Incoming call';
-    else if (call.phase === 'ringing') status = 'Calling…';
-    else if (call.phase === 'connecting') status = 'Connecting…';
-    else if (call.phase === 'active') status = fmtDur((Date.now() - (call.startedAt || Date.now())) / 1000);
-    $('callStatus').textContent = status;
 
-    const actions = $('callActions');
-    actions.innerHTML = '';
-    const mk = (cls, icon, fn) => {
+    const isVideo = session.kind === 'video';
+    const cameraOff = session.cameraOff && isVideo;
+    $('call').classList.toggle('video', isVideo && session.phase !== 'incoming');
+    $('call').classList.toggle('camera-off', !!cameraOff);
+
+    let status = '';
+    if (session.phase === 'incoming') {
+      status = (isVideo ? 'Incoming video call' : 'Incoming call') + '…';
+    } else if (session.phase === 'ringing') {
+      status = 'Ringing…';
+    } else if (session.phase === 'connecting') {
+      status = 'Connecting…';
+    } else if (session.phase === 'active') {
+      status = fmtDur((Date.now() - (session.startedAt || Date.now())) / 1000);
+    } else if (session.phase === 'failed') {
+      status = 'Call failed';
+    }
+    const statusEl = $('callStatus');
+    statusEl.textContent = status;
+    statusEl.classList.toggle('warn', session.phase === 'failed');
+
+    const controls = $('callControls');
+    controls.innerHTML = '';
+    const incoming = $('callIncoming');
+    incoming.hidden = session.phase !== 'incoming';
+    controls.hidden = session.phase === 'incoming';
+    if (session.phase === 'incoming') return;
+
+    const add = (name, label, opts, handler) => {
+      opts = opts || {};
       const b = document.createElement('button');
       b.type = 'button';
-      b.className = 'call-btn ' + cls;
-      b.textContent = icon;
-      b.addEventListener('click', fn);
-      actions.appendChild(b);
+      b.className = 'call-ctl' + (opts.on ? ' on' : '') + (opts.off ? ' off' : '') + (opts.end ? ' end' : '');
+      const orb = document.createElement('span');
+      orb.className = 'orb';
+      orb.innerHTML = icon(name);
+      const txt = document.createElement('span');
+      txt.textContent = label;
+      b.appendChild(orb);
+      b.appendChild(txt);
+      b.addEventListener('click', handler);
+      controls.appendChild(b);
       return b;
     };
 
-    if (call.phase === 'incoming') {
-      mk('accept', '📞', acceptCall);
-      mk('decline', '✕', () => declineCall());
-    } else if (call.phase === 'active' || call.phase === 'connecting') {
-      const mute = mk('', '🎙', toggleMute);
-      if (S.localStream && S.localStream.getAudioTracks().some((t) => !t.enabled)) mute.classList.add('muted');
-      mk('decline', '✕', () => endCall(true));
+    if (session.phase === 'ringing' || session.phase === 'connecting' || session.phase === 'active') {
+      add(session.muted ? 'mic-off' : 'mic', session.muted ? 'Unmute' : 'Mute', { off: session.muted }, toggleMute);
+      add(session.speaker ? 'speaker' : 'volume', session.speaker ? 'Speaker' : 'Earpiece', { on: session.speaker }, toggleSpeaker);
+      if (isVideo && session.phase !== 'ringing') {
+        add(session.cameraOff ? 'video-off' : 'video', session.cameraOff ? 'Camera on' : 'Camera off', { off: session.cameraOff }, toggleCamera);
+        add('camera-flip', 'Flip', {}, flipCamera);
+      }
+      add('phone-off', 'End', { end: true }, () => endCall(true));
     } else {
-      mk('decline', '✕', () => endCall(true));
+      add('phone-off', 'Close', { end: true }, () => endCall(true));
     }
   }
 
   async function acceptCall() {
     if (!S.call || S.call.phase !== 'incoming') return;
     stopRingtone();
-    S.socket.emit('call:accept', { callId: S.call.call.id });
+    if (navigator.vibrate) { try { navigator.vibrate(0); } catch (e) { /* ignore */ } }
+    const isVideo = S.call.kind === 'video';
+    try {
+      await ensureCallMedia(isVideo);
+      if (!isVideo) {
+        // camera denied but audio is fine; retry audio only
+      }
+    } catch (err) {
+      toast(err.message);
+      declineCall();
+      return;
+    }
+    if (!S.call) return;
     S.call.phase = 'connecting';
     renderCall();
-    try { await ensureMic(); }
-    catch (err) { toast(err.message); endCall(true); }
+    S.socket.emit('call:accept', { callId: S.call.call.id });
   }
 
   function declineCall() {
     if (!S.call) return;
     S.socket.emit('call:decline', { callId: S.call.call.id });
     cleanupCall(false);
+    toast('Call declined');
   }
 
   async function beginCaller() {
+    if (!S.call) return;
     try {
-      await ensureMic();
+      await ensureCallMedia(S.call.kind === 'video');
       await setupPeer(true);
     } catch (err) {
       toast(err.message);
@@ -1849,6 +2997,7 @@
       iceServers: [
         { urls: 'stun:stun.l.google.com:19302' },
         { urls: 'stun:stun.cloudflare.com:3478' },
+        { urls: 'stun:stun1.l.google.com:19302' },
       ],
     });
     S.pc = pc;
@@ -1864,16 +3013,26 @@
       }
     };
     pc.ontrack = (e) => {
+      const stream = e.streams[0];
+      S.remoteStream = stream;
       const audio = $('remoteAudio');
-      audio.srcObject = e.streams[0];
+      audio.srcObject = stream;
       audio.play().catch(() => {});
+      if (S.call && S.call.kind === 'video') {
+        const video = $('remoteVideo');
+        video.srcObject = stream;
+        video.muted = true;
+        video.play().catch(() => {});
+      }
     };
     pc.onconnectionstatechange = () => {
       if (!S.call) return;
       if (pc.connectionState === 'connected') {
-        S.call.phase = 'active';
-        S.call.startedAt = Date.now();
-        startCallTimer();
+        if (S.call.phase !== 'active') {
+          S.call.phase = 'active';
+          S.call.startedAt = Date.now();
+          startCallTimer();
+        }
         renderCall();
       } else if (pc.connectionState === 'failed') {
         toast('Connection lost');
@@ -1904,7 +3063,7 @@
     const data = payload.data;
     try {
       if (data.type === 'offer') {
-        await ensureMic();
+        await ensureCallMedia(S.call.kind === 'video');
         const pc = await setupPeer(false);
         await pc.setRemoteDescription(data.sdp);
         await flushIce();
@@ -1932,10 +3091,74 @@
   }
 
   function toggleMute() {
-    if (!S.localStream) return;
-    const enabled = S.localStream.getAudioTracks().some((t) => t.enabled);
-    S.localStream.getAudioTracks().forEach((t) => { t.enabled = !enabled; });
+    if (!S.call) return;
+    S.call.muted = !S.call.muted;
+    if (S.localStream) {
+      S.localStream.getAudioTracks().forEach((t) => { t.enabled = !S.call.muted; });
+    }
     renderCall();
+    toast(S.call.muted ? 'Microphone off' : 'Microphone on');
+  }
+
+  function toggleCamera() {
+    if (!S.call || S.call.kind !== 'video') return;
+    S.call.cameraOff = !S.call.cameraOff;
+    if (S.localStream) {
+      S.localStream.getVideoTracks().forEach((t) => { t.enabled = !S.call.cameraOff; });
+    }
+    $('localVideo').style.visibility = S.call.cameraOff ? 'hidden' : '';
+    $('call').classList.toggle('camera-off', !!S.call.cameraOff);
+    renderCall();
+  }
+
+  async function flipCamera() {
+    if (!S.call || S.call.kind !== 'video' || !S.pc) return;
+    S.facingMode = S.facingMode === 'environment' ? 'user' : 'environment';
+    const sender = S.pc.getSenders().find((s) => s.track && s.track.kind === 'video');
+    try {
+      const next = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: S.facingMode, width: { ideal: 1280 }, height: { ideal: 720 } },
+      });
+      const track = next.getVideoTracks()[0];
+      if (!track) throw new Error('No camera');
+      const old = S.localStream ? S.localStream.getVideoTracks()[0] : null;
+      if (sender) await sender.replaceTrack(track);
+      if (S.localStream) {
+        if (old) { S.localStream.removeTrack(old); old.stop(); }
+        S.localStream.addTrack(track);
+        $('localVideo').srcObject = S.localStream;
+      }
+      track.enabled = !(S.call && S.call.cameraOff);
+    } catch (err) {
+      toast('Could not switch camera');
+    }
+  }
+
+  async function toggleSpeaker() {
+    if (!S.call) return;
+    S.call.speaker = !S.call.speaker;
+    const on = S.call.speaker;
+    const audio = $('remoteAudio');
+    let done = false;
+    try {
+      if (audio.setSinkId) {
+        if (!on) {
+          await audio.setSinkId('');
+          done = true;
+        } else {
+          const devices = await navigator.mediaDevices.enumerateDevices();
+          const outs = devices.filter((d) => d.kind === 'audiooutput');
+          const pick = outs.find((d) => d.deviceId !== 'default' && d.deviceId !== 'communications') || outs[0];
+          if (pick) {
+            await audio.setSinkId(pick.deviceId);
+            done = true;
+          }
+        }
+      }
+    } catch (err) { /* ignore */ }
+    if (audio.volume !== undefined) audio.volume = on ? 1 : 0.9;
+    renderCall();
+    toast(done ? (on ? 'Speaker on' : 'Earpiece') : 'Use the phone volume buttons to switch output');
   }
 
   function startCallTimer() {
@@ -1949,11 +3172,14 @@
   function startRingtone() {
     stopRingtone();
     S.ringTimer = setInterval(() => {
-      tone(660, 0, 0.18, 0.05);
-      tone(880, 0.22, 0.18, 0.05);
+      tone(660, 0, 0.2, 0.16);
+      tone(880, 0.24, 0.2, 0.15);
     }, 1800);
-    tone(660, 0, 0.18, 0.05);
-    tone(880, 0.22, 0.18, 0.05);
+    tone(660, 0, 0.2, 0.16);
+    tone(880, 0.24, 0.2, 0.15);
+    if (navigator.vibrate) {
+      try { navigator.vibrate([400, 250, 400, 250, 400]); } catch (e) { /* ignore */ }
+    }
   }
   function stopRingtone() {
     clearInterval(S.ringTimer);
@@ -1966,7 +3192,8 @@
     cleanupCall(false);
   }
 
-  function cleanupCall(stopTracks) {
+  function cleanupCall() {
+    closeCallNote();
     clearInterval(S.callTimer);
     S.callTimer = null;
     stopRingtone();
@@ -1979,17 +3206,23 @@
       } catch (e) { /* ignore */ }
       S.pc = null;
     }
-    if (stopTracks && S.localStream) {
-      S.localStream.getTracks().forEach((t) => t.stop());
-    }
     if (S.localStream) {
       S.localStream.getTracks().forEach((t) => t.stop());
       S.localStream = null;
     }
+    S.remoteStream = null;
     S.pendingIce = [];
     S.call = null;
-    $('remoteAudio').srcObject = null;
+    const audio = $('remoteAudio');
+    if (audio) { audio.pause(); audio.srcObject = null; }
+    const rv = $('remoteVideo');
+    if (rv) { rv.pause(); rv.srcObject = null; }
+    const lv = $('localVideo');
+    if (lv) { lv.pause(); lv.srcObject = null; }
+    $('callControls').innerHTML = '';
+    $('callIncoming').hidden = true;
     $('call').hidden = true;
+    $('call').classList.remove('video', 'camera-off');
   }
 
   /* ------------------------------------------------------------------ */
@@ -2012,19 +3245,21 @@
     if (chat) {
       chat.lastMessage = message;
       chat.lastSeq = Math.max(chat.lastSeq || 0, message.seq);
-      if (chatId === S.activeId) {
+      const hidden = document.visibilityState !== 'visible';
+      if (chatId === S.activeId && !hidden) {
         chat.unread = 0;
-        if (document.visibilityState === 'visible') markRead();
-      } else if (isNew && message.sender.id !== S.me.id && message.type !== 'system') {
+        markRead();
+      } else if (isNew && message.sender && message.sender.id !== S.me.id && message.type !== 'system') {
         chat.unread = (chat.unread || 0) + 1;
         sfx('msg');
+        notifyMessage(chat, message);
       }
     }
 
     if (chatId === S.activeId) {
       if (isNew) appendMessage(message);
       else replaceNode(message);
-      if (isNew && (isNearBottom() || message.sender.id === S.me.id)) scrollBottom(false);
+      if (isNew && (isNearBottom() || (message.sender && message.sender.id === S.me.id))) scrollBottom(false);
     }
     renderChatList();
   }
@@ -2161,6 +3396,11 @@
   /* ------------------------------------------------------------------ */
   /* wiring                                                              */
   /* ------------------------------------------------------------------ */
+  function cancelPending() {
+    S.pending.forEach((p) => { if (p.url) URL.revokeObjectURL(p.url); });
+    S.pending = [];
+  }
+
   function init() {
     $('authForm').addEventListener('submit', submitAuth);
     document.querySelectorAll('#authTabs button').forEach((b) => {
@@ -2173,7 +3413,9 @@
     $('backBtn').addEventListener('click', closeChat);
     $('chatMenuBtn').addEventListener('click', openChatInfo);
     $('chatAvatar').addEventListener('click', openChatInfo);
-    $('callBtn').addEventListener('click', startCall);
+    $('callBtn').addEventListener('click', () => startCall('audio'));
+    $('videoCallBtn').addEventListener('click', () => startCall('video'));
+    $('notifyBanner').addEventListener('click', requestNotifications);
 
     $('searchInput').addEventListener('input', (e) => {
       S.search = e.target.value;
@@ -2198,30 +3440,21 @@
       }
     });
     $('input').addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && !e.shiftKey) {
+      if (e.key === 'Enter' && !e.shiftKey && !isMobile()) {
         e.preventDefault();
         sendText();
       }
     });
     $('input').addEventListener('paste', (e) => {
-      const items = (e.clipboardData && e.clipboardData.items) || [];
-      for (const item of items) {
-        if (item.type && item.type.indexOf('image/') === 0) {
-          const file = item.getAsFile();
-          if (file) {
-            e.preventDefault();
-            handleFiles([file]);
-            return;
-          }
-        }
+      const files = clipboardFiles(e);
+      if (files.length) {
+        e.preventDefault();
+        handleFiles(files);
       }
     });
-    $('attachBtn').addEventListener('click', () => $('fileInput').click());
-    $('fileInput').addEventListener('change', (e) => {
-      const files = e.target.files;
-      e.target.value = '';
-      handleFiles(files);
-    });
+
+    $('attachBtn').addEventListener('click', openAttachSheet);
+    $('cameraBtn').addEventListener('click', startVideoNote);
     $('voiceBtn').addEventListener('click', toggleRecording);
     $('recCancel').addEventListener('click', () => stopRecording(false));
     $('recSend').addEventListener('click', () => stopRecording(true));
@@ -2236,6 +3469,38 @@
       clearComposerContext();
     });
 
+    $('photoInput').addEventListener('change', (e) => {
+      const files = e.target.files;
+      e.target.value = '';
+      handleFiles(files);
+    });
+    $('cameraInput').addEventListener('change', (e) => {
+      const files = e.target.files;
+      e.target.value = '';
+      handleFiles(files, 'image');
+    });
+    $('fileInput').addEventListener('change', (e) => {
+      const files = e.target.files;
+      e.target.value = '';
+      handleFiles(files);
+    });
+    $('videoNoteInput').addEventListener('change', (e) => {
+      const files = e.target.files;
+      e.target.value = '';
+      if (files && files.length) addPendingFiles(files, 'video_note');
+    });
+
+    document.querySelectorAll('#attachSheet [data-attach]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const act = b.dataset.attach;
+        closeAttachSheet();
+        if (act === 'media') $('photoInput').click();
+        else if (act === 'camera') $('cameraInput').click();
+        else if (act === 'file') $('fileInput').click();
+        else if (act === 'videonote') startVideoNote();
+      });
+    });
+
     $('sheet').addEventListener('click', (e) => {
       if (e.target === $('sheet')) closeSheet();
     });
@@ -2243,15 +3508,25 @@
       const act = e.target && e.target.dataset ? e.target.dataset.act : null;
       if (act) doSheetAction(act);
     });
+    $('attachSheet').addEventListener('click', (e) => {
+      if (e.target === $('attachSheet')) closeAttachSheet();
+    });
 
     $('modal').addEventListener('click', (e) => {
-      if (e.target === $('modal')) closeModal();
+      if (e.target === $('modal')) {
+        if (S.vnRecorder) { stopVideoNote(false); return; }
+        if (S.pending.length) cancelPending();
+        closeModal();
+      }
     });
 
     $('lightbox').addEventListener('click', () => {
       $('lightbox').hidden = true;
       $('lightboxImg').src = '';
     });
+
+    $('callDecline').addEventListener('click', declineCall);
+    $('callAccept').addEventListener('click', acceptCall);
 
     const inner = $('messagesInner');
     let pressTimer = null;
@@ -2261,14 +3536,14 @@
     inner.addEventListener('pointerdown', (e) => {
       const msgEl = e.target.closest('.msg');
       if (!msgEl) return;
-      if (e.target.closest('a, audio, video, button, img')) return;
+      if (e.target.closest('a, audio, video, button, img, input')) return;
       pressPoint = { x: e.clientX, y: e.clientY, id: msgEl.dataset.id };
       clearTimeout(pressTimer);
       pressTimer = setTimeout(() => {
         longPressed = true;
         const m = (S.messages.get(S.activeId) || []).find((x) => String(x.id) === pressPoint.id);
         if (m) openSheet(m);
-      }, 480);
+      }, 460);
     });
     inner.addEventListener('pointermove', (e) => {
       if (!pressPoint) return;
@@ -2288,6 +3563,44 @@
         e.stopPropagation();
       }
     }, true);
+
+    document.addEventListener('paste', (e) => {
+      const files = clipboardFiles(e);
+      if (files.length) {
+        e.preventDefault();
+        handleFiles(files);
+      }
+    });
+
+    window.addEventListener('dragenter', (e) => {
+      if (!S.me || !e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+      e.preventDefault();
+      S.dragDepth += 1;
+      $('dropHint').hidden = false;
+    });
+    window.addEventListener('dragover', (e) => {
+      if (!S.me || !e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+      e.preventDefault();
+      $('dropHint').hidden = false;
+    });
+    window.addEventListener('dragleave', () => {
+      S.dragDepth = Math.max(0, S.dragDepth - 1);
+      if (!S.dragDepth) $('dropHint').hidden = true;
+    });
+    window.addEventListener('drop', (e) => {
+      if (!S.me) return;
+      e.preventDefault();
+      S.dragDepth = 0;
+      $('dropHint').hidden = true;
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+        handleFiles(e.dataTransfer.files);
+      }
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && S.activeId) markRead();
+      updateNotifyBanner();
+    });
 
     document.addEventListener('click', () => audioCtx(), { once: true });
     window.addEventListener('beforeunload', () => {

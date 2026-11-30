@@ -51,7 +51,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   token_hash TEXT PRIMARY KEY,
   user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   created_at INTEGER NOT NULL,
-  last_seen  INTEGER NOT NULL
+  last_seen  INTEGER NOT NULL,
+  remember   INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS chats (
@@ -119,6 +120,7 @@ CREATE TABLE IF NOT EXISTS media (
   duration   INTEGER,
   width      INTEGER,
   height     INTEGER,
+  waveform   TEXT,
   created_at INTEGER NOT NULL
 );
 
@@ -141,6 +143,10 @@ CREATE TABLE IF NOT EXISTS calls (
 );
 CREATE INDEX IF NOT EXISTS idx_calls_active ON calls(status);
 `);
+
+/* migrations for databases created by older Nest versions */
+try { db.exec('ALTER TABLE media ADD COLUMN waveform TEXT'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE sessions ADD COLUMN remember INTEGER NOT NULL DEFAULT 1'); } catch (err) { /* already present */ }
 
 /* ------------------------------------------------------------------ */
 /* helpers                                                             */
@@ -182,11 +188,11 @@ function verifyPassword(password, stored) {
 
 const tokenHash = (token) => crypto.createHash('sha256').update(token).digest('hex');
 
-function createSession(userId) {
+function createSession(userId, remember) {
   const token = crypto.randomBytes(32).toString('hex');
   const t = now();
-  db.prepare('INSERT INTO sessions(token_hash,user_id,created_at,last_seen) VALUES(?,?,?,?)').run(
-    tokenHash(token), userId, t, t
+  db.prepare('INSERT INTO sessions(token_hash,user_id,created_at,last_seen,remember) VALUES(?,?,?,?,?)').run(
+    tokenHash(token), userId, t, t, remember === false ? 0 : 1
   );
   return token;
 }
@@ -195,7 +201,7 @@ function userByToken(token) {
   if (!token) return null;
   const hash = tokenHash(token);
   const row = db
-    .prepare('SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?')
+    .prepare('SELECT u.*, s.remember AS session_remember FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?')
     .get(hash);
   if (row) {
     const t = now();
@@ -228,15 +234,15 @@ function tokenFromRequest(req) {
   return parseCookies(req.headers.cookie)[COOKIE_NAME] || '';
 }
 
-function setSessionCookie(req, res, token) {
+function setSessionCookie(req, res, token, remember) {
   const secure = req.secure || String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
   const parts = [
     COOKIE_NAME + '=' + encodeURIComponent(token),
     'Path=/',
     'HttpOnly',
     'SameSite=Lax',
-    'Max-Age=' + Math.floor(SESSION_TTL / 1000),
   ];
+  if (remember !== false) parts.push('Max-Age=' + Math.floor(SESSION_TTL / 1000));
   if (secure) parts.push('Secure');
   res.setHeader('Set-Cookie', parts.join('; '));
 }
@@ -366,6 +372,10 @@ function serializeMessage(row) {
   if (!row) return null;
   const sender = row.sender_id ? userById(row.sender_id) : null;
   const media = row.media_id ? db.prepare('SELECT * FROM media WHERE id = ?').get(row.media_id) : null;
+  let waveform = null;
+  if (media && media.waveform) {
+    try { waveform = JSON.parse(media.waveform); } catch (err) { waveform = null; }
+  }
   const reactionRows = db.prepare('SELECT emoji, user_id FROM reactions WHERE message_id = ?').all(row.id);
   const grouped = new Map();
   for (const r of reactionRows) {
@@ -419,6 +429,7 @@ function serializeMessage(row) {
           duration: media.duration,
           width: media.width,
           height: media.height,
+          waveform,
         }
       : null,
     reply,
@@ -460,7 +471,7 @@ function createMessage(opts) {
   if (!mem) throw httpError(403, 'Not a member of this chat');
   if (!canPost(chat, mem)) throw httpError(403, 'Only admins can post here');
 
-  const type = ['text', 'image', 'video', 'voice', 'file'].includes(opts.type)
+  const type = ['text', 'image', 'video', 'video_note', 'voice', 'audio', 'file'].includes(opts.type)
     ? opts.type
     : 'text';
   const text = cleanText(opts.text, MAX_TEXT);
@@ -596,7 +607,7 @@ function requireAuth(req, res, next) {
   if (!user) return res.status(401).json({ error: 'Unauthorized' });
   req.user = user;
   req.token = token;
-  if (!parseCookies(req.headers.cookie)[COOKIE_NAME]) setSessionCookie(req, res, token);
+  if (!parseCookies(req.headers.cookie)[COOKIE_NAME]) setSessionCookie(req, res, token, !!user.session_remember);
   return next();
 }
 
@@ -645,20 +656,28 @@ app.post(
       if (!Buffer.isBuffer(buf) || !buf.length) return res.status(400).json({ error: 'Empty upload' });
 
       let kind = String(req.query.kind || 'file');
-      if (!['image', 'video', 'voice', 'file'].includes(kind)) kind = 'file';
+      if (!['image', 'video', 'video_note', 'voice', 'audio', 'file'].includes(kind)) kind = 'file';
       const mime = String(req.headers['content-type'] || 'application/octet-stream').split(';')[0].trim();
       const name = cleanText(req.query.name, 120).replace(/[\/\\]/g, '_') || 'file';
       const duration = Math.max(0, Math.min(3600, Number(req.query.duration) || 0));
       const width = Math.max(0, Math.min(20000, Number(req.query.width) || 0));
       const height = Math.max(0, Math.min(20000, Number(req.query.height) || 0));
+      const rawWaveform = String(req.query.waveform || '').trim();
+      const waveform = rawWaveform
+        ? rawWaveform
+          .split(',')
+          .slice(0, 160)
+          .map((v) => Math.max(0, Math.min(100, Math.round(Number(v) || 0))))
+        : [];
+      const waveformJson = waveform.length ? JSON.stringify(waveform) : null;
 
       if (kind === 'image' && !/^image\/(png|jpeg|gif|webp|avif)$/.test(mime)) {
         return res.status(415).json({ error: 'Unsupported image type' });
       }
-      if (kind === 'video' && !/^video\//.test(mime)) {
+      if ((kind === 'video' || kind === 'video_note') && !/^video\//.test(mime)) {
         return res.status(415).json({ error: 'Unsupported video type' });
       }
-      if (kind === 'voice' && !/^audio\//.test(mime)) {
+      if ((kind === 'voice' || kind === 'audio') && !/^audio\//.test(mime)) {
         return res.status(415).json({ error: 'Unsupported audio type' });
       }
       const limit = kind === 'file' ? MAX_FILE : MAX_MEDIA;
@@ -667,8 +686,8 @@ app.post(
       const id = crypto.randomBytes(16).toString('hex');
       fs.writeFileSync(path.join(MEDIA_DIR, id), buf);
       db.prepare(
-        'INSERT INTO media(id,owner_id,kind,mime,size,name,duration,width,height,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)'
-      ).run(id, req.user.id, kind, mime, buf.length, name, duration || null, width || null, height || null, now());
+        'INSERT INTO media(id,owner_id,kind,mime,size,name,duration,width,height,waveform,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)'
+      ).run(id, req.user.id, kind, mime, buf.length, name, duration || null, width || null, height || null, waveformJson, now());
 
       return res.json({
         media: {
@@ -680,6 +699,7 @@ app.post(
           duration: duration || null,
           width: width || null,
           height: height || null,
+          waveform: waveform.length ? waveform : null,
         },
       });
     } catch (err) {
@@ -738,8 +758,9 @@ app.post('/api/register', (req, res) => {
       )
       .run(username, displayName, hashPassword(password), colorFor(username), t, t);
     const user = userById(Number(info.lastInsertRowid));
-    const token = createSession(user.id);
-    setSessionCookie(req, res, token);
+    const remember = req.body.remember !== false;
+    const token = createSession(user.id, remember);
+    setSessionCookie(req, res, token, remember);
     return res.json({ token, user: publicUser(user) });
   } catch (err) {
     console.error('[register]', err);
@@ -759,8 +780,9 @@ app.post('/api/login', (req, res) => {
       return res.status(401).json({ error: 'Wrong username or password' });
     }
     db.prepare('DELETE FROM sessions WHERE last_seen < ?').run(now() - SESSION_TTL);
-    const token = createSession(user.id);
-    setSessionCookie(req, res, token);
+    const remember = req.body.remember !== false;
+    const token = createSession(user.id, remember);
+    setSessionCookie(req, res, token, remember);
     return res.json({ token, user: publicUser(user) });
   } catch (err) {
     console.error('[login]', err);
@@ -1223,12 +1245,18 @@ function emitCall(id, event, extra) {
   }
 }
 
+function fmtCallDuration(ms) {
+  const total = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+  return Math.floor(total / 60) + ':' + String(total % 60).padStart(2, '0');
+}
+
 function endCall(id, reason, status) {
   const call = db.prepare('SELECT * FROM calls WHERE id = ?').get(id);
   if (!call) return;
   if (call.status === 'ended' || call.status === 'declined' || call.status === 'missed') return;
+  const endedAt = now();
   db.prepare('UPDATE calls SET status = ?, ended_at = ? WHERE id = ?').run(
-    status || 'ended', now(), id
+    status || 'ended', endedAt, id
   );
   const timer = callTimers.get(id);
   if (timer) {
@@ -1236,6 +1264,16 @@ function endCall(id, reason, status) {
     callTimers.delete(id);
   }
   emitCall(id, 'call:ended', { reason });
+
+  if (call.chat_id) {
+    const label = call.kind === 'video' ? 'Video call' : 'Audio call';
+    let text;
+    if (status === 'declined') text = 'Declined ' + label.toLowerCase();
+    else if (status === 'missed') text = 'Missed ' + label.toLowerCase();
+    else if (call.started_at) text = label + ' · ' + fmtCallDuration(endedAt - call.started_at);
+    else text = 'Cancelled ' + label.toLowerCase();
+    systemMessage(call.chat_id, text);
+  }
 }
 
 io.on('connection', (socket) => {
@@ -1359,10 +1397,7 @@ io.on('connection', (socket) => {
     const id = payload && payload.callId;
     const call = db.prepare('SELECT * FROM calls WHERE id = ?').get(id);
     if (!call || call.callee_id !== uid || call.status !== 'ringing') return;
-    db.prepare("UPDATE calls SET status = 'declined', ended_at = ? WHERE id = ?").run(now(), id);
-    const timer = callTimers.get(id);
-    if (timer) { clearTimeout(timer); callTimers.delete(id); }
-    emitCall(id, 'call:ended', { reason: 'declined' });
+    endCall(id, 'declined', 'declined');
   });
 
   socket.on('call:end', (payload) => {
