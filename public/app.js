@@ -37,25 +37,28 @@
     callTimer: null,
     ringTimer: null,
     audioCtx: null,
-    recorder: null,
-    recStream: null,
-    recChunks: [],
-    recStart: 0,
-    recTimer: null,
-    recRAF: 0,
-    recAnalyser: null,
-    recSource: null,
     recWaveform: [],
-    recording: false,
     search: '',
     swReg: null,
     dragDepth: 0,
-    vnRecorder: null,
-    vnStream: null,
-    vnTimer: null,
-    vnStart: 0,
-    vnChunks: [],
-    vnRAF: 0,
+    config: {},
+    recMode: 'voice',
+    rec: null,
+    recRAF: 0,
+    recAnalyser: null,
+    recSource: null,
+    pushSub: null,
+    pickerPane: 'emoji',
+    stickerPacks: [],
+    activePack: 0,
+    pickerTarget: 'composer',
+    emojiRecent: [],
+    emojiIndex: null,
+    emojiIndexLoading: false,
+    gifs: null,
+    iceServers: null,
+    faceMode: 'user',
+    outputSupported: null,
   };
 
   /* ------------------------------------------------------------------ */
@@ -79,6 +82,11 @@
   }
   function uid() {
     return crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2);
+  }
+  /* Run non-critical work when the browser is idle, with a timeout fallback for Safari. */
+  function scheduleIdle(fn, timeout) {
+    if (typeof requestIdleCallback === 'function') requestIdleCallback(() => { try { fn(); } catch (e) { /* ignore */ } }, { timeout: timeout || 2000 });
+    else setTimeout(() => { try { fn(); } catch (e) { /* ignore */ } }, 200);
   }
   function initials(name) {
     const parts = String(name || '?').trim().split(/\s+/).filter(Boolean);
@@ -151,6 +159,7 @@
     if (m.type === 'image') return 'image';
     if (m.type === 'video') return 'film';
     if (m.type === 'video_note') return 'video';
+    if (m.type === 'sticker') return 'sticker';
     if (m.type === 'voice') return 'mic';
     if (m.type === 'audio') return 'music';
     if (m.type === 'file') return 'file';
@@ -162,6 +171,7 @@
     if (m.type === 'image') return 'Photo';
     if (m.type === 'video') return 'Video';
     if (m.type === 'video_note') return 'Video message';
+    if (m.type === 'sticker') return 'Sticker';
     if (m.type === 'voice') return 'Voice message';
     if (m.type === 'audio') return m.media && m.media.name ? m.media.name : 'Audio';
     if (m.type === 'file') return m.media ? m.media.name : 'File';
@@ -210,14 +220,30 @@
     if (!el) return;
     el.hidden = !notifySupported() || Notification.permission !== 'default' || !S.me;
   }
+  async function subscribeIfPossible() {
+    const res = await enablePush();
+    if (res.ok) return 'Notifications enabled — you will get them even when Nest is closed';
+    if (res.reason === 'disabled') return 'Notifications enabled for this tab only';
+    if (res.reason === 'unsupported') return 'Notifications enabled, background push is unsupported here';
+    if (res.reason === 'denied') return 'Permission granted, but the browser refused a push subscription';
+    return 'Notifications enabled, but background push failed';
+  }
+
   async function requestNotifications() {
     if (!notifySupported()) return toast('Notifications need HTTPS in this browser');
-    if (Notification.permission === 'granted') return toast('Notifications are already enabled');
     if (Notification.permission === 'denied') return toast('Notifications are blocked in browser settings');
     try {
+      /* Already granted still needs a subscription: the browser may have dropped it
+         (storage cleared, key rotation, different origin). Always reconcile. */
+      if (Notification.permission === 'granted') {
+        toast(await subscribeIfPossible());
+        updateNotifyBanner();
+        return;
+      }
       const permission = await Notification.requestPermission();
+      if (permission !== 'granted') { updateNotifyBanner(); return toast('Notifications not enabled'); }
+      toast(await subscribeIfPossible());
       updateNotifyBanner();
-      toast(permission === 'granted' ? 'Notifications enabled' : 'Notifications not enabled');
     } catch (e) {
       toast('Could not request notifications');
     }
@@ -282,6 +308,39 @@
     localStorage.removeItem('nest_token');
     sessionStorage.removeItem('nest_token');
     S.token = '';
+  }
+
+  /* Snapshot of the last chat list so a returning user sees content before the network
+     answers. This is the main fix for the slow desktop first paint. */
+  const CACHE_KEY = 'nest_cache_v1';
+  function saveCache() {
+    try {
+      const chats = Array.from(S.chats.values()).slice(0, 60);
+      const messages = {};
+      for (const [id, list] of S.messages) messages[id] = list.slice(-40);
+      localStorage.setItem(CACHE_KEY, JSON.stringify({
+        at: Date.now(),
+        me: S.me,
+        chats,
+        messages,
+      }));
+    } catch (e) { /* quota or private mode */ }
+  }
+  function hydrateFromCache() {
+    let data = null;
+    try { data = JSON.parse(localStorage.getItem(CACHE_KEY) || 'null'); } catch (e) { data = null; }
+    if (!data || !data.chats || !Array.isArray(data.chats)) return false;
+    if (!data.me) return false;
+    S.me = data.me;
+    S.chats.clear();
+    for (const c of data.chats) S.chats.set(c.id, c);
+    S.messages.clear();
+    for (const [id, list] of Object.entries(data.messages || {})) S.messages.set(Number(id), list);
+    $('auth').hidden = true;
+    $('app').hidden = false;
+    applyAvatar($('profileBtn'), S.me.displayName, S.me.color);
+    renderChatList();
+    return true;
   }
 
   /* ------------------------------------------------------------------ */
@@ -357,8 +416,14 @@
     $('app').hidden = false;
     applyAvatar($('profileBtn'), S.me.displayName, S.me.color);
     updateNotifyBanner();
-    registerServiceWorker();
     connectSocket();
+    /* Service worker + push + stickers are all non-critical. Deferring them keeps the
+       first desktop paint independent of SW installs, VAPID keys and media permissions. */
+    scheduleIdle(() => {
+      registerServiceWorker();
+      if (notifySupported() && Notification.permission === 'granted') enablePush().catch(() => {});
+      loadStickerPacks().catch(() => {});
+    }, 1200);
   }
 
   function showAuth() {
@@ -398,36 +463,161 @@
     }
   }
 
+  /* fetch with a hard timeout so a hanging network or a desktop ICE/DNS stall can never
+     freeze startup. Used for the initial session probe and runtime config. */
+  function fetchWithTimeout(path, opts, ms) {
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = setTimeout(() => { if (ctrl) ctrl.abort(); }, ms || 6000);
+    return fetch(path, Object.assign({}, opts || {}, ctrl ? { signal: ctrl.signal } : {}))
+      .finally(() => clearTimeout(timer));
+  }
+
+  async function loadRuntimeConfig() {
+    try {
+      const res = await fetchWithTimeout('/api/config', {}, 4000);
+      if (!res.ok) return;
+      S.config = Object.assign(S.config || {}, await res.json());
+    } catch (e) { /* offline or old server */ }
+  }
+
   async function boot() {
     S.token = getStoredToken();
-    if (!S.token) return showAuth();
+    const params = new URLSearchParams(location.search);
+    const wantedChat = Number(params.get('chat'));
+    const wantedCall = Number(params.get('call'));
+    if (!S.token) {
+      showAuth();
+      loadRuntimeConfig();
+      return;
+    }
+    /* Paint from cache first so a returning user sees chats immediately. */
+    hydrateFromCache();
     try {
-      const data = await api('/api/me');
+      const res = await fetchWithTimeout('/api/me', {
+        headers: { Authorization: 'Bearer ' + S.token },
+      }, 6000);
+      if (!res.ok) throw new Error('unauthorized');
+      const data = await res.json();
       S.me = data.user;
       enterApp();
-      const wantedChat = Number(new URLSearchParams(location.search).get('chat'));
-      if (wantedChat) {
+      if (wantedChat || wantedCall) {
         history.replaceState(null, '', location.pathname);
-        setTimeout(() => openChat(wantedChat), 60);
+        if (wantedChat) setTimeout(() => openChat(wantedChat), 60);
+        /* The server replays any call that is still ringing as soon as the socket joins,
+           so a notification tap lands in the ring screen without extra client work. */
+        if (wantedCall) setTimeout(() => {
+          if (S.call) return;
+          toast('That call has already ended');
+          /* A push tap must not leave the user on the chat list: show the conversation
+             the call belonged to so the history entry is visible. */
+          if (!S.activeId && wantedChat) openChat(wantedChat);
+        }, 2500);
       }
     } catch (err) {
+      if (err && err.name === 'AbortError') {
+        /* slow network: keep the cached shell, retry quietly in the background */
+        toast('Slow connection — retrying');
+        setTimeout(boot, 2500);
+        return;
+      }
       clearStoredToken();
       showAuth();
     }
+    loadRuntimeConfig();
   }
 
   function registerServiceWorker() {
     if (!('serviceWorker' in navigator)) return;
     navigator.serviceWorker.register('/sw.js').then((reg) => {
       S.swReg = reg;
+      if (reg.waiting) reg.waiting.postMessage({ type: 'skip-waiting' });
     }).catch(() => { /* ignore */ });
     if (!registerServiceWorker.bound) {
       registerServiceWorker.bound = true;
       navigator.serviceWorker.addEventListener('message', (event) => {
         const data = event.data || {};
         if (data.type === 'open-chat' && data.chatId && S.me) openChat(Number(data.chatId));
+        if (data.type === 'push-resubscribed' && data.subscription) sendPushSubscription(data.subscription);
       });
     }
+  }
+
+  /* ---------------- Web Push ---------------- */
+  function urlBase64ToUint8Array(base64String) {
+    const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+    const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+    const raw = atob(base64);
+    const out = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i += 1) out[i] = raw.charCodeAt(i);
+    return out;
+  }
+
+  async function ensureServiceWorker() {
+    if (!('serviceWorker' in navigator)) return null;
+    if (S.swReg) return S.swReg;
+    try {
+      S.swReg = await navigator.serviceWorker.register('/sw.js');
+      await navigator.serviceWorker.ready;
+      return S.swReg;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function sendPushSubscription(subscription) {
+    if (!subscription || !S.token) return false;
+    try {
+      await api('/api/push/subscribe', {
+        method: 'POST',
+        body: JSON.stringify({ subscription }),
+      });
+      S.pushSub = subscription;
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /* Subscribe (or re-subscribe) and always re-post the current subscription, so a token
+     refreshed by the browser or a new deployment VAPID key cannot silently break pushes. */
+  async function enablePush() {
+    if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+      return { ok: false, reason: 'unsupported' };
+    }
+    if (!S.config || !S.config.push || !S.config.vapidPublicKey) {
+      return { ok: false, reason: 'disabled' };
+    }
+    const reg = await ensureServiceWorker();
+    if (!reg) return { ok: false, reason: 'sw' };
+    let sub = await reg.pushManager.getSubscription();
+    const key = urlBase64ToUint8Array(S.config.vapidPublicKey);
+    const matchesKey = sub && sub.options && sub.options.applicationServerKey &&
+      new Uint8Array(sub.options.applicationServerKey).join(',') === key.join(',');
+    if (sub && !matchesKey) {
+      try { await sub.unsubscribe(); } catch (e) { /* ignore */ }
+      sub = null;
+    }
+    if (!sub) {
+      try {
+        sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+      } catch (e) {
+        return { ok: false, reason: 'denied' };
+      }
+    }
+    const sent = await sendPushSubscription(sub.toJSON ? sub.toJSON() : sub);
+    return { ok: sent, subscription: sub };
+  }
+
+  async function disablePush() {
+    const reg = S.swReg || (await ensureServiceWorker());
+    if (!reg || !reg.pushManager) return;
+    const sub = await reg.pushManager.getSubscription();
+    if (!sub) return;
+    try {
+      await api('/api/push/unsubscribe', { method: 'POST', body: JSON.stringify({ endpoint: sub.endpoint }) });
+    } catch (e) { /* ignore */ }
+    try { await sub.unsubscribe(); } catch (e) { /* ignore */ }
+    S.pushSub = null;
   }
 
   /* ------------------------------------------------------------------ */
@@ -524,6 +714,7 @@
         renderChatHeader();
         renderPinned();
       }
+      scheduleIdle(saveCache, 4000);
     } catch (err) {
       if (err.message !== 'Unauthorized') toast(err.message);
     }
@@ -857,6 +1048,23 @@
         wrap.appendChild(buildVideoPlayer(url, m.media));
       } else if (m.media.kind === 'video_note') {
         wrap.appendChild(buildVideoNote(url, m.media));
+      } else if (m.media.kind === 'sticker' || m.type === 'sticker') {
+        /* Stickers render bare, without a bubble background, like Telegram. */
+        bubble.classList.add('has-sticker');
+        const st = document.createElement(/^video\//.test(m.media.mime || '') ? 'video' : 'img');
+        st.className = 'sticker-img';
+        st.src = url;
+        if (st.tagName === 'VIDEO') {
+          st.autoplay = true;
+          st.loop = true;
+          st.muted = true;
+          st.playsInline = true;
+        } else {
+          st.alt = 'sticker';
+          st.loading = 'lazy';
+        }
+        wrap.classList.add('sticker-wrap');
+        wrap.appendChild(st);
       } else if (m.media.kind === 'voice') {
         wrap.appendChild(buildAudioPlayer(url, m.media, { voice: true }));
       } else if (m.media.kind === 'audio' || /^audio\//.test(m.media.mime || '')) {
@@ -878,7 +1086,29 @@
         const chip = document.createElement('button');
         chip.type = 'button';
         chip.className = 'reaction' + (r.users.indexOf(S.me.id) >= 0 ? ' mine' : '');
-        chip.textContent = r.emoji + ' ' + r.users.length;
+        chip.dataset.emoji = r.emoji;
+        if (r.emoji.indexOf('sticker:') === 0) {
+          const mediaId = r.emoji.slice(8);
+          const img = document.createElement('img');
+          img.className = 'rx-img';
+          img.src = '/media/' + mediaId;
+          img.alt = 'sticker';
+          chip.appendChild(img);
+        } else {
+          const em = document.createElement('span');
+          em.className = 'rx-emoji';
+          em.textContent = r.emoji;
+          chip.appendChild(em);
+        }
+        const count = document.createElement('span');
+        count.className = 'rx-count';
+        count.textContent = r.users.length;
+        chip.appendChild(count);
+        chip.setAttribute('aria-label', 'Reaction ' + (r.emoji.indexOf('sticker:') === 0 ? 'sticker' : r.emoji) + ', ' + r.users.length);
+        if (S.flashReaction && S.flashReaction.msgId === m.id && S.flashReaction.emoji === r.emoji) {
+          chip.classList.add('pop');
+          S.flashReaction = null;
+        }
         chip.addEventListener('click', (e) => {
           e.stopPropagation();
           toggleReaction(m, r.emoji);
@@ -1416,10 +1646,18 @@
     time.className = 'vn-time';
     time.textContent = fmtClock(media && media.duration ? media.duration : 0);
 
+    /* Tap the circle to expand (unmute + play); tap again or the corner button to collapse. */
+    const collapse = document.createElement('button');
+    collapse.type = 'button';
+    collapse.className = 'vn-collapse';
+    collapse.title = 'Collapse';
+    collapse.innerHTML = icon('collapse');
+
     wrap.appendChild(video);
     wrap.appendChild(ring);
     wrap.appendChild(play);
     wrap.appendChild(mute);
+    wrap.appendChild(collapse);
     wrap.appendChild(time);
 
     let duration = Number(media && media.duration) || 0;
@@ -1440,8 +1678,70 @@
         video.pause();
       }
     };
-    video.addEventListener('click', toggle);
-    play.addEventListener('click', toggle);
+
+    /* Compact view: muted preview inside the bubble. Tap expands the circle over the whole
+       screen and unmutes; tap the circle again (or the backdrop) to collapse. Playback
+       position is kept, so collapsing never restarts the clip. */
+    let backdrop = null;
+    let saveStyle = null;
+
+    const setExpanded = (on) => {
+      if (wrap.classList.contains('expanded') === on) return;
+      wrap.classList.toggle('expanded', on);
+      if (on) {
+        /* Park the node in <body> so no ancestor can clip the fixed overlay. */
+        saveStyle = { parent: wrap.parentNode, next: wrap.nextSibling, cssText: wrap.style.cssText };
+        document.body.appendChild(wrap);
+        backdrop = document.createElement('div');
+        backdrop.className = 'vn-backdrop';
+        backdrop.addEventListener('click', () => setExpanded(false));
+        document.body.appendChild(backdrop);
+        document.body.classList.add('vn-open');
+        video.muted = false;
+        mute.innerHTML = icon('volume');
+        mute.title = 'Mute';
+        if (navigator.vibrate) { try { navigator.vibrate(8); } catch (err) { /* ignore */ } }
+        if (video.paused) {
+          pauseOtherPlayers(player);
+          video.play().catch(() => {});
+        }
+      } else {
+        if (backdrop) { backdrop.remove(); backdrop = null; }
+        document.body.classList.remove('vn-open');
+        video.muted = true;
+        mute.innerHTML = icon('volume-x');
+        mute.title = 'Unmute';
+        if (saveStyle && saveStyle.parent) {
+          wrap.style.cssText = saveStyle.cssText;
+          if (saveStyle.next && saveStyle.next.parentNode === saveStyle.parent) {
+            saveStyle.parent.insertBefore(wrap, saveStyle.next);
+          } else {
+            saveStyle.parent.appendChild(wrap);
+          }
+        }
+        saveStyle = null;
+      }
+    };
+
+    const onCircleTap = (e) => {
+      e.stopPropagation();
+      e.preventDefault();
+      setExpanded(!wrap.classList.contains('expanded'));
+    };
+
+    play.addEventListener('click', onCircleTap);
+    video.addEventListener('click', onCircleTap);
+    collapse.addEventListener('click', (e) => {
+      e.stopPropagation();
+      setExpanded(false);
+    });
+    document.addEventListener('keydown', function escClose(ev) {
+      if (ev.key === 'Escape' && wrap.classList.contains('expanded')) {
+        setExpanded(false);
+        document.removeEventListener('keydown', escClose);
+      }
+    });
+
     video.addEventListener('play', () => {
       wrap.classList.add('playing');
       badge.innerHTML = icon('pause');
@@ -1462,6 +1762,7 @@
       wrap.classList.remove('playing');
       progress.setAttribute('stroke-dashoffset', '100');
       time.textContent = fmtClock(duration);
+      setExpanded(false);
     });
     mute.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -1469,6 +1770,23 @@
       mute.innerHTML = icon(video.muted ? 'volume-x' : 'volume');
       mute.title = video.muted ? 'Unmute' : 'Mute';
     });
+
+    /* Telegram-style: the small circle plays a silent preview as soon as it scrolls into
+       view, so a video message reads as a moving avatar rather than a still. Sound only
+       starts when the circle is expanded. */
+    video.muted = true;
+    if ('IntersectionObserver' in window) {
+      const io = new IntersectionObserver((entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            if (video.paused && !wrap.classList.contains('expanded')) {
+              video.play().then(() => { video.pause(); video.currentTime = 0; }).catch(() => {});
+            }
+          }
+        }
+      }, { threshold: 0.6 });
+      io.observe(wrap);
+    }
     return wrap;
   }
 
@@ -1827,6 +2145,21 @@
     return data.media;
   }
 
+  async function uploadSticker(file) {
+    const params = new URLSearchParams({ name: file.name || 'sticker' });
+    const res = await fetch('/api/stickers/upload?' + params.toString(), {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer ' + S.token,
+        'Content-Type': file.type || 'application/octet-stream',
+      },
+      body: file,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Upload failed');
+    return data.media;
+  }
+
   async function sendMediaMessage(media, type, text, replyTo) {
     const chatId = S.activeId;
     const payload = {
@@ -2083,6 +2416,21 @@
   /* ------------------------------------------------------------------ */
   /* voice recording + waveform                                          */
   /* ------------------------------------------------------------------ */
+  function pickVideoMime() {
+    const candidates = [
+      'video/webm;codecs=vp9,opus',
+      'video/webm;codecs=vp8,opus',
+      'video/webm',
+      'video/mp4',
+    ];
+    for (const mime of candidates) {
+      try {
+        if (MediaRecorder.isTypeSupported(mime)) return mime;
+      } catch (e) { /* ignore */ }
+    }
+    return '';
+  }
+
   function pickAudioMime() {
     const candidates = [
       'audio/webm;codecs=opus',
@@ -2153,181 +2501,1056 @@
     S.recRAF = requestAnimationFrame(tick);
   }
 
-  async function toggleRecording() {
-    if (S.recording) { stopRecording(true); return; }
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      return toast('Microphone needs HTTPS');
-    }
-    if (!window.MediaRecorder) return toast('Recording is not supported here');
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-      });
-      pauseOtherPlayers(null);
-      const mime = pickAudioMime();
-      const rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
-      S.recorder = rec;
-      S.recStream = stream;
-      S.recChunks = [];
-      S.recWaveform = [];
-      S.recStart = Date.now();
-      S.recording = true;
+  /* ------------------------------------------------------------------ */
+  /* unified record engine: voice or video note from one button          */
+  /* ------------------------------------------------------------------ */
+  const REC_MAX_VOICE = 300;
+  const REC_MAX_VIDEO = 60;
 
+  function recActive() {
+    return !!(S.rec && S.rec.active);
+  }
+
+  function recMode() {
+    return S.recMode === 'video' ? 'video' : 'voice';
+  }
+
+  function setRecMode(mode) {
+    S.recMode = mode === 'video' ? 'video' : 'voice';
+    const btn = $('recBtn');
+    if (!btn) return;
+    btn.classList.toggle('video', S.recMode === 'video');
+    const use = btn.querySelector('use');
+    if (use) use.setAttribute('href', S.recMode === 'video' ? '#i-camera' : '#i-mic');
+    btn.title = S.recMode === 'video'
+      ? 'Hold to record a video message; tap to switch to voice'
+      : 'Hold to record a voice message; tap to switch to video';
+    const hint = $('recHint');
+    if (hint) hint.textContent = S.recMode === 'video' ? 'Hold for video' : 'Hold for voice';
+    try { localStorage.setItem('nest_rec_mode', S.recMode); } catch (e) { /* ignore */ }
+  }
+
+  function paintRecTimer() {
+    const rec = S.rec;
+    if (!rec) return;
+    const sec = Math.floor((Date.now() - rec.start) / 1000);
+    const el = $('recTime');
+    if (el) el.textContent = fmtDur(sec);
+    const max = rec.mode === 'video' ? REC_MAX_VIDEO : REC_MAX_VOICE;
+    if (sec >= max) finishRecord(true);
+  }
+
+  /* Build the analyser used for the live waveform in voice mode and the level ring in
+     video mode. Failure is non-fatal: the recording itself does not depend on it. */
+  function attachRecAnalyser(stream) {
+    try {
       const ctx = audioCtx();
-      if (ctx) {
-        S.recSource = ctx.createMediaStreamSource(stream);
-        S.recAnalyser = ctx.createAnalyser();
-        S.recAnalyser.fftSize = 1024;
-        S.recSource.connect(S.recAnalyser);
+      if (!ctx) return;
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 1024;
+      source.connect(analyser);
+      S.recSource = source;
+      S.recAnalyser = analyser;
+    } catch (e) { /* visual only */ }
+  }
+
+  function watchRecLevels() {
+    const analyser = S.recAnalyser;
+    if (!analyser) return;
+    const data = new Uint8Array(analyser.fftSize);
+    let lastSample = 0;
+    const tick = () => {
+      if (!S.rec || !S.rec.active) return;
+      analyser.getByteTimeDomainData(data);
+      let sum = 0;
+      for (let i = 0; i < data.length; i += 1) {
+        const v = (data[i] - 128) / 128;
+        sum += v * v;
       }
-
-      rec.ondataavailable = (e) => { if (e.data && e.data.size) S.recChunks.push(e.data); };
-      rec.start(200);
-      $('recordBar').hidden = false;
-      $('recTime').textContent = '0:00';
-      watchRecording();
-      S.recTimer = setInterval(() => {
-        const sec = Math.floor((Date.now() - S.recStart) / 1000);
-        $('recTime').textContent = fmtDur(sec);
-        if (sec >= 300) stopRecording(true);
-      }, 500);
-    } catch (err) {
-      toast('Microphone blocked');
-    }
+      const rms = Math.sqrt(sum / data.length);
+      const level = Math.max(3, Math.min(100, Math.round(rms * 280)));
+      const ts = Date.now();
+      if (ts - lastSample >= 90) {
+        lastSample = ts;
+        S.recWaveform.push(level);
+        if (S.recWaveform.length > 1200) S.recWaveform.shift();
+      }
+      if (S.rec.mode === 'voice') drawRecWave();
+      else drawRecRing(level);
+      S.recRAF = requestAnimationFrame(tick);
+    };
+    S.recRAF = requestAnimationFrame(tick);
   }
 
-  function stopRecording(send) {
-    if (!S.recording) return;
-    const rec = S.recorder;
-    const stream = S.recStream;
-    const dur = Math.max(1, Math.round((Date.now() - S.recStart) / 1000));
-    S.recording = false;
-    clearInterval(S.recTimer);
-    cancelAnimationFrame(S.recRAF);
+  /* In video mode the pulsing red dot doubles as the live level meter. */
+  function drawRecRing(level) {
+    const dot = $('recordBar') && $('recordBar').querySelector('.rec-dot');
+    if (dot) dot.style.setProperty('--lvl', String(1 + Math.min(1, level / 100) * 0.6));
+  }
+
+  function showRecBar(mode) {
+    $('recordBar').hidden = false;
+    $('composer').classList.add('recording');
+    $('recPreview').hidden = mode !== 'video';
+    $('recWave').hidden = mode === 'video';
+    $('recFlip').hidden = mode !== 'video' || !isMobile();
+    $('recLock').hidden = true;
+    $('recTime').textContent = '0:00';
+    $('recCancel').hidden = false;
+    $('recSend').hidden = false;
+  }
+
+  function hideRecBar() {
     $('recordBar').hidden = true;
-
-    if (S.recSource) { try { S.recSource.disconnect(); } catch (e) { /* ignore */ } }
-    S.recSource = null;
-    S.recAnalyser = null;
-
-    rec.onstop = async () => {
-      if (stream) stream.getTracks().forEach((t) => t.stop());
-      if (!send) return;
-      const blob = new Blob(S.recChunks, { type: rec.mimeType || 'audio/webm' });
-      if (blob.size < 1200) return toast('Recording too short');
-      const ext = blob.type.indexOf('ogg') >= 0 ? 'ogg' : blob.type.indexOf('mp4') >= 0 ? 'm4a' : 'webm';
-      const waveform = resample(S.recWaveform, 48).map((v) => Math.max(4, Math.min(100, Math.round(v))));
-      addPendingBlob(blob, 'voice', 'voice.' + ext, { duration: dur, waveform });
-    };
-    rec.stop();
+    $('composer').classList.remove('recording');
+    $('recPreview').hidden = true;
+    $('recWave').hidden = false;
+    $('recPreviewVideo').srcObject = null;
   }
 
-  /* ------------------------------------------------------------------ */
-  /* video message recording                                             */
-  /* ------------------------------------------------------------------ */
-  function pickVideoMime() {
-    const candidates = [
-      'video/webm;codecs=vp9,opus',
-      'video/webm;codecs=vp8,opus',
-      'video/webm',
-      'video/mp4',
-    ];
-    for (const mime of candidates) {
-      try {
-        if (MediaRecorder.isTypeSupported(mime)) return mime;
-      } catch (e) { /* ignore */ }
-    }
-    return '';
-  }
-
-  function stopVideoNote(send) {
-    if (!S.vnRecorder) return;
-    const rec = S.vnRecorder;
-    const stream = S.vnStream;
-    const dur = Math.max(1, Math.round((Date.now() - S.vnStart) / 1000));
-    const settings = stream && stream.getVideoTracks()[0]
-      ? stream.getVideoTracks()[0].getSettings()
-      : { width: 480, height: 480 };
-    clearInterval(S.vnTimer);
-    cancelAnimationFrame(S.vnRAF);
-    S.vnRecorder = null;
-
-    rec.onstop = () => {
-      if (stream) stream.getTracks().forEach((t) => t.stop());
-      S.vnStream = null;
-      const blob = new Blob(S.vnChunks, { type: rec.mimeType || 'video/webm' });
-      if (!send) { closeModal(); return; }
-      if (blob.size < 2000) { closeModal(); return toast('Video message too short'); }
-      closeModal();
-      const ext = blob.type.indexOf('mp4') >= 0 ? 'mp4' : 'webm';
-      addPendingBlob(blob, 'video_note', 'video-message.' + ext, {
-        duration: dur,
-        width: settings.width || 480,
-        height: settings.height || 480,
-      });
-    };
-    rec.stop();
-  }
-
-  async function startVideoNote() {
-    if (S.vnRecorder) { stopVideoNote(true); return; }
+  async function beginRecord(mode) {
+    if (recActive()) return;
+    mode = mode === 'video' ? 'video' : 'voice';
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      return toast('Camera needs HTTPS');
-    }
-    let stream;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true },
-        video: { facingMode: 'user', width: { ideal: 720 }, height: { ideal: 720 } },
-      });
-    } catch (err) {
-      $('videoNoteInput').click();
+      toast('Recording needs HTTPS');
       return;
     }
     if (!window.MediaRecorder) {
+      toast('Recording is not supported in this browser');
+      return;
+    }
+    /* The bar appears instantly so the gesture feels immediate, even while the
+       camera or microphone warms up. */
+    S.rec = {
+      mode,
+      active: false,
+      starting: true,
+      start: Date.now(),
+      chunks: [],
+      locked: false,
+      cancelled: false,
+      faceMode: S.faceMode || 'user',
+      timer: null,
+    };
+    S.recWaveform = [];
+    showRecBar(mode);
+    $('recTime').textContent = '0:00';
+    $('recordBar').classList.add('starting');
+
+    let stream;
+    try {
+      const audio = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+      stream = mode === 'video'
+        ? await navigator.mediaDevices.getUserMedia({
+            audio,
+            video: {
+              facingMode: S.rec.faceMode,
+              width: { ideal: 720 },
+              height: { ideal: 720 },
+              frameRate: { ideal: 30, max: 30 },
+            },
+          })
+        : await navigator.mediaDevices.getUserMedia({ audio });
+    } catch (err) {
+      /* Camera denied in video mode: keep the gesture useful by recording audio instead. */
+      if (mode === 'video') {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true } });
+          S.rec.mode = 'voice';
+          showRecBar('voice');
+          toast('Camera blocked — recording audio only');
+        } catch (e2) {
+          S.rec = null;
+          hideRecBar();
+          return toast('Microphone blocked');
+        }
+      } else {
+        S.rec = null;
+        hideRecBar();
+        return toast('Microphone blocked');
+      }
+    }
+
+    if (!S.rec || S.rec.cancelled) {
       stream.getTracks().forEach((t) => t.stop());
-      $('videoNoteInput').click();
+      hideRecBar();
+      return;
+    }
+    const rec = S.rec;
+    rec.camera = stream;
+    rec.mode = stream.getVideoTracks().length ? 'video' : 'voice';
+    showRecBar(rec.mode);
+    $('recordBar').classList.remove('starting');
+
+    /* Video notes are recorded from a canvas, not straight from the camera track. That is
+       what makes a mid-recording front/rear switch possible: swapping camera tracks on a
+       live MediaRecorder stops it on several browsers, but the canvas stream never changes.
+       Audio comes from the microphone and is muxed in alongside the canvas frames. */
+    let recordingStream = stream;
+    let pump = null;
+    if (rec.mode === 'video') {
+      const cameraTrack = stream.getVideoTracks()[0];
+      const size = cameraTrack && cameraTrack.getSettings ? cameraTrack.getSettings() : {};
+      const side = Math.min(720, Math.max(360, Math.round(Math.min(size.width || 720, size.height || 720) || 720)));
+      const canvas = document.createElement('canvas');
+      canvas.width = side;
+      canvas.height = side;
+      const ctx = canvas.getContext('2d', { alpha: false });
+      const video = document.createElement('video');
+      video.muted = true;
+      video.playsInline = true;
+      video.autoplay = true;
+      video.srcObject = stream;
+      const paint = () => {
+        if (!rec.active && !rec.starting) return;
+        /* Cover-crop the camera frame into the square note, mirroring the front camera so
+           the sender sees themselves the way a mirror does. */
+        try {
+          if (video.readyState >= 2) {
+            const vw = video.videoWidth || side;
+            const vh = video.videoHeight || side;
+            const scale = Math.max(side / vw, side / vh);
+            const dw = vw * scale;
+            const dh = vh * scale;
+            ctx.save();
+            if (rec.faceMode !== 'environment') {
+              ctx.translate(side, 0);
+              ctx.scale(-1, 1);
+            }
+            ctx.drawImage(video, (side - dw) / 2, (side - dh) / 2, dw, dh);
+            ctx.restore();
+          }
+        } catch (e) { /* a frame can fail while switching cameras */ }
+        rec.pump = requestAnimationFrame(paint);
+      };
+      rec.pump = requestAnimationFrame(paint);
+      const audioTracks = stream.getAudioTracks();
+      recordingStream = canvas.captureStream(30);
+      for (const track of audioTracks) recordingStream.addTrack(track);
+      rec.canvas = canvas;
+      rec.previewVideo = video;
+    }
+
+    const mime = rec.mode === 'video' ? pickVideoMime() : pickAudioMime();
+    let recorder;
+    try {
+      recorder = mime ? new MediaRecorder(recordingStream, { mimeType: mime }) : new MediaRecorder(recordingStream);
+    } catch (e) {
+      cancelAnimationFrame(rec.pump);
+      stream.getTracks().forEach((t) => t.stop());
+      S.rec = null;
+      hideRecBar();
+      return toast('Recording is not supported here');
+    }
+    rec.recorder = recorder;
+    rec.mime = recorder.mimeType || mime || '';
+    rec.recordingStream = recordingStream;
+    recorder.ondataavailable = (e) => { if (e.data && e.data.size) rec.chunks.push(e.data); };
+    recorder.start(250);
+
+    rec.active = true;
+    rec.starting = false;
+    rec.start = Date.now();
+    pauseOtherPlayers(null);
+    attachRecAnalyser(stream);
+    watchRecLevels();
+    if (rec.mode === 'video') {
+      const preview = $('recPreviewVideo');
+      /* Show the real camera feed in the bar preview; the canvas owns the recording. */
+      if (preview) preview.srcObject = stream;
+    }
+    rec.timer = setInterval(paintRecTimer, 400);
+    paintRecTimer();
+    if (rec.mode === 'video') $('recFlip').hidden = !isMobile();
+  }
+
+  function finishRecord(send) {
+    const rec = S.rec;
+    if (!rec) return;
+    if (!rec.active) {
+      /* Stopped during warm-up: cancel the pending stream as soon as it lands. */
+      rec.cancelled = true;
+      rec.active = false;
+      hideRecBar();
+      if (rec.stream) rec.stream.getTracks().forEach((t) => t.stop());
+      if (rec.starting) S.rec = null;
+      return;
+    }
+    const dur = Math.max(1, Math.round((Date.now() - rec.start) / 1000));
+    const mode = rec.mode;
+    rec.active = false;
+    clearInterval(rec.timer);
+    cancelAnimationFrame(S.recRAF);
+    if (S.recSource) { try { S.recSource.disconnect(); } catch (e) { /* ignore */ } }
+    S.recSource = null;
+    S.recAnalyser = null;
+    hideRecBar();
+    $('recordBar').classList.remove('locked', 'starting');
+
+    const stream = rec.camera || rec.stream;
+    const videoTrack = stream && stream.getVideoTracks()[0];
+    const settings = videoTrack ? videoTrack.getSettings() : {};
+    const side = rec.canvas ? rec.canvas.width : 0;
+    const recorder = rec.recorder;
+    S.rec = null;
+    cancelAnimationFrame(rec.pump);
+    if (rec.previewVideo) rec.previewVideo.srcObject = null;
+
+    recorder.onstop = () => {
+      if (stream) stream.getTracks().forEach((t) => t.stop());
+      if (rec.recordingStream) {
+        rec.recordingStream.getTracks().forEach((t) => {
+          if (t.kind === 'video') { try { t.stop(); } catch (e) { /* ignore */ } }
+        });
+      }
+      if (!send) return;
+      const type = recorder.mimeType || rec.mime || (mode === 'video' ? 'video/webm' : 'audio/webm');
+      const blob = new Blob(rec.chunks, { type });
+      if (mode === 'video') {
+        if (blob.size < 2000) return toast('Video message too short');
+        const ext = type.indexOf('mp4') >= 0 ? 'mp4' : 'webm';
+        addPendingBlob(blob, 'video_note', 'video-message.' + ext, {
+          duration: dur,
+          width: side || settings.width || 480,
+          height: side || settings.height || 480,
+        });
+      } else {
+        if (blob.size < 1200) return toast('Recording too short');
+        const ext = type.indexOf('ogg') >= 0 ? 'ogg' : type.indexOf('mp4') >= 0 ? 'm4a' : 'webm';
+        const waveform = resample(S.recWaveform, 48).map((v) => Math.max(4, Math.min(100, Math.round(v))));
+        addPendingBlob(blob, 'voice', 'voice.' + ext, { duration: dur, waveform });
+      }
+    };
+    try { recorder.stop(); } catch (e) { /* already stopped */ }
+  }
+
+  function setRecLocked(on) {
+    if (!S.rec) return;
+    S.rec.locked = !!on;
+    $('recordBar').classList.toggle('locked', !!on);
+    $('recLock').hidden = !on;
+    $('recBtn').classList.toggle('locked', !!on);
+  }
+
+  /* Swap the video track of the running recording without restarting MediaRecorder.
+     Chrome/Android continues recording the same clip when the track set changes. */
+  /* Swap the live camera for a video note without touching MediaRecorder: the recorder
+     reads from the canvas, so only the hidden <video> source changes. Works while the
+     finger is still holding the record button (multi-touch). */
+  async function flipRecCamera() {
+    const rec = S.rec;
+    if (!rec || !rec.active || rec.mode !== 'video') return;
+    const next = rec.faceMode === 'user' ? 'environment' : 'user';
+    try {
+      const fresh = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: {
+          facingMode: next,
+          width: { ideal: 720 },
+          height: { ideal: 720 },
+          frameRate: { ideal: 30, max: 30 },
+        },
+      });
+      if (!S.rec || S.rec !== rec || !rec.active) {
+        fresh.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      const camera = rec.camera;
+      if (!camera) { fresh.getTracks().forEach((t) => t.stop()); return; }
+      const oldTrack = camera.getVideoTracks()[0];
+      if (oldTrack) {
+        camera.removeTrack(oldTrack);
+        oldTrack.stop();
+      }
+      camera.addTrack(fresh.getVideoTracks()[0]);
+      rec.faceMode = next;
+      S.faceMode = next;
+      const preview = $('recPreviewVideo');
+      if (preview) preview.srcObject = camera;
+      const feed = rec.previewVideo;
+      if (feed) {
+        feed.srcObject = null;
+        feed.srcObject = camera;
+        feed.play().catch(() => {});
+      }
+    } catch (err) {
+      toast('Could not switch camera');
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* media picker: emoji / stickers / GIFs                               */
+  /* ------------------------------------------------------------------ */
+  const EMOJI_CATEGORIES = [
+    {
+      name: 'Smileys & faces',
+      keys: 'smile happy face laugh grin joy wink smiley grin lol funny emoji mood',
+      items: '😀 😃 😄 😁 😆 😅 🤣 😂 😺 😸 😹 😻 😼 😽 🙀 😿 😾 🙂 🙃 😉 😊 😇 🥰 😍 🤩 😘 😗 😚 😙 😋 😛 😜 🤪 😝 🤑 🤗 🤭 🤫 🤔 🫡 🤐 🤨 😐 😑 😶 🫥 😏 😒 🙄 😬 🫠 🤥 😌 😔 😪 🤤 😴 😷 🤒 🤕 🤢 🤮 🤧 🥵 🥶 🥴 😵 🤯 🤠 🥳 🥸 😎 🤓 🧐 😕 🫤 😟 🙁 ☹️ 😮 😯 😲 😳 🥺 😦 😧 😨 😰 😥 😢 😭 😱 😖 😣 😞 😓 😩 😫 🥱 😤 😡 😠 🤬 😈 👿 💀 💩 🤡 👹 👺 👻 👽 👾 🤖'.split(' '),
+    },
+    {
+      name: 'People & hands',
+      keys: 'people hand hands gesture wave thumbs love finger body person couple family',
+      items: '👋 🤚 🖐 🖖 🫱 🫲 🫳 🫴 👌 🤌 🤏 ✌️ 🤞 🫰 🤟 🤘 🤙 👈 👉 👆 🖕 👇 ☝️ 🫵 👍 👎 ✊ 👊 🤛 🤜 👏 🙌 🫶 👐 🤲 🤝 🙏 ✍️ 💅 🤳 💪 🦾 🦿 🦵 🦶 👂 🦻 👃 🧠 🫀 🫁 🦷 🦴 👀 👁 👅 👄 🫦 👶 🧒 👦 👧 🧑 👱 👨 🧔 👩 🧓 👴 👵 🙈 🙉 🙊 💏 💑 👪 👨‍👩‍👦 👩‍👩‍👧'.split(' '),
+    },
+    {
+      name: 'Animals & nature',
+      keys: 'animal nature dog cat flower plant tree weather sun moon water fire sky',
+      items: '🐶 🐱 🐭 🐹 🐰 🦊 🐻 🐼 🐨 🐯 🦁 🐮 🐷 🐸 🐵 🐔 🐧 🐦 🐤 🦆 🦅 🦉 🦇 🐺 🐗 🐴 🦄 🐝 🪱 🐛 🦋 🐌 🐞 🐜 🪰 🪲 🦗 🕷 🦂 🐢 🐍 🦎 🐙 🦑 🦐 🦞 🦀 🐡 🐠 🐟 🐬 🐳 🐋 🦈 🐊 🐅 🐆 🦓 🦍 🦧 🐘 🦛 🦏 🐪 🐫 🦒 🦘 🐃 🐂 🐄 🐎 🐖 🐏 🐑 🦙 🐐 🦌 🐕 🐩 🦮 🐈 🪶 🐓 🦃 🦚 🦜 🦢 🕊 🐇 🦝 🦔 🌵 🌲 🌳 🌴 🪵 🌱 🌿 ☘️ 🍀 🎍 🎋 🍃 🍂 🍁 🍄 🌾 💐 🌷 🌹 🥀 🌺 🌸 🌼 🌻 🌞 🌝 🌚 🌑 🌒 🌓 🌔 🌕 🌖 🌗 🌘 🌙 🌎 🌍 🌏 🪐 💫 ⭐ 🌟 ✨ ⚡ ☄️ 💥 🔥 🌪 🌈 ☀️ 🌤 ⛅ 🌥 ☁️ 🌦 🌧 ⛈ 🌩 🌨 ❄️ ☃️ ⛄ 🌬 💨 💧 💦 ☔ ☂️ 🌊 🌫'.split(' '),
+    },
+    {
+      name: 'Food & drink',
+      keys: 'food drink fruit vegetable eat meal coffee tea beer wine cake sweet',
+      items: '🍏 🍎 🍐 🍊 🍋 🍌 🍉 🍇 🍓 🍈 🍒 🍑 🥭 🍍 🥥 🥝 🍅 🍆 🥑 🥦 🥬 🥒 🌶 🫑 🥕 🧄 🧅 🥔 🍠 🥐 🥯 🍞 🥖 🥨 🧀 🥚 🍳 🧈 🥞 🧇 🥓 🥩 🍗 🍖 🦴 🌭 🍔 🍟 🍕 🥪 🥙 🧆 🌮 🌯 🫔 🥗 🥘 🫕 🥫 🍝 🍜 🍲 🍛 🍣 🍱 🥟 🦪 🍤 🍙 🍚 🍘 🍥 🥠 🥮 🍢 🍡 🍧 🍨 🍦 🥧 🧁 🍰 🎂 🍮 🍭 🍬 🍫 🍿 🍩 🍪 🌰 🥜 🍯 🥛 🍼 ☕ 🫖 🍵 🧃 🥤 🍶 🍺 🍻 🥂 🍷 🥃 🍸 🍹 🧉 🍾 🧊'.split(' '),
+    },
+    {
+      name: 'Activity & sport',
+      keys: 'sport game activity ball play music art trophy win dance',
+      items: '⚽ 🏀 🏈 ⚾ 🥎 🎾 🏐 🏉 🥏 🎱 🪀 🏓 🏸 🏒 🏑 🥍 🏏 🪃 🥅 ⛳ 🪁 🏹 🎣 🤿 🥊 🥋 🎽 🛹 🛼 🛷 ⛸ 🥌 🎿 ⛷ 🏂 🪂 🏋️ 🤼 🤸 ⛹️ 🤺 🤾 🏌️ 🏇 🧘 🏄 🏊 🤽 🚣 🧗 🚵 🚴 🏆 🥇 🥈 🥉 🏅 🎖 🏵 🎗 🎫 🎟 🎪 🤹 🎭 🩰 🎨 🎬 🎤 🎧 🎼 🎹 🥁 🪘 🎷 🎺 🪗 🎸 🪕 🎻 🎲 ♟ 🎯 🎳 🎮 🎰 🧩'.split(' '),
+    },
+    {
+      name: 'Travel & places',
+      keys: 'travel place car train plane transport building home city map world',
+      items: '🚗 🚕 🚙 🚌 🚎 🏎 🚓 🚑 🚒 🚐 🚚 🚛 🚜 🦯 🦽 🦼 🛴 🚲 🛵 🏍 🛺 🚨 🚔 🚍 🚘 🚖 🚡 🚠 🚟 🚃 🚋 🚞 🚝 🚄 🚅 🚈 🚂 🚆 🚇 🚊 🚉 ✈️ 🛫 🛬 🛩 💺 🛰 🚀 🛸 🚁 🛶 ⛵ 🚤 🛥 🛳 ⛴ 🚢 ⚓ 🪝 ⛽ 🚧 🚦 🚥 🚏 🗺 🗿 🗽 🗼 🏰 🏯 🏟 🎡 🎢 🎠 ⛲ ⛱ 🏖 🏝 🏜 🌋 ⛰ 🏔 🗻 🏕 ⛺ 🏠 🏡 🏘 🏚 🏗 🏭 🏢 🏬 🏣 🏤 🏥 🏦 🏨 🏪 🏫 🏩 💒 🏛 ⛪ 🕌 🕍 🛕 🕋 ⛩ 🛤 🛣 🗾 🎑 🏞 🌅 🌄 🌠 🎇 🎆 🌇 🌆 🏙 🌃 🌌 🌉 🌁'.split(' '),
+    },
+    {
+      name: 'Objects',
+      keys: 'object phone computer camera book tool key lock light money gift',
+      items: '⌚ 📱 📲 💻 ⌨️ 🖥 🖨 🖱 🖲 🕹 🗜 💽 💾 💿 📀 📼 📷 📸 📹 🎥 📽 🎞 📞 ☎️ 📟 📠 📺 📻 🎙 🎚 🎛 🧭 ⏱ ⏲ ⏰ 🕰 ⌛ ⏳ 📡 🔋 🪫 🔌 💡 🔦 🕯 🪔 🧯 🛢 💸 💵 💰 💳 🧾 💎 ⚖️ 🪜 🧰 🪛 🔧 🔨 ⚒️ 🛠 ⛏️ 🪝 🔩 ⚙️ 🧱 ⛓ 🧲 🔫 💣 🧨 🪓 🔪 🗡 ⚔️ 🛡 🚬 ⚰️ 🪦 ⚱️ 🏺 🔮 📿 🧿 💈 ⚗️ 🔭 🔬 🕳 🩹 🩺 💊 💉 🩸 🧬 🦠 🧫 🧪 🌡 🧹 🧺 🧻 🚽 🚰 🚿 🛁 🛀 🧼 🪥 🧽 🧴 🛎 🔑 🗝 🚪 🪑 🛋 🛏 🛌 🧸 🪆 🖼 🪞 🪟 🛍 🛒 🎁 🎈 🎏 🎀 🪄 🪅 🎊 🎉 🎎 🏮 🎐 🧧 ✉️ 📩 📨 📧 💌 📥 📤 📦 🏷 🪧 📪 📫 📬 📭 📮 📯 📜 📃 📄 📑 📊 📈 📉 🗒 🗓 📆 📅 🗑 📇 🗃 🗳 🗄 📋 📁 📂 🗂 🗞 📰 📓 📔 📒 📕 📗 📘 📙 📚 📖 🔖 🧷 🔗 📎 🖇 📐 📏 🧮 📌 📍 ✂️ 🖊 🖋 ✒️ 🖌 🖍 📝 ✏️ 🔍 🔎 🔏 🔐 🔒 🔓'.split(' '),
+    },
+    {
+      name: 'Symbols',
+      keys: 'symbol heart love sign star arrow check warning flag number',
+      items: '❤️ 🧡 💛 💚 💙 💜 🖤 🤍 🤎 💔 ❣️ 💕 💞 💓 💗 💖 💘 💝 💟 ☮️ ✝️ ☪️ 🕉 ☸️ ✡️ 🔯 🕎 ☯️ ☦️ 🛐 ⛎ ♈ ♉ ♊ ♋ ♌ ♍ ♎ ♏ ♐ ♑ ♒ ♓ 🆔 ⚛️ 🉑 ☢️ ☣️ 📴 📳 🈶 🈚 🈸 🈺 🈷️ ✴️ 🆚 💮 🉐 ㊙️ ㊗️ 🈴 🈵 🈹 🈲 🅰️ 🅱️ 🆎 🆑 🅾️ 🆘 ❌ ⭕ 🛑 ⛔ 📛 🚫 💯 💢 ♨️ 🚷 🚯 🚳 🚱 🔞 📵 🚭 ❗ ❕ ❓ ❔ ‼️ ⁉️ 🔅 🔆 〽️ ⚠️ 🚸 🔱 ⚜️ 🔰 ♻️ ✅ 🈯 💹 ❇️ ✳️ ❎ 🌐 💠 Ⓜ️ 🌀 💤 🏧 🚾 ♿ 🅿️ 🛗 🈳 🈂️ 🛂 🛃 🛄 🛅 🚹 🚺 🚼 🚻 🚮 🎦 📶 🈁 🔣 ℹ️ 🔤 🔡 🔠 🆖 🆗 🆙 🆒 🆕 🆓 🔟 🔢 #️⃣ *️⃣ ⏏️ ▶️ ⏸ ⏯ ⏹ ⏺ ⏭ ⏮ ⏩ ⏪ ⏫ ⏬ ◀️ 🔼 🔽 ➡️ ⬅️ ⬆️ ⬇️ ↗️ ↘️ ↙️ ↖️ ↕️ ↔️ ↪️ ↩️ ⤴️ ⤵️ 🔀 🔁 🔂 🔄 🔃 🎵 🎶 ➕ ➖ ➗ ✖️ ♾️ 💲 💱 ™️ ©️ ®️ 〰️ ➰ ➿ 🔚 🔙 🔛 🔝 🔜 ✔️ ☑️ 🔘 🔴 🟠 🟡 🟢 🔵 🟣 ⚫ ⚪ 🟤 🔺 🔻 🔸 🔹 🔶 🔷 🔳 🔲 ▪️ ▫️ ◾ ◽ ◼️ ◻️ 🟥 🟧 🟨 🟩 🟦 🟪 ⬛ ⬜ 🟫 🔈 🔇 🔉 🔊 🔔 🔕 📣 📢 💬 💭 🗯 🗨 🗣 👥 👤 🫂'.split(' '),
+    },
+  ];
+  const EMOJI_INDEX = EMOJI_CATEGORIES.flatMap((c) => c.items.map((e) => ({ e, cat: c.name })));
+
+  function loadEmojiRecent() {
+    try { S.emojiRecent = JSON.parse(localStorage.getItem('nest_emoji_recent') || '[]'); }
+    catch (e) { S.emojiRecent = []; }
+  }
+
+  function pushEmojiRecent(emoji) {
+    if (!emoji || emoji.length > 8) return;
+    S.emojiRecent = [emoji].concat(S.emojiRecent.filter((e) => e !== emoji)).slice(0, 24);
+    try { localStorage.setItem('nest_emoji_recent', JSON.stringify(S.emojiRecent)); } catch (e) { /* ignore */ }
+  }
+
+  /* The full CLDR keyword index (1124 emoji, ~42 KB) is fetched the first time the picker
+     is opened, so it never delays startup. Until it arrives search falls back to the
+     category names, which keeps typing responsive and offline-tolerant. */
+  async function loadEmojiIndex() {
+    if (S.emojiIndex || S.emojiIndexLoading) return;
+    S.emojiIndexLoading = true;
+    try {
+      const res = await fetchWithTimeout('/emoji-index.json', {}, 8000);
+      if (res.ok) {
+        const map = await res.json();
+        S.emojiIndex = Object.entries(map).map(([emoji, words]) => ({ emoji, words: words.toLowerCase() }));
+      }
+    } catch (e) { /* search keeps working from category keywords */ }
+    S.emojiIndexLoading = false;
+    if (!$('picker').hidden && S.pickerPane === 'emoji') {
+      renderEmojiPane($('emojiSearch') ? $('emojiSearch').value : '');
+    }
+  }
+
+  /* Word-boundary keyword search over the CLDR index. A query word must equal one of
+     the emoji's keywords (prefix matches allowed for 3+ letters), so "cat" no longer
+     matches "category" and "crying cat" needs both words on the same emoji. When nothing
+     matches by keyword the category fallback still answers broad words like "food". */
+  function emojiSearchHits(query) {
+    const q = String(query || '').trim().toLowerCase();
+    if (!q) return [];
+    const terms = q.split(/\s+/).filter(Boolean);
+    const scored = [];
+    for (const row of S.emojiIndex || []) {
+      const words = row.words.split(' ');
+      let score = 0;
+      let all = true;
+      for (const term of terms) {
+        const hit = words.some((w) => w === term) ? 3
+          : words.some((w) => term.length >= 3 && w.startsWith(term)) ? 2
+            : row.emoji === term ? 4 : 0;
+        if (!hit) { all = false; break; }
+        score += hit;
+      }
+      if (all) scored.push({ emoji: row.emoji, score });
+      if (scored.length > 400) break;
+    }
+    if (scored.length) {
+      return scored.sort((a, b) => b.score - a.score).map((x) => x.emoji);
+    }
+    const byKey = new Set();
+    for (const cat of EMOJI_CATEGORIES) {
+      const name = cat.name.toLowerCase();
+      if (cat.keys.split(' ').includes(q) || name.split(/\s+/).includes(q) || name.includes(q)) {
+        cat.items.forEach((e) => byKey.add(e));
+      }
+    }
+    return Array.from(byKey);
+  }
+
+  function renderEmojiPane(query) {
+    const list = $('emojiList');
+    if (!list) return;
+    list.innerHTML = '';
+    const grid = (items) => {
+      const g = document.createElement('div');
+      g.className = 'emoji-grid';
+      for (const emoji of items) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = emoji;
+        b.setAttribute('aria-label', emoji);
+        b.addEventListener('click', () => onEmojiPicked(emoji));
+        g.appendChild(b);
+      }
+      return g;
+    };
+    const heading = (label) => {
+      const h = document.createElement('div');
+      h.className = 'emoji-cat';
+      h.textContent = label;
+      list.appendChild(h);
+    };
+
+    const q = String(query || '').trim();
+    if (q) {
+      const hits = emojiSearchHits(q);
+      if (!hits.length) {
+        const empty = document.createElement('div');
+        empty.className = 'gif-note';
+        empty.textContent = 'No emoji found. Try a word like "food", "heart" or "travel".';
+        list.appendChild(empty);
+        return;
+      }
+      heading(hits.length + ' result' + (hits.length === 1 ? '' : 's'));
+      list.appendChild(grid(hits));
       return;
     }
 
-    const card = document.createElement('div');
-    const title = document.createElement('h2');
-    title.textContent = 'Video message';
-    card.appendChild(title);
-    const stage = document.createElement('div');
-    stage.className = 'vn-record';
-    const preview = document.createElement('video');
-    preview.autoplay = true;
-    preview.muted = true;
-    preview.playsInline = true;
-    preview.srcObject = stream;
-    stage.appendChild(preview);
-    card.appendChild(stage);
-    const time = document.createElement('div');
-    time.className = 'vn-record-time';
-    time.textContent = '0:00';
-    card.appendChild(time);
-    const actions = document.createElement('div');
-    actions.className = 'actions';
-    actions.appendChild(button('Cancel', 'ghost', () => stopVideoNote(false)));
-    actions.appendChild(button('Send', 'primary', () => stopVideoNote(true)));
-    card.appendChild(actions);
-    openModal(card);
+    if (S.emojiRecent.length) {
+      heading('Recent');
+      list.appendChild(grid(S.emojiRecent));
+    }
+    for (const cat of EMOJI_CATEGORIES) {
+      heading(cat.name);
+      list.appendChild(grid(cat.items));
+    }
+  }
 
-    pauseOtherPlayers(null);
-    const mime = pickVideoMime();
-    const rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
-    S.vnRecorder = rec;
-    S.vnStream = stream;
-    S.vnChunks = [];
-    S.vnStart = Date.now();
-    rec.ondataavailable = (e) => { if (e.data && e.data.size) S.vnChunks.push(e.data); };
-    rec.start(250);
-    S.vnTimer = setInterval(() => {
-      const sec = Math.floor((Date.now() - S.vnStart) / 1000);
-      time.textContent = fmtDur(sec);
-      if (sec >= 60) stopVideoNote(true);
-    }, 400);
+  function onEmojiPicked(emoji) {
+    if (S.pickerTarget === 'reaction' && S.reactTarget) {
+      addReactionToMessage(S.reactTarget, emoji);
+      closePicker();
+      return;
+    }
+    insertAtCursor(emoji);
+    pushEmojiRecent(emoji);
+  }
+
+  function insertAtCursor(text) {
+    const input = $('input');
+    if (!input) return;
+    const start = input.selectionStart == null ? input.value.length : input.selectionStart;
+    const end = input.selectionEnd == null ? input.value.length : input.selectionEnd;
+    input.value = input.value.slice(0, start) + text + input.value.slice(end);
+    const pos = start + text.length;
+    try { input.setSelectionRange(pos, pos); } catch (e) { /* ignore */ }
+    input.focus();
+    autosize();
+  }
+
+  async function loadStickerPacks(force) {
+    if (S.stickerPacks.length && !force) return S.stickerPacks;
+    try {
+      const data = await api('/api/stickers');
+      S.stickerPacks = data.packs || [];
+      if (!S.activePack && S.stickerPacks.length) S.activePack = S.stickerPacks[0].id;
+    } catch (e) { /* offline */ }
+    return S.stickerPacks;
+  }
+
+  function renderStickerPacks() {
+    const bar = $('stickerPacks');
+    if (!bar) return;
+    bar.innerHTML = '';
+    for (const pack of S.stickerPacks) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.title = pack.name;
+      b.classList.toggle('active', pack.id === S.activePack);
+      const first = pack.stickers && pack.stickers[0];
+      if (first && first.url && /^image\//.test(first.mime || '')) {
+        const img = document.createElement('img');
+        img.src = first.url;
+        img.alt = pack.name;
+        b.appendChild(img);
+      } else {
+        b.textContent = pack.icon || '⭐';
+      }
+      b.addEventListener('click', () => {
+        S.activePack = pack.id;
+        renderStickerPacks();
+        renderStickerGrid();
+      });
+      bar.appendChild(b);
+    }
+  }
+
+  function renderStickerGrid() {
+    const grid = $('stickerGrid');
+    if (!grid) return;
+    grid.innerHTML = '';
+    const pack = S.stickerPacks.find((p) => p.id === S.activePack) || S.stickerPacks[0];
+    const empty = (text) => {
+      const div = document.createElement('div');
+      div.className = 'gif-note';
+      div.textContent = text;
+      grid.appendChild(div);
+    };
+    if (!pack) return empty('No sticker packs yet. Create one below.');
+    if (!pack.stickers || !pack.stickers.length) return empty('This pack is empty. Add a picture below.');
+
+    for (const sticker of pack.stickers) {
+      const cell = document.createElement('button');
+      cell.type = 'button';
+      cell.className = 'sticker-cell';
+      cell.title = sticker.emoji;
+      if (sticker.url) {
+        if (/^video\//.test(sticker.mime || '')) {
+          const v = document.createElement('video');
+          v.src = sticker.url;
+          v.autoplay = true;
+          v.loop = true;
+          v.muted = true;
+          v.playsInline = true;
+          cell.appendChild(v);
+        } else {
+          const img = document.createElement('img');
+          img.src = sticker.url;
+          img.alt = sticker.emoji;
+          img.loading = 'lazy';
+          cell.appendChild(img);
+        }
+      } else {
+        cell.textContent = sticker.emoji;
+      }
+      if (!pack.builtin) {
+        const del = document.createElement('span');
+        del.className = 'del';
+        del.innerHTML = icon('x');
+        del.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          try {
+            await api('/api/stickers/' + sticker.id, { method: 'DELETE' });
+            pack.stickers = pack.stickers.filter((s) => s.id !== sticker.id);
+            renderStickerGrid();
+          } catch (err) { toast(err.message); }
+        });
+        cell.appendChild(del);
+      }
+      cell.addEventListener('click', () => onStickerPicked(sticker));
+      grid.appendChild(cell);
+    }
+  }
+
+  function onStickerPicked(sticker) {
+    if (S.pickerTarget === 'reaction' && S.reactTarget) {
+      addReactionToMessage(S.reactTarget, sticker.mediaId ? 'sticker:' + sticker.mediaId : sticker.emoji);
+      closePicker();
+      return;
+    }
+    if (!sticker.mediaId) {
+      insertAtCursor(sticker.emoji);
+      return;
+    }
+    if (!S.activeId) { closePicker(); return toast('Open a chat first'); }
+    closePicker();
+    S.socket.emit('message:send', {
+      chatId: S.activeId,
+      type: 'sticker',
+      mediaId: sticker.mediaId,
+      clientId: uid(),
+    }, (res) => {
+      if (!res || !res.ok) toast((res && res.error) || 'Could not send sticker');
+    });
+  }
+
+  /* Small curated set of openly hotlinkable GIFs, so the grid works with no API key and
+     no third-party script. Search filters on tags; tapping uploads a copy into the chat. */
+  /* Curated GIF catalog. Thumbnails and the downloaded GIF both come from this server
+     (/api/gifs/:id), which proxies and caches Tenor: no API key, no CORS, and the page CSP
+     never has to trust an external host. */
+  const GIF_FALLBACK = [
+    { id: 'hello', tags: 'hello hi wave hey' },
+    { id: 'thumbs', tags: 'thumbs up ok nice good like' },
+    { id: 'laugh', tags: 'laugh lol haha funny' },
+    { id: 'party', tags: 'party celebrate yay hooray' },
+    { id: 'no', tags: 'no nope stop' },
+    { id: 'yes', tags: 'yes sure ok agreed' },
+    { id: 'love', tags: 'love heart hearts' },
+    { id: 'sad', tags: 'sad cry crying tears' },
+    { id: 'dance', tags: 'dance dancing happy' },
+    { id: 'wow', tags: 'wow omg surprise shock' },
+    { id: 'thanks', tags: 'thank thanks please' },
+    { id: 'sleep', tags: 'sleep tired night zzz' },
+    { id: 'cat', tags: 'cat cute kitten' },
+    { id: 'dog', tags: 'dog puppy happy' },
+    { id: 'clap', tags: 'clap applause bravo' },
+    { id: 'facepalm', tags: 'facepalm fail oops' },
+    { id: 'coffee', tags: 'coffee morning sleepy' },
+    { id: 'fire', tags: 'fire burn cool wow' },
+    { id: 'unicorn', tags: 'rainbow unicorn magic' },
+    { id: 'shrug', tags: 'shrug whatever idk' },
+  ];
+
+
+
+  function gifList() {
+    return S.gifs && S.gifs.length ? S.gifs : GIF_FALLBACK.map((g) => ({ ...g, thumb: '/api/gifs/' + g.id }));
+  }
+
+  async function loadGifCatalog() {
+    if (S.gifs) return S.gifs;
+    try {
+      const res = await fetchWithTimeout('/api/gifs', { headers: { Authorization: 'Bearer ' + S.token } }, 6000);
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.gifs) && data.gifs.length) S.gifs = data.gifs;
+      }
+    } catch (e) { /* fall back to the built-in ids */ }
+    return gifList();
+  }
+
+  function renderGifPane(query) {
+    const grid = $('gifGrid');
+    const note = $('gifNote');
+    if (!grid) return;
+    grid.innerHTML = '';
+    const q = String(query || '').trim().toLowerCase();
+    const items = gifList().filter((g) => !q || g.tags.includes(q));
+    for (const gif of items) {
+      const cell = document.createElement('button');
+      cell.type = 'button';
+      cell.className = 'gif-cell';
+      const img = document.createElement('img');
+      img.src = gif.thumb || '/api/gifs/' + gif.id;
+      img.alt = gif.tags;
+      img.loading = 'lazy';
+      img.decoding = 'async';
+      cell.appendChild(img);
+      const cap = document.createElement('span');
+      cap.textContent = gif.tags.split(' ')[0];
+      cell.appendChild(cap);
+      cell.addEventListener('click', () => sendGif(gif));
+      grid.appendChild(cell);
+    }
+    if (!items.length) {
+      const empty = document.createElement('div');
+      empty.className = 'gif-note';
+      empty.textContent = 'No GIFs match that search.';
+      grid.appendChild(empty);
+    }
+    if (note) note.textContent = 'Tap a GIF to send it into the current chat.';
+  }
+
+  async function sendGif(gif) {
+    if (!S.activeId) return toast('Open a chat first');
+    closePicker();
+    try {
+      toast('Sending GIF…');
+      const url = gif.thumb || '/api/gifs/' + gif.id;
+      const res = await fetchWithTimeout(url, { headers: { Authorization: 'Bearer ' + S.token } }, 20000);
+      if (!res.ok) throw new Error('download failed');
+      const blob = await res.blob();
+      const type = blob.type || 'image/gif';
+      const ext = /gif/.test(type) ? 'gif' : /mp4/.test(type) ? 'mp4' : 'webp';
+      addPendingBlob(blob, /video/.test(type) ? 'video' : 'image', 'animation.' + ext, {});
+    } catch (e) {
+      toast('Could not send that GIF');
+    }
+  }
+
+  /* Position the desktop popover above the button that opened it (the emoji button in the
+     composer or the "+" in a reaction sheet), clamped to the viewport. Mobile keeps the
+     bottom-sheet layout from CSS. */
+  function placePicker() {
+    if (window.matchMedia('(max-width: 860px)').matches) {
+      document.getElementById('pickerBody').style.removeProperty('--picker-x');
+      document.getElementById('pickerBody').style.removeProperty('--picker-y');
+      return;
+    }
+    const body = $('pickerBody');
+    const anchor = S.pickerTarget === 'reaction' && S.reactTarget
+      ? (S.reactTarget.querySelector ? S.reactTarget.querySelector('.bubble') || S.reactTarget : null)
+      : $('emojiBtn');
+    if (!body || !anchor) return;
+    const box = anchor.getBoundingClientRect();
+    const width = 392;
+    const left = Math.max(12, Math.min(window.innerWidth - width - 12, box.left - 12));
+    const height = Math.min(window.innerHeight * 0.56, 460);
+    const bottom = Math.max(12, window.innerHeight - box.top + 8);
+    body.style.setProperty('--picker-x', left + 'px');
+    body.style.setProperty('--picker-y', Math.min(bottom, window.innerHeight - height - 12) + 'px');
+  }
+
+  function openPicker(pane, target) {
+    S.pickerTarget = target || 'composer';
+    if (S.pickerTarget !== 'reaction') S.reactTarget = null;
+    $('picker').hidden = false;
+    placePicker();
+    setPickerPane(pane || S.pickerPane || 'emoji');
+    const hint = $('pickerReactHint');
+    if (S.pickerTarget === 'reaction') {
+      if (!hint) {
+        const div = document.createElement('div');
+        div.className = 'picker-hint';
+        div.id = 'pickerReactHint';
+        div.textContent = 'Pick any emoji or sticker to react';
+        $('pickerBody').insertBefore(div, $('pickerBody').children[0].nextSibling);
+      }
+    } else if (hint) {
+      hint.remove();
+    }
+  }
+
+  function closePicker() {
+    $('picker').hidden = true;
+    S.reactTarget = null;
+    S.pickerTarget = 'composer';
+    const hint = $('pickerReactHint');
+    if (hint) hint.remove();
+  }
+
+  function setPickerPane(pane) {
+    S.pickerPane = pane;
+    document.querySelectorAll('.picker-tab').forEach((b) => b.classList.toggle('active', b.dataset.pane === pane));
+    document.querySelectorAll('.picker-pane').forEach((p) => { p.hidden = p.dataset.pane !== pane; });
+    if (pane === 'emoji') {
+      renderEmojiPane($('emojiSearch') ? $('emojiSearch').value : '');
+      loadEmojiIndex();
+    }
+    if (pane === 'stickers') {
+      loadStickerPacks().then(() => { renderStickerPacks(); renderStickerGrid(); });
+    }
+    if (pane === 'gif') {
+      renderGifPane($('gifSearch') ? $('gifSearch').value : '');
+      loadGifCatalog().then(() => renderGifPane($('gifSearch') ? $('gifSearch').value : ''));
+    }
+  }
+
+  function wirePicker() {
+    const btn = $('emojiBtn');
+    if (btn) btn.addEventListener('click', () => {
+      if ($('picker').hidden) openPicker('emoji', 'composer');
+      else closePicker();
+    });
+    const close = $('pickerClose');
+    if (close) close.addEventListener('click', closePicker);
+    const wrap = $('picker');
+    if (wrap) wrap.addEventListener('click', (e) => { if (e.target === wrap) closePicker(); });
+    /* Desktop popover: close on any click outside the panel (the wrap is click-through). */
+    document.addEventListener('pointerdown', (e) => {
+      if ($('picker').hidden) return;
+      if (!window.matchMedia('(min-width: 861px)').matches) return;
+      const body = $('pickerBody');
+      if (body && body.contains(e.target)) return;
+      if (e.target.closest && e.target.closest('#emojiBtn, #pickerToggle, .emoji-more')) return;
+      closePicker();
+    });
+    window.addEventListener('resize', () => { if (!$('picker').hidden) placePicker(); });
+
+    document.querySelectorAll('.picker-tab').forEach((b) => {
+      b.addEventListener('click', () => setPickerPane(b.dataset.pane));
+    });
+    const es = $('emojiSearch');
+    if (es) es.addEventListener('input', () => renderEmojiPane(es.value));
+    const gs = $('gifSearch');
+    if (gs) gs.addEventListener('input', () => renderGifPane(gs.value));
+
+    const newPack = $('stickerNewPack');
+    if (newPack) newPack.addEventListener('click', async () => {
+      const name = await promptDialog('New sticker pack', 'Pack name');
+      if (!name) return;
+      try {
+        await api('/api/stickers/packs', { method: 'POST', body: JSON.stringify({ name, icon: '⭐' }) });
+        await loadStickerPacks(true);
+        S.activePack = S.stickerPacks[S.stickerPacks.length - 1].id;
+        renderStickerPacks();
+        renderStickerGrid();
+        toast('Pack created');
+      } catch (err) { toast(err.message); }
+    });
+
+    const add = $('stickerAdd');
+    if (add) add.addEventListener('click', () => {
+      const pack = S.stickerPacks.find((p) => p.id === S.activePack);
+      if (!pack) return toast('Create a pack first');
+      if (pack.builtin) return toast('Create your own pack to add stickers');
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.accept = 'image/png,image/webp,image/gif,image/jpeg';
+      input.addEventListener('change', async () => {
+        const file = input.files && input.files[0];
+        if (!file) return;
+        try {
+          const media = await uploadSticker(file);
+          await api('/api/stickers/packs/' + pack.id + '/stickers', {
+            method: 'POST',
+            body: JSON.stringify({ mediaId: media.id, emoji: '🙂' }),
+          });
+          await loadStickerPacks(true);
+          renderStickerGrid();
+          toast('Sticker added');
+        } catch (err) { toast(err.message); }
+      });
+      input.click();
+    });
+
+    loadEmojiRecent();
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* unified record button gestures                                      */
+  /* ------------------------------------------------------------------ */
+  /* Gesture map (mirrors the v3 spec):
+       tap            -> switch between voice and video
+       press & hold   -> record in the selected mode, release to send
+       swipe up       -> hands-free lock, then Cancel/Send stay visible
+       swipe left/down-> discard without sending
+     Recording starts after a ~130 ms press threshold so a pure tap never flashes the
+     camera or asks for microphone access. */
+  function wireRecordButton() {
+    const btn = $('recBtn');
+    if (!btn) return;
+    try {
+      const saved = localStorage.getItem('nest_rec_mode');
+      if (saved) S.recMode = saved === 'video' ? 'video' : 'voice';
+    } catch (e) { /* ignore */ }
+    setRecMode(S.recMode);
+
+    let pointerId = null;   /* the finger that started the gesture */
+    let startX = 0;
+    let startY = 0;
+    let pressAt = 0;
+    let pressTimer = null;
+    let pressed = false;
+    let dragged = false;
+
+    const isRecording = () => !!(S.rec && (S.rec.active || S.rec.starting));
+
+    const onMove = (e) => {
+      /* Ignore a second finger: flipping the camera must not disturb the gesture. */
+      if (!pressed || e.pointerId !== pointerId) return;
+      const dy = startY - e.clientY;
+      const dx = e.clientX - startX;
+      if (!S.rec || !S.rec.active) return;
+      if (!S.rec.locked && dy > 44 && Math.abs(dx) < 80) {
+        dragged = true;
+        setRecLocked(true);
+        if (navigator.vibrate) { try { navigator.vibrate(18); } catch (err) { /* ignore */ } }
+        return;
+      }
+      if (!S.rec.locked && !S.rec.cancelled && (dx < -70 || e.clientY - startY > 64)) {
+        dragged = true;
+        S.rec.cancelled = true;
+        finishRecord(false);
+        teardown();
+      }
+    };
+
+    function teardown() {
+      pressed = false;
+      dragged = false;
+      pointerId = null;
+      clearTimeout(pressTimer);
+      pressTimer = null;
+      btn.classList.remove('holding');
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+    }
+
+    function onCancel(e) {
+      if (!pressed || (pointerId != null && e && e.pointerId !== pointerId)) return;
+      teardown();
+      if (S.rec && !S.rec.locked) finishRecord(false);
+    }
+
+    function onUp(e) {
+      if (!pressed) return;
+      if (pointerId != null && e && e.pointerId != null && e.pointerId !== pointerId) return;
+      const quick = Date.now() - pressAt < 220;
+      const flew = dragged;
+      teardown();
+      if (!S.rec) {
+        if (quick && !flew) {
+          setRecMode(recMode() === 'video' ? 'voice' : 'video');
+          if (navigator.vibrate) { try { navigator.vibrate(10); } catch (err) { /* ignore */ } }
+        }
+        return;
+      }
+      if (S.rec.locked) return;             /* hands-free: Send / Cancel own the rest */
+      if (S.rec.cancelled) return;
+      finishRecord(true);
+    }
+
+    const press = (e) => {
+      if (e.button != null && e.button !== 0) return;
+      if (isRecording()) {
+        /* Tapping the button while hands-free sends the recording. */
+        if (S.rec.locked) finishRecord(true);
+        return;
+      }
+      if (pressed) return;                  /* already tracking another finger */
+      pointerId = e.pointerId == null ? null : e.pointerId;
+      startX = e.clientX;
+      startY = e.clientY;
+      pressAt = Date.now();
+      pressed = true;
+      dragged = false;
+      btn.classList.add('holding');
+      if (e.cancelable) e.preventDefault();
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onCancel);
+      clearTimeout(pressTimer);
+      /* Short press threshold: a pure tap never flashes the camera or asks for the mic. */
+      pressTimer = setTimeout(() => {
+        pressTimer = null;
+        if (!pressed) return;
+        beginRecord(recMode());
+      }, 130);
+    };
+
+    if (window.PointerEvent) {
+      btn.addEventListener('pointerdown', press);
+    } else {
+      /* Old Android WebViews shipped without Pointer Events. Map touch to the same
+         handlers so hold/lock/cancel still work there. */
+      btn.addEventListener('touchstart', (e) => {
+        const t = e.touches && e.touches[0];
+        if (!t) return;
+        press({ clientX: t.clientX, clientY: t.clientY, pointerId: null, cancelable: true, preventDefault: () => e.preventDefault() });
+      }, { passive: false });
+      window.addEventListener('touchmove', (e) => {
+        const t = e.touches && e.touches[0];
+        if (t) onMove({ clientX: t.clientX, clientY: t.clientY, pointerId: null });
+      }, { passive: true });
+      window.addEventListener('touchend', () => onUp({ pointerId: null }), { passive: true });
+      window.addEventListener('touchcancel', () => onCancel({ pointerId: null }), { passive: true });
+    }
+    btn.addEventListener('contextmenu', (e) => e.preventDefault());
+    /* Keyboard accessibility: Enter/Space toggles mode; hold is touch/pointer only. */
+    btn.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        setRecMode(recMode() === 'video' ? 'voice' : 'video');
+      }
+    });
   }
 
   /* ------------------------------------------------------------------ */
@@ -2360,10 +3583,20 @@
       });
       row.appendChild(b);
     }
-    if (!m.reactions || !m.reactions.length) {
-      // show reactions row only where it is useful
-      row.hidden = false;
-    }
+    /* Any emoji or any sticker from the full picker, not just the eight presets. */
+    const more = document.createElement('button');
+    more.type = 'button';
+    more.className = 'emoji-more';
+    more.title = 'Any emoji or sticker';
+    more.innerHTML = '<svg class="ic"><use href="#i-plus-circle"></use></svg>';
+    more.addEventListener('click', () => {
+      const target = m;
+      closeSheet();
+      S.reactTarget = target;
+      openPicker('emoji', 'reaction');
+    });
+    row.appendChild(more);
+    row.hidden = false;
     $('sheet').hidden = false;
   }
 
@@ -2373,12 +3606,20 @@
   }
 
   async function toggleReaction(m, emoji) {
+    S.flashReaction = { msgId: m.id, emoji };
     try {
       await api('/api/messages/' + m.id + '/react', {
         method: 'POST',
         body: JSON.stringify({ emoji }),
       });
-    } catch (err) { toast(err.message); }
+    } catch (err) {
+      S.flashReaction = null;
+      toast(err.message);
+    }
+  }
+
+  function addReactionToMessage(m, emoji) {
+    toggleReaction(m, emoji);
   }
 
   function openDeleteConfirm(m) {
@@ -2473,6 +3714,40 @@
     b.textContent = text;
     if (onClick) b.addEventListener('click', onClick);
     return b;
+  }
+
+  /* Small promise-based text prompt (Telegram-style), used by sticker pack creation. */
+  function promptDialog(title, placeholder, value) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        closeModal();
+        resolve(result);
+      };
+      const card = document.createElement('div');
+      const h = document.createElement('h2');
+      h.textContent = title;
+      card.appendChild(h);
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.placeholder = placeholder || '';
+      input.value = value || '';
+      input.maxLength = 60;
+      card.appendChild(input);
+      const actions = document.createElement('div');
+      actions.className = 'actions';
+      actions.appendChild(button('Cancel', 'ghost', () => finish(null)));
+      actions.appendChild(button('OK', 'primary', () => finish(input.value.trim() || null)));
+      card.appendChild(actions);
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); finish(input.value.trim() || null); }
+        if (e.key === 'Escape') { e.preventDefault(); finish(null); }
+      });
+      openModal(card);
+      setTimeout(() => input.focus(), 60);
+    });
   }
 
   async function openNewChat() {
@@ -2951,7 +4226,10 @@
 
     if (session.phase === 'ringing' || session.phase === 'connecting' || session.phase === 'active') {
       add(session.muted ? 'mic-off' : 'mic', session.muted ? 'Unmute' : 'Mute', { off: session.muted }, toggleMute);
-      add(session.speaker ? 'speaker' : 'volume', session.speaker ? 'Speaker' : 'Earpiece', { on: session.speaker }, toggleSpeaker);
+      /* Only expose the output toggle where the browser can actually route audio. */
+      if (audioOutputSupported()) {
+        add(session.speaker ? 'speaker' : 'volume', session.speaker ? 'Speaker' : 'Earpiece', { on: session.speaker }, toggleSpeaker);
+      }
       if (isVideo && session.phase !== 'ringing') {
         add(session.cameraOff ? 'video-off' : 'video', session.cameraOff ? 'Camera on' : 'Camera off', { off: session.cameraOff }, toggleCamera);
         add('camera-flip', 'Flip', {}, flipCamera);
@@ -3001,14 +4279,38 @@
     }
   }
 
+  /* ICE servers come from the backend when TURN is configured, otherwise STUN only.
+     Fetching is cached per session so a call never waits on the network twice. */
+  async function loadIceServers() {
+    if (S.iceServers) return S.iceServers;
+    /* Two STUN hosts is plenty; browsers warn past five total ICE servers, which slows
+       candidate gathering on mobile data. TURN entries from the backend are appended. */
+    const stun = { urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] };
+    try {
+      const res = await fetchWithTimeout('/api/turn', {
+        headers: { Authorization: 'Bearer ' + S.token },
+      }, 5000);
+      if (res.ok) {
+        const data = await res.json();
+        if (data && Array.isArray(data.iceServers) && data.iceServers.length) {
+          S.iceServers = data.iceServers.concat([stun]);
+          return S.iceServers;
+        }
+      }
+    } catch (e) { /* TURN is optional */ }
+    S.iceServers = [stun];
+    return S.iceServers;
+  }
+
   async function setupPeer(caller) {
     if (S.pc) return S.pc;
+    const iceServers = await loadIceServers();
     const pc = new RTCPeerConnection({
-      iceServers: [
-        { urls: 'stun:stun.l.google.com:19302' },
-        { urls: 'stun:stun.cloudflare.com:3478' },
-        { urls: 'stun:stun1.l.google.com:19302' },
-      ],
+      iceServers,
+      iceTransportPolicy: 'all',
+      bundlePolicy: 'max-bundle',
+      rtcpMuxPolicy: 'require',
+      iceCandidatePoolSize: 2,
     });
     S.pc = pc;
     if (S.localStream) {
@@ -3144,31 +4446,68 @@
     }
   }
 
+  /* Feature detection for audio output selection. iOS Safari and some desktops do not
+     implement setSinkId, so the control is hidden instead of silently failing. */
+  function audioOutputSupported() {
+    if (S.outputSupported !== null) return S.outputSupported;
+    let ok = false;
+    try {
+      ok = !!(typeof HTMLMediaElement !== 'undefined' &&
+        HTMLMediaElement.prototype &&
+        typeof HTMLMediaElement.prototype.setSinkId === 'function' &&
+        navigator.mediaDevices &&
+        typeof navigator.mediaDevices.enumerateDevices === 'function');
+    } catch (e) { ok = false; }
+    S.outputSupported = ok;
+    return ok;
+  }
+
+  async function listAudioOutputs() {
+    if (!audioOutputSupported()) return [];
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      return devices.filter((d) => d.kind === 'audiooutput');
+    } catch (e) {
+      return [];
+    }
+  }
+
+  async function applySink(deviceId) {
+    const audio = $('remoteAudio');
+    if (!audio || !audioOutputSupported()) return false;
+    try {
+      await audio.setSinkId(deviceId || '');
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
   async function toggleSpeaker() {
     if (!S.call) return;
+    if (!audioOutputSupported()) {
+      toast('Use your phone volume buttons to switch output');
+      return;
+    }
     S.call.speaker = !S.call.speaker;
     const on = S.call.speaker;
-    const audio = $('remoteAudio');
-    let done = false;
-    try {
-      if (audio.setSinkId) {
-        if (!on) {
-          await audio.setSinkId('');
-          done = true;
-        } else {
-          const devices = await navigator.mediaDevices.enumerateDevices();
-          const outs = devices.filter((d) => d.kind === 'audiooutput');
-          const pick = outs.find((d) => d.deviceId !== 'default' && d.deviceId !== 'communications') || outs[0];
-          if (pick) {
-            await audio.setSinkId(pick.deviceId);
-            done = true;
-          }
-        }
+    const outputs = await listAudioOutputs();
+    let ok = false;
+    if (on) {
+      const pick = outputs.find((d) => /speaker/i.test(d.label)) ||
+        outputs.find((d) => d.deviceId !== 'default' && d.deviceId !== 'communications') ||
+        outputs[0];
+      ok = pick ? await applySink(pick.deviceId) : false;
+    } else {
+      ok = await applySink('');
+      if (!ok) {
+        const pick = outputs.find((d) => /earpiece|receiver|headset|handset/i.test(d.label));
+        if (pick) ok = await applySink(pick.deviceId);
       }
-    } catch (err) { /* ignore */ }
-    if (audio.volume !== undefined) audio.volume = on ? 1 : 0.9;
+    }
+    if (!ok) S.call.speaker = !on;
     renderCall();
-    toast(done ? (on ? 'Speaker on' : 'Earpiece') : 'Use the phone volume buttons to switch output');
+    toast(!ok ? 'Use your phone volume buttons to switch output' : on ? 'Speaker on' : 'Earpiece');
   }
 
   function startCallTimer() {
@@ -3464,10 +4803,11 @@
     });
 
     $('attachBtn').addEventListener('click', openAttachSheet);
-    $('cameraBtn').addEventListener('click', startVideoNote);
-    $('voiceBtn').addEventListener('click', toggleRecording);
-    $('recCancel').addEventListener('click', () => stopRecording(false));
-    $('recSend').addEventListener('click', () => stopRecording(true));
+    $('recCancel').addEventListener('click', () => finishRecord(false));
+    $('recSend').addEventListener('click', () => finishRecord(true));
+    $('recFlip').addEventListener('click', flipRecCamera);
+    wireRecordButton();
+    wirePicker();
     $('replyCancel').addEventListener('click', () => {
       const wasEditing = !!S.editing;
       S.reply = null;
@@ -3507,7 +4847,11 @@
         if (act === 'media') $('photoInput').click();
         else if (act === 'camera') $('cameraInput').click();
         else if (act === 'file') $('fileInput').click();
-        else if (act === 'videonote') startVideoNote();
+        else if (act === 'videonote') {
+          S.recMode = 'video';
+          setRecMode('video');
+          beginRecord('video');
+        }
       });
     });
 
@@ -3524,7 +4868,6 @@
 
     $('modal').addEventListener('click', (e) => {
       if (e.target === $('modal')) {
-        if (S.vnRecorder) { stopVideoNote(false); return; }
         if (S.pending.length) cancelPending();
         closeModal();
       }
@@ -3620,6 +4963,17 @@
     boot();
   }
 
-  document.addEventListener('DOMContentLoaded', init);
-  if (document.readyState !== 'loading') init();
+  /* Render the shell the moment the DOM exists; everything expensive (session check,
+     socket, service worker, media permissions) runs afterwards and never blocks paint. */
+  function whenReady(fn) {
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', fn, { once: true });
+    else fn();
+  }
+  whenReady(() => {
+    try {
+      init();
+    } catch (err) {
+      console.error('[init]', err);
+    }
+  });
 })();

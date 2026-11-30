@@ -327,6 +327,20 @@
     transition: transform .2s, filter .2s;
   }
   .msg-media > img:hover { filter: brightness(1.04); }
+  /* stickers: bare, no bubble, no frame (needs to outrank .msg.out .bubble) */
+  .msg .bubble.has-sticker, .msg.out .bubble.has-sticker {
+    background: none; border: 0; box-shadow: none; padding: 2px;
+  }
+  .msg .bubble.has-sticker:hover { box-shadow: none; }
+  .bubble.has-sticker .msg-text:empty { display: none; }
+  .msg-media.sticker-wrap { padding: 0; margin: 0; }
+  .msg-media.sticker-wrap .sticker-img {
+    display: block; width: 168px; height: 168px; object-fit: contain;
+    background: none; border-radius: 0;
+  }
+  @media (max-width: 520px) {
+    .msg-media.sticker-wrap .sticker-img { width: 138px; height: 138px; }
+  }
   .file-card {
     display: flex; align-items: center; gap: 10px; min-width: 210px;
     padding: 9px; border-radius: 11px; background: rgba(0,0,0,.18);
@@ -353,6 +367,20 @@
   .reaction:hover { background: rgba(0,0,0,.3); }
   .reaction:active { transform: scale(.95); }
   .reaction.mine { border-color: var(--accent); background: rgba(97,169,232,.18); }
+  .reaction.pop { animation: reactionPop .32s cubic-bezier(.2,1.6,.4,1); }
+  .reaction .rx-emoji { font-size: 14px; line-height: 1; }
+  .reaction .rx-count { font-variant-numeric: tabular-nums; font-weight: 600; }
+  .reaction .rx-img { width: 20px; height: 20px; object-fit: contain; }
+  @keyframes reactionPop {
+    0% { transform: scale(.4); opacity: 0; }
+    60% { transform: scale(1.18); opacity: 1; }
+    100% { transform: scale(1); }
+  }
+  .msg.msg-flash .bubble { animation: msgFlash 1.1s ease; }
+  @keyframes msgFlash {
+    0%, 100% { box-shadow: inherit; }
+    35% { box-shadow: 0 0 0 2px var(--accent), 0 8px 26px rgba(97,168,232,.35); }
+  }
   .msg-meta {
     display: flex; align-items: center; justify-content: flex-end; gap: 5px;
     margin-top: 3px; font-size: 10px; color: rgba(234,241,248,.48);
@@ -382,16 +410,66 @@
   .reply-bar .rb-body { flex: 1; min-width: 0; }
   .reply-bar b { color: #8ec9ff; font-weight: 700; display: block; font-size: 11px; }
   .reply-bar span { display: block; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sr-only {
+    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+  }
   .record-bar {
-    display: flex; align-items: center; gap: 10px;
-    padding: 9px 14px; background: rgba(29,44,59,.95); border-top: 1px solid var(--line);
+    display: flex; align-items: center; gap: 9px;
+    padding: 9px 12px calc(9px + env(safe-area-inset-bottom));
+    background: rgba(29,44,59,.95); border-top: 1px solid var(--line);
     flex: none; animation: fadeUp .18s ease;
   }
-  .rec-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--danger); animation: blink 1s infinite; flex: none; box-shadow: 0 0 10px rgba(224,90,90,.8); }
+  .record-bar .rec-cancel { flex: none; }
+  .record-bar .rec-send {
+    width: 42px; height: 42px; flex: none; padding: 0; border-radius: 50%;
+    display: grid; place-items: center;
+  }
+  .record-bar .rec-send .ic { width: 18px; height: 18px; }
+  .record-bar .rec-lock {
+    display: inline-flex; align-items: center; gap: 5px; flex: none;
+    font-size: 11px; color: #8fdcae; font-weight: 600; white-space: nowrap;
+  }
+  .rec-dot {
+    width: 10px; height: 10px; border-radius: 50%; background: var(--danger); flex: none;
+    box-shadow: 0 0 10px rgba(224,90,90,.8);
+    animation: blink 1s infinite;
+    transform: scale(var(--lvl, 1));
+    transition: transform .09s linear;
+  }
   @keyframes blink { 50% { opacity: .25; } }
   #recWave { flex: 1; height: 40px; min-width: 0; }
   .record-bar .spacer { flex: 1; }
   .rec-time { font-variant-numeric: tabular-nums; font-size: 12px; color: var(--muted); min-width: 38px; }
+  .record-bar.starting { opacity: .72; }
+  .record-bar.locked {
+    border-top-color: rgba(79,206,122,.55);
+    background: linear-gradient(0deg, rgba(24,48,38,.98), rgba(29,44,59,.96));
+  }
+  .record-bar .rec-wave-box { flex: 1; min-width: 0; height: 40px; position: relative; }
+  .record-bar .rec-wave-box #recWave { position: absolute; inset: 0; width: 100%; height: 100%; }
+  /* the camera preview fills the wave area in video mode instead of squeezing beside it */
+  .record-bar .rec-preview {
+    position: absolute; inset: 0; width: auto; height: 40px;
+    border-radius: 12px; box-shadow: 0 0 0 1px rgba(139,124,246,.32);
+  }
+  .record-bar .rec-preview video { border-radius: 12px; object-fit: cover; }
+  .record-bar .rec-flip { right: 4px; bottom: 4px; width: 24px; height: 24px; }
+  /* circular camera preview inside the record bar (video mode) */
+  .rec-preview {
+    position: relative; width: 46px; height: 46px; flex: none;
+    border-radius: 50%; overflow: hidden; background: #000;
+    border: 1px solid var(--line-2);
+    box-shadow: 0 0 0 2px rgba(139,124,246,.35);
+  }
+  .rec-preview video { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .rec-flip {
+    position: absolute; right: 0; bottom: 0;
+    width: 22px; height: 22px; border: 0; border-radius: 50%;
+    display: grid; place-items: center; padding: 0;
+    background: rgba(10,16,22,.75); color: #fff;
+  }
+  .rec-flip .ic { width: 12px; height: 12px; }
 
   .composer {
     display: flex; align-items: flex-end; gap: 4px;
@@ -418,6 +496,50 @@
   .send-btn:hover { filter: brightness(1.08); }
   .send-btn:active { transform: scale(.94); }
   .send-btn .ic { width: 21px; height: 21px; margin-left: 1px; }
+
+  /* single dynamic record button: tap switches mode, hold records, swipe up locks */
+  .rec-btn {
+    position: relative; width: 44px; height: 44px; flex: none;
+    border: 0; border-radius: 50%;
+    display: grid; place-items: center;
+    background: rgba(11,17,24,.72); color: var(--accent);
+    border: 1px solid var(--line);
+    touch-action: none; user-select: none; -webkit-user-select: none;
+    transition: transform .12s, background .18s, color .18s, box-shadow .18s;
+  }
+  .rec-btn .ic { width: 21px; height: 21px; }
+  .rec-btn:active { transform: scale(.94); }
+  .rec-btn.video { color: var(--accent-2); }
+  .rec-btn.holding {
+    background: linear-gradient(135deg, #e0546a, #c93a52); color: #fff;
+    box-shadow: 0 0 0 0 rgba(224,84,106,.55);
+    animation: recPulse 1.4s ease-out infinite;
+  }
+  .rec-btn.locked { background: linear-gradient(135deg, #3fce77, #2ba05a); color: #05170e; }
+  .rec-hint {
+    position: absolute; bottom: calc(100% + 10px); left: 50%; transform: translateX(-50%) translateY(6px);
+    padding: 3px 9px; border-radius: 9px; white-space: nowrap;
+    background: rgba(11,17,24,.92); color: var(--muted); font-size: 10.5px;
+    opacity: 0; pointer-events: none; transition: opacity .18s, transform .18s;
+    border: 1px solid var(--line);
+  }
+  .rec-btn:hover .rec-hint, .rec-btn.holding .rec-hint { opacity: 1; transform: translateX(-50%) translateY(0); }
+  @keyframes recPulse {
+    0% { box-shadow: 0 0 0 0 rgba(224,84,106,.5); }
+    70% { box-shadow: 0 0 0 14px rgba(224,84,106,0); }
+    100% { box-shadow: 0 0 0 0 rgba(224,84,106,0); }
+  }
+  .rec-cancel { color: var(--danger); }
+  .rec-lock {
+    display: inline-flex; align-items: center; gap: 4px;
+    color: var(--green); font-size: 11px; font-weight: 600; flex: none;
+    animation: fadeUp .18s ease;
+  }
+  /* while recording, the composer collapses to just the record button so the gesture
+     never loses the element under the finger and no vertical space is wasted. */
+  /* While recording, the composer folds away and the record bar takes its place.
+     Pointer tracking lives on window, so removing #recBtn cannot cancel the gesture. */
+  .composer.recording { display: none; }
 
   /* ---------------- media players ---------------- */
   .audio-player {
@@ -488,8 +610,42 @@
     border-radius: 50%; overflow: hidden; background: #000;
     box-shadow: 0 10px 30px rgba(0,0,0,.35);
     isolation: isolate;
+    transition: width .34s cubic-bezier(.22,.9,.24,1),
+                height .34s cubic-bezier(.22,.9,.24,1),
+                border-radius .34s ease, box-shadow .34s ease;
+    will-change: width, height;
   }
   .video-note video { width: 100%; height: 100%; object-fit: cover; display: block; }
+  /* expanded state: the circle leaves the bubble and opens over the whole screen,
+     so it can grow far past the message column width. Audio unmutes. */
+  .video-note.expanded {
+    position: fixed; left: 50%; top: 50%; z-index: 96;
+    transform: translate(-50%, -50%);
+    width: min(92vw, 92vh, 520px); height: min(92vw, 92vh, 520px);
+    box-shadow: 0 30px 90px rgba(0,0,0,.7), 0 0 0 1px rgba(97,168,232,.35);
+  }
+  .vn-backdrop {
+    position: fixed; inset: 0; z-index: 95;
+    background: rgba(4, 8, 12, .82);
+    backdrop-filter: blur(10px);
+    animation: fadeIn .18s ease;
+  }
+  body.vn-open { overflow: hidden; }
+  /* Controls must sit inside the circular clip (overflow:hidden + border-radius:50%),
+     otherwise the top-right corner falls outside the circle and cannot be clicked. */
+  .video-note.expanded .vn-time { font-size: 13px; padding: 3px 12px; bottom: 6%; }
+  .video-note.expanded .vn-mute { width: 44px; height: 44px; right: 17%; bottom: 17%; }
+  .video-note.expanded .vn-collapse { width: 38px; height: 38px; top: 17%; right: 17%; }
+  .video-note.expanded .vn-ring circle { stroke-width: 1.6; }
+  .video-note.expanded .vn-play .vn-badge { width: 76px; height: 76px; }
+  .video-note.expanded .vn-collapse { opacity: 1; pointer-events: auto; }
+  .vn-collapse {
+    position: absolute; right: 10px; top: 10px; z-index: 3;
+    width: 30px; height: 30px; border: 0; border-radius: 50%;
+    display: grid; place-items: center;
+    background: rgba(10,16,22,.6); color: #fff; backdrop-filter: blur(8px);
+    opacity: 0; pointer-events: none; transition: opacity .2s;
+  }
   .vn-ring { position: absolute; inset: 0; width: 100%; height: 100%; transform: rotate(-90deg); pointer-events: none; }
   .vn-ring circle { fill: none; stroke: rgba(255,255,255,.22); stroke-width: 2.6; }
   .vn-ring circle.on { stroke: var(--accent); stroke-linecap: round; transition: stroke-dashoffset .12s linear; }
@@ -519,6 +675,129 @@
     padding: 1px 7px; border-radius: 10px;
     background: rgba(10,16,22,.5); color: #fff; font-size: 10.5px;
     font-variant-numeric: tabular-nums;
+  }
+
+  /* ---------------- media picker (emoji / stickers / gifs) ---------------- */
+  .picker-wrap {
+    position: fixed; inset: 0; z-index: 75;
+    display: flex; align-items: flex-end; justify-content: center;
+    background: rgba(0,0,0,.4);
+    animation: fadeIn .14s ease;
+  }
+  .picker {
+    width: 100%; max-width: 560px;
+    height: min(62dvh, 460px);
+    display: flex; flex-direction: column;
+    background: linear-gradient(180deg, rgba(29,44,59,.99), rgba(20,31,43,1));
+    border: 1px solid var(--line-2); border-bottom: 0;
+    border-radius: 20px 20px 0 0;
+    box-shadow: 0 -18px 50px rgba(0,0,0,.5);
+    animation: pickerUp .24s cubic-bezier(.22,.9,.24,1);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  @keyframes pickerUp { from { transform: translateY(24px); opacity: .4; } }
+  .picker-tabs {
+    display: flex; align-items: center; gap: 2px;
+    padding: 7px 8px 0; border-bottom: 1px solid var(--line);
+    flex: none;
+  }
+  .picker-tab {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 8px 12px; border: 0; background: none; color: var(--muted);
+    border-radius: 10px 10px 0 0; font-size: 12.5px; font-weight: 600;
+    position: relative; transition: color .15s;
+  }
+  .picker-tab .ic { width: 17px; height: 17px; }
+  .picker-tab:hover { color: var(--text); }
+  .picker-tab.active { color: var(--accent); }
+  .picker-tab.active::after {
+    content: ''; position: absolute; left: 10px; right: 10px; bottom: -1px;
+    height: 2px; border-radius: 2px; background: var(--accent);
+  }
+  .picker-close {
+    margin-left: auto; width: 34px; height: 34px; border: 0; border-radius: 50%;
+    display: grid; place-items: center; background: none; color: var(--muted);
+  }
+  .picker-close:hover { background: var(--panel-3); color: var(--text); }
+  .picker-pane { display: flex; flex-direction: column; min-height: 0; flex: 1; }
+  .picker-search {
+    margin: 9px 10px 4px; padding: 9px 13px; flex: none;
+    background: rgba(11,17,24,.7); border: 1px solid var(--line);
+    border-radius: 12px; outline: none; font-size: 15px;
+  }
+  .picker-search:focus { border-color: #33506b; }
+  .picker-scroll { flex: 1; overflow-y: auto; overscroll-behavior: contain; padding: 6px 10px 12px; }
+  .emoji-cat { margin: 8px 0 4px; font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+  .emoji-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(38px, 1fr)); gap: 2px; }
+  .emoji-grid button {
+    aspect-ratio: 1; border: 0; background: none; border-radius: 9px;
+    font-size: 23px; line-height: 1; display: grid; place-items: center;
+    transition: background .12s, transform .1s;
+  }
+  .emoji-grid button:hover { background: var(--panel-3); }
+  .emoji-grid button:active { transform: scale(.88); }
+  .sticker-packs {
+    display: flex; gap: 6px; padding: 8px 10px 6px; overflow-x: auto; flex: none;
+    border-bottom: 1px solid var(--line);
+  }
+  .sticker-packs button {
+    width: 42px; height: 42px; flex: none; border-radius: 12px;
+    border: 1px solid transparent; background: rgba(11,17,24,.55);
+    display: grid; place-items: center; font-size: 21px;
+  }
+  .sticker-packs button img { width: 30px; height: 30px; object-fit: contain; }
+  .sticker-packs button.active { border-color: var(--accent); background: rgba(97,168,232,.14); }
+  .sticker-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(74px, 1fr)); gap: 6px; }
+  .sticker-cell {
+    position: relative; aspect-ratio: 1; border: 0; border-radius: 12px;
+    background: rgba(11,17,24,.42); display: grid; place-items: center;
+    font-size: 34px; line-height: 1; overflow: hidden;
+    transition: transform .1s, background .14s;
+  }
+  .sticker-cell:hover { background: rgba(11,17,24,.7); }
+  .sticker-cell:active { transform: scale(.93); }
+  .sticker-cell img, .sticker-cell video { width: 100%; height: 100%; object-fit: contain; }
+  .sticker-cell .del {
+    position: absolute; right: 3px; top: 3px; width: 20px; height: 20px;
+    border: 0; border-radius: 50%; display: grid; place-items: center;
+    background: rgba(0,0,0,.6); color: #fff; opacity: 0; transition: opacity .15s;
+  }
+  .sticker-cell:hover .del { opacity: 1; }
+  .sticker-cell .del .ic { width: 12px; height: 12px; }
+  .sticker-foot { display: flex; gap: 8px; padding: 8px 10px; border-top: 1px solid var(--line); flex: none; }
+  .gif-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 6px; }
+  .gif-cell {
+    position: relative; border: 0; border-radius: 12px; overflow: hidden;
+    background: rgba(11,17,24,.5); aspect-ratio: 4/3; padding: 0;
+  }
+  .gif-cell img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .gif-cell span {
+    position: absolute; left: 0; right: 0; bottom: 0; padding: 3px 6px;
+    font-size: 9.5px; color: #fff; background: linear-gradient(0deg, rgba(0,0,0,.72), transparent);
+    text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .gif-note { padding: 0 12px 10px; font-size: 11px; color: var(--muted); flex: none; }
+  @media (max-width: 520px) {
+    .picker { height: min(66dvh, 520px); max-width: none; }
+    .picker-tab span { display: none; }
+    .picker-tab { padding: 9px 13px; }
+  }
+  /* On desktop the picker is a floating popover anchored above the emoji button,
+     not a full-width bottom sheet. */
+  @media (min-width: 861px) {
+    /* The popover must not swallow clicks: it closes on an outside click instead. */
+    .picker-wrap { background: none; align-items: flex-start; justify-content: flex-start; pointer-events: none; }
+    .picker-wrap .picker { pointer-events: auto; }
+    .picker {
+      position: fixed; left: var(--picker-x, 24px); bottom: var(--picker-y, 84px);
+      width: 392px; max-width: calc(100vw - 24px);
+      height: min(56vh, 460px);
+      border: 1px solid var(--line-2); border-radius: 16px;
+      box-shadow: 0 24px 60px rgba(0,0,0,.6), 0 0 0 1px rgba(0,0,0,.25);
+      animation: pickerPop .16s ease;
+    }
+    @keyframes pickerPop { from { transform: translateY(10px) scale(.985); opacity: 0; } }
+    .picker-tabs { padding-top: 8px; }
   }
 
   /* ---------------- sheets / modals ---------------- */
@@ -564,6 +843,16 @@
   }
   .emoji-row button:hover { background: var(--panel-2); }
   .emoji-row button:active { transform: scale(.9); }
+  .emoji-row .emoji-more {
+    display: grid; place-items: center;
+    color: var(--accent); border: 1px dashed var(--line-2);
+  }
+  .emoji-row .emoji-more .ic { width: 20px; height: 20px; }
+  .picker-hint {
+    padding: 7px 14px; font-size: 11.5px; color: var(--accent);
+    background: rgba(97,168,232,.1); border-bottom: 1px solid var(--line);
+    flex: none;
+  }
 
   .modal-wrap {
     position: fixed; inset: 0; z-index: 75;
@@ -809,6 +1098,12 @@
   <symbol id="i-smile" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><path d="M9 9h.01M15 9h.01"/></symbol>
   <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
   <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></symbol>
+  <symbol id="i-sticker" viewBox="0 0 24 24"><path d="M15.5 3H8a5 5 0 0 0-5 5v8a5 5 0 0 0 5 5h6.5L21 13.5V8a5 5 0 0 0-5.5-5Z"/><path d="M15 21v-4a3 3 0 0 1 3-3h3"/></symbol>
+  <symbol id="i-gif" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M9 10.5a2 2 0 1 0 0 3h1v-1.5"/><path d="M13 9.5v5M13 9.5h3M13 12h2.5"/><path d="M18 9.5v5M18 9.5h2.5"/></symbol>
+  <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.6"/><rect x="14" y="3" width="7" height="7" rx="1.6"/><rect x="3" y="14" width="7" height="7" rx="1.6"/><rect x="14" y="14" width="7" height="7" rx="1.6"/></symbol>
+  <symbol id="i-plus-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></symbol>
+  <symbol id="i-expand" viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></symbol>
+  <symbol id="i-collapse" viewBox="0 0 24 24"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/></symbol>
 </svg>
 
 <div class="auth" id="auth">
@@ -872,18 +1167,30 @@
         <button class="icon-btn" id="replyCancel" type="button" title="Cancel"><svg class="ic"><use href="#i-x"></use></svg></button>
       </div>
       <div class="record-bar" id="recordBar" hidden>
+        <button class="icon-btn rec-cancel" id="recCancel" type="button" title="Cancel"><svg class="ic"><use href="#i-x"></use></svg></button>
         <span class="rec-dot"></span>
         <span class="rec-time" id="recTime">0:00</span>
-        <canvas id="recWave"></canvas>
-        <button class="icon-btn" id="recCancel" type="button" title="Discard"><svg class="ic"><use href="#i-trash"></use></svg></button>
-        <button class="btn primary small" id="recSend" type="button">Send</button>
+        <div class="rec-wave-box">
+          <canvas id="recWave"></canvas>
+          <div class="rec-preview" id="recPreview" hidden>
+            <video id="recPreviewVideo" autoplay muted playsinline></video>
+            <button class="rec-flip" id="recFlip" type="button" title="Flip camera"><svg class="ic"><use href="#i-camera-flip"></use></svg></button>
+          </div>
+        </div>
+        <span class="rec-lock" id="recLock" hidden><svg class="ic sm"><use href="#i-lock"></use></svg> Locked</span>
+        <button class="btn primary small rec-send" id="recSend" type="button" title="Send">
+          <svg class="ic"><use href="#i-send"></use></svg><span class="sr-only">Send</span>
+        </button>
       </div>
       <form class="composer" id="composer">
         <button class="icon-btn" id="attachBtn" type="button" title="Attach"><svg class="ic"><use href="#i-paperclip"></use></svg></button>
-        <button class="icon-btn" id="cameraBtn" type="button" title="Video message"><svg class="ic"><use href="#i-camera"></use></svg></button>
+        <button class="icon-btn" id="emojiBtn" type="button" title="Emoji, stickers, GIFs"><svg class="ic"><use href="#i-smile"></use></svg></button>
         <textarea id="input" rows="1" maxlength="4000" placeholder="Message" enterkeyhint="send"></textarea>
-        <button class="icon-btn" id="voiceBtn" type="button" title="Voice message"><svg class="ic"><use href="#i-mic"></use></svg></button>
         <button class="send-btn" id="sendBtn" type="submit" title="Send"><svg class="ic"><use href="#i-send"></use></svg></button>
+        <button class="rec-btn" id="recBtn" type="button" title="Hold to record voice; tap to switch to video">
+          <svg class="ic" id="recBtnIcon"><use href="#i-mic"></use></svg>
+          <span class="rec-hint" id="recHint">Hold</span>
+        </button>
       </form>
     </section>
   </main>
@@ -913,6 +1220,43 @@
 </div>
 
 <div class="modal-wrap" id="modal" hidden><div class="modal" id="modalCard"></div></div>
+
+<div class="picker-wrap" id="picker" hidden>
+  <div class="picker" id="pickerBody" role="dialog" aria-label="Emoji, stickers and GIFs">
+    <div class="picker-tabs" role="tablist">
+      <button type="button" class="picker-tab active" data-pane="emoji" role="tab">
+        <svg class="ic"><use href="#i-smile"></use></svg><span>Emoji</span>
+      </button>
+      <button type="button" class="picker-tab" data-pane="stickers" role="tab">
+        <svg class="ic"><use href="#i-sticker"></use></svg><span>Stickers</span>
+      </button>
+      <button type="button" class="picker-tab" data-pane="gif" role="tab">
+        <svg class="ic"><use href="#i-gif"></use></svg><span>GIF</span>
+      </button>
+      <button type="button" class="picker-close" id="pickerClose" title="Close"><svg class="ic"><use href="#i-x"></use></svg></button>
+    </div>
+
+    <div class="picker-pane" data-pane="emoji">
+      <input class="picker-search" id="emojiSearch" placeholder="Search emoji" autocomplete="off" />
+      <div class="picker-scroll" id="emojiList"></div>
+    </div>
+
+    <div class="picker-pane" data-pane="stickers" hidden>
+      <div class="sticker-packs" id="stickerPacks"></div>
+      <div class="picker-scroll"><div class="sticker-grid" id="stickerGrid"></div></div>
+      <div class="sticker-foot">
+        <button type="button" class="btn ghost small" id="stickerNewPack">New pack</button>
+        <button type="button" class="btn ghost small" id="stickerAdd">Add sticker</button>
+      </div>
+    </div>
+
+    <div class="picker-pane" data-pane="gif" hidden>
+      <input class="picker-search" id="gifSearch" placeholder="Search GIFs" autocomplete="off" />
+      <div class="picker-scroll"><div class="gif-grid" id="gifGrid"></div></div>
+      <div class="gif-note" id="gifNote"></div>
+    </div>
+  </div>
+</div>
 
 <div class="call-wrap" id="call" hidden>
   <div class="call-glow"></div>
@@ -945,7 +1289,8 @@
 <input type="file" id="fileInput" hidden multiple />
 <input type="file" id="videoNoteInput" accept="video/*" capture="user" hidden />
 
-<script src="/socket.io/socket.io.js"></script>
-<script src="/app.js"></script>
+<!-- Both are deferred so the shell paints before any script runs; order is preserved. -->
+<script src="/socket.io/socket.io.js" defer></script>
+<script src="/app.js" defer></script>
 </body>
 </html>

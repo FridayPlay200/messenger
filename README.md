@@ -10,21 +10,27 @@ Built for a Tecno Spark 20 running Termux 24/7, reachable from any phone through
 - Direct messages, groups and broadcast channels
 - Owner/admin/member roles, add/remove members, leave chats
 - Text messages, replies, edits, delete for me / for everyone
-- Emoji reactions, pinned messages, forwarding
-- Photos (auto-compressed), video, files, voice messages
+- **Any emoji and any sticker as a reaction**, with counters, highlighted own reactions and pop animations
+- Pinned messages, forwarding
+- Photos (auto-compressed), video, files, GIFs, voice messages, stickers
+- **One smart record button**: tap to switch voice ↔ video, hold to record, swipe up to lock, slide away to cancel
 - **Voice messages with a real Telegram-style waveform** (recorded from the microphone)
-- **Circular video messages** with a custom player and progress ring
+- **Circular video messages** that expand to a full-screen circle and unmute on tap; front/rear camera flip mid-recording
+- **Unified emoji / sticker / GIF picker**: 1100+ searchable emoji in 8 categories, sticker packs, GIF grid
+- **Web Push notifications** that arrive with the tab and browser closed (VAPID, no third-party service)
+- **TURN relay support** for calls that cannot connect peer-to-peer
 - **Custom audio player** with waveform seeking and 1× / 1.5× / 2× speed
 - **Custom video player** with play, seek, mute and fullscreen
 - **File previews** for text/code, images, audio, video, and download for everything else
-- Attachment sheet: photo/video, camera, any file, video message
+- Attachment sheet: photo/video, camera, any file, video message (same engine as the record button)
 - **Preview before sending**, captions, paste screenshots with Ctrl+V, drag & drop
 - **1:1 audio and video calls** with mute, camera, flip camera, speaker/earpiece and end controls
 - Call system messages in the chat (ended, declined, missed, cancelled, duration)
 - Typing indicators, online status, read receipts in DMs
-- Browser notifications with a proper permission prompt
+- Browser notifications with a proper permission prompt, plus full background Web Push
 - Mobile-first Telegram-style dark UI, inline SVG icons and smooth animations
 - All data stays on your phone: `data/nest.db` + `data/media/`
+- Media picker as a bottom sheet on phones and a floating popover on desktop
 
 ## Quick start on Termux
 
@@ -83,23 +89,34 @@ Alternative for servers: create an API key at <https://tuna.am> → profile → 
 echo 'PASTE_API_KEY' | tuna login --with-api-key
 ```
 
-### 3. Reserve a permanent subdomain
+### 3. Find your free subdomain
 
-Pick a name that is not taken, for example `nest-alex`:
+On the free plan Tuna assigns one permanent address to the account and it cannot be renamed.
+Read it with:
 
 ```bash
-tuna domain reserve nest-alex
+tuna domain list
 ```
+
+The output contains one name such as `calm-otter-4821`, which maps to
+`https://calm-otter-4821.ru.tuna.am` (some accounts get the plain `*.tuna.am` form).
+Custom names and own domains need a paid plan — see [Custom domain](#custom-domain-newvisualru-registered-at-beget).
 
 ### 4. Run the tunnel
 
 In a second tmux window, while `node server.js` runs in the first:
 
 ```bash
-tuna http 3000 --subdomain=nest-alex
+tuna http 3000
 ```
 
-Tuna prints a URL like `https://nest-alex.tuna.am`. Open it on any phone. The tunnel stays up until you stop it, and the address survives restarts.
+Tuna prints the public URL. Open it on any phone. The tunnel stays up until you stop it, and the address survives restarts because it belongs to the account, not to one process.
+
+If your plan or account does allow a chosen name, pass it explicitly:
+
+```bash
+tuna http 3000 --subdomain=your-name
+```
 
 ### 5. Run both 24/7
 
@@ -109,7 +126,7 @@ tmux new -s nest
 # window 0: node server.js
 
 # Ctrl-b c  (new tmux window)
-tuna http 3000 --subdomain=nest-alex
+tuna http 3000
 
 # Ctrl-b d  (detach both)
 # tmux attach -t nest   (later)
@@ -133,46 +150,54 @@ Pinggy is no longer the primary option because its free addresses are unreliable
 
 ## Custom domain `newvisual.ru` (registered at Beget)
 
-You have two realistic paths. **Tuna custom domain** is the simplest, but own-domain support is on Tuna's paid plans (the free plan includes a permanent `*.tuna.am` subdomain). Check the current plan page before starting.
+**Reality check first.** Tuna's free plan does not include own domains: `tuna domain reserve
+newvisual.ru` answers `402 Payment Required`, and both Tuna (Профи, 299 ₽/mo) and CloudPub
+(PRO, 399 ₽/mo) charge for it. The free option is to keep the assigned `*.tuna.am` address
+and point `newvisual.ru` at it from the DNS side, or to run your own VPS proxy.
 
-### Option A — Tuna custom domain
+### Option A — free: redirect the domain to the tunnel
 
-1. Make sure your Tuna plan supports custom domains.
-2. Reserve the domain in Tuna:
+1. Start the tunnel and note the address from `tuna domain list` (for example
+   `https://calm-otter-4821.ru.tuna.am`).
+2. In Beget: **Домены → newvisual.ru → DNS-записи**, add a redirect. Beget supports a URL
+   redirect per domain; if your panel does not, use your registrar's forwarding feature.
+3. Result: `newvisual.ru` opens the messenger, but the address bar keeps showing the Tuna
+   host. Zero cost, no certificate to manage.
 
-   ```bash
-   tuna domain reserve newvisual.ru
-   tuna domain get newvisual.ru
-   ```
+### Option B — paid: Tuna custom domain (apex)
 
-   `tuna domain get` prints the exact DNS records Tuna expects (TXT for validation and/or CNAME/A/AAAA for traffic).
-3. In Beget: **Домены → newvisual.ru → DNS-записи**. Add exactly the records Tuna printed.
-   - If Tuna gives a CNAME for the apex and Beget refuses CNAME at `@`, add the CNAME for `www` and use `www.newvisual.ru`, or use the A/AAAA records Tuna prints.
-   - Keep existing MX records if you use Beget mail.
-4. Wait for DNS (usually minutes, up to 24 hours), then revalidate:
+If you subscribe to a plan that includes own domains:
 
-   ```bash
-   tuna domain revalidate newvisual.ru
-   tuna domain get newvisual.ru
-   ```
+```bash
+tuna domain reserve newvisual.ru
+tuna domain get newvisual.ru     # prints the exact records Tuna expects
+```
 
-5. Start the tunnel on the domain:
+For an **apex-only** setup (`newvisual.ru`, no `www`) Tuna expects A records, never AAAA:
 
-   ```bash
-   tuna http 3000 --domain=newvisual.ru
-   ```
+| Type | Name | Value |
+|---|---|---|
+| A | `@` | `185.247.185.62` |
+| A | `@` | `31.130.149.54` |
+| TXT | `@` | the validation value from `tuna domain get` |
 
-6. Open `https://newvisual.ru`. Tuna issues the HTTPS certificate automatically.
+Keep the existing `v=spf1 redirect=beget.com` TXT record if you use Beget mail — it is a
+different TXT record and can live next to the validation one. Do not add AAAA records: Tuna
+does not support IPv6 for custom domains, and an AAAA record makes some resolvers prefer a
+dead path. Then:
 
-### Option B — free path: keep the Tuna subdomain
+```bash
+tuna domain revalidate newvisual.ru
+tuna http 3000 --domain=newvisual.ru
+```
 
-Leave DNS at Beget and use `https://nest-alex.tuna.am` as the public address. In Beget you can add a URL redirect from `newvisual.ru` to the Tuna address (domain settings → redirect), but the address bar will still show the Tuna host. This is the zero-cost option.
+Tuna issues and renews the HTTPS certificate. To also serve `www`, either reserve it
+separately with `--redirect-to=www.newvisual.ru` (308 gateway) or add a CNAME for `www` to
+the apex.
 
-### Option C — VPS reverse proxy
+### Option C — VPS reverse proxy (free if you already have a VPS)
 
-If you already have a VPS:
-
-1. Point `newvisual.ru` A/AAAA records at the VPS in Beget DNS.
+1. Point `newvisual.ru` A records at the VPS in Beget DNS.
 2. On the VPS install Caddy or nginx and proxy `https://newvisual.ru` to the tunnel.
 3. From Termux keep a reverse SSH tunnel to the VPS:
 
@@ -188,7 +213,8 @@ If you already have a VPS:
    }
    ```
 
-This avoids Tuna's paid plan but needs a VPS and a reliable SSH connection.
+This is the only free way to get your own domain in the address bar, and it needs a VPS
+plus a reliable SSH connection.
 
 ## First use
 
@@ -210,17 +236,43 @@ INVITE_CODE='some-long-secret' node server.js
 
 Then the **Invite code** field is required when creating an account. Existing accounts still log in normally.
 
+## The record button
+
+The right-hand button in the composer does everything in one gesture:
+
+| Gesture | Result |
+|---|---|
+| Tap | switches between voice and video (the icon and hint update) |
+| Press and hold | starts recording immediately in the selected mode, with a live waveform or camera preview and timer |
+| Swipe up while holding | locks hands-free; **Cancel** and **Send** stay on screen |
+| Slide left / swipe down | discards the recording without sending |
+| Tap the record button while locked | sends |
+| Flip button in the video preview | switches front/rear camera **without restarting the recorder** |
+
+Recording starts only after a ~130 ms hold, so a tap never flashes the camera or asks for
+microphone permission. Video notes are recorded from a canvas fed by the camera, which is
+why the camera can be swapped mid-clip: the `MediaRecorder` keeps recording the same
+stream. Max length is 5 minutes for voice and 60 seconds for a video note, and a short
+preview with caption/removal appears before anything is uploaded.
+
 ## Sending media
 
 - **Paperclip → Photo or video** opens the gallery/file picker.
 - **Paperclip → Camera** opens the phone camera and sends the photo.
 - **Paperclip → File** sends any file up to 25 MB.
-- **Camera button** in the composer records a circular video message in the app.
-- **Microphone button** records a voice message with a live waveform.
+- **Smiley button** opens the unified picker: emoji (8 categories + keyword search),
+  stickers (packs, plus your own uploaded packs) and GIFs (searchable grid).
 - **Ctrl+V** pastes a screenshot from the clipboard as an attachment.
 - Drag files onto the window on desktop.
 - Every attachment opens a preview first: remove items, add a caption, or cancel before sending.
 - Tap an image to open it fullscreen. Tap a text file to preview its contents. All files have a download button.
+
+### Reactions
+
+Open a message's menu and tap ☺ to add a reaction. Counters appear under the bubble, your
+own reactions are highlighted, and tapping a chip toggles it with a small pop animation.
+The **+** button at the end of the quick row opens the full picker in reaction mode, so
+*any* emoji or *any* sticker from your packs can be a reaction — not just the presets.
 
 ## Limits
 
@@ -229,6 +281,7 @@ Then the **Invite code** field is required when creating an account. Existing ac
 | Text message | 4000 characters |
 | Photo / video / voice / video message | 10 MB each |
 | Other files | 25 MB each |
+| Sticker upload | 5 MB |
 | Voice recording | 5 minutes |
 | Video message | 60 seconds |
 | Photo resize | longest side 1600 px, JPEG |
@@ -241,14 +294,58 @@ Photos are compressed in the browser before upload. Videos are uploaded as-is.
 |---|---|---|
 | `PORT` | `3000` | HTTP port |
 | `HOST` | `0.0.0.0` | Bind address |
-| `DATA_DIR` | `./data` | Database and media folder |
+| `DATA_DIR` | `./data` | Database, media, VAPID keys and GIF cache |
 | `INVITE_CODE` | empty | If set, required for new registrations |
+| `PUBLIC_URL` | auto | Canonical public origin, e.g. `https://calm-otter-4821.ru.tuna.am` |
+| `ALLOWED_ORIGINS` | empty | Comma-separated extra origins allowed for CORS and the socket |
+| `VAPID_SUBJECT` | `mailto:admin@example.com` | Contact address sent with push messages |
+| `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` | generated | Fixed VAPID keys instead of `data/vapid.json` |
+| `TURN_URLS` | empty | Comma-separated `turn:` URLs |
+| `TURN_SECRET` | empty | coturn `static-auth-secret`, enables time-limited credentials |
+| `TURN_USERNAME` / `TURN_CREDENTIAL` | empty | Static TURN login if you have no shared secret |
 
 Example:
 
 ```bash
-PORT=3000 INVITE_CODE='friends-2026' DATA_DIR="$HOME/nest-data" node server.js
+PORT=3000 \
+INVITE_CODE='friends-2026' \
+DATA_DIR="$HOME/nest-data" \
+PUBLIC_URL='https://calm-otter-4821.ru.tuna.am' \
+node server.js
 ```
+
+### Web Push
+
+Push works out of the box: on first start the server writes `data/vapid.json` with a VAPID
+key pair and advertises the public key at `/api/config`. The browser subscribes through
+`/sw.js`, the subscription is stored in `push_subscriptions`, and new messages are pushed to
+anyone who has no live socket. Nothing leaves your phone except the encrypted push payload
+sent to the browser vendor's push service.
+
+- Keep `data/vapid.json` in your backups. Replacing it invalidates subscriptions; clients
+  detect the key change on next open and re-subscribe automatically.
+- If you change the public URL (new tunnel, own domain), open the app once on that origin
+  and enable notifications again: push subscriptions are bound to the origin.
+- iOS Safari only delivers Web Push to a site added to the Home Screen (16.4+).
+- `POST /api/push/test` (authenticated) sends a test notification to the caller.
+
+### TURN for calls
+
+Calls try STUN first and fall back to TURN when both sides are behind strict carrier NAT.
+Two ways to provide it:
+
+```bash
+# static credentials
+TURN_URLS='turn:turn.example.org:3478?transport=udp,turn:turn.example.org:3478?transport=tcp' \
+TURN_USERNAME=nest TURN_CREDENTIAL='secret' node server.js
+
+# coturn shared secret (credentials are derived per user and expire in 12 h)
+TURN_URLS='turn:turn.example.org:3478?transport=udp' TURN_SECRET='coturn-static-auth-secret' node server.js
+```
+
+Free relays such as Metered's OpenRelay work too — put their URLs and credentials in the same
+variables. `/api/turn` returns the `iceServers` array the browser should use, so no
+credentials are ever hard-coded in the client.
 
 The database is migrated automatically on start (adds the `media.waveform` and `sessions.remember` columns), so an existing `data/` folder keeps working after `git pull`.
 
@@ -274,18 +371,24 @@ npm install --omit=dev
 - Passwords are hashed with scrypt and a random salt; session tokens are random 256-bit values.
 - Sessions live in an HttpOnly `SameSite=Lax` cookie and a Bearer token. **Remember me** uses `localStorage` + a 90-day cookie; without it the token is kept in `sessionStorage` and the cookie expires when the browser closes.
 - Media files require a valid session **and** membership in a chat that contains the file.
-- CSP, `no-referrer`, `nosniff` and `SAMEORIGIN` headers are enabled.
+- CSP, `no-referrer`, `nosniff` and `SAMEORIGIN` headers are enabled. `img-src`/`media-src` stay `'self'`, so even the GIF picker is served through this server rather than a third-party CDN.
+- Socket upgrades are origin-checked when `ALLOWED_ORIGINS` is set, which stops another site from opening your socket through a tunnel.
+- Push payloads are encrypted end-to-end between this server and the browser's push service. Message text never goes to Tenor, Google or any other third party.
+- Rate limits apply to login and message sends; media requires chat membership.
 - Always use the HTTPS tunnel URL. Plain HTTP on the LAN will not get microphone/camera access and exposes traffic.
 - If you share the URL publicly, set `INVITE_CODE`.
-- This is a friends-and-family messenger, not a hardened public platform. There is no push notification service, no end-to-end encryption, and no TURN relay.
+- This is a friends-and-family messenger, not a hardened public platform. There is no end-to-end encryption between users.
 
 ## Known limitations
 
-- **Notifications while the tab is closed.** Browsers do not keep WebSockets alive forever. Notifications work while the page is open in the background; for reliable background delivery you would need Web Push (not included).
-- **Calls need a workable network path.** 1:1 audio/video calls use WebRTC with public STUN servers. If both sides are behind strict carrier NAT, the call may not connect without a TURN relay. Chat, media and groups are unaffected.
-- **Earpiece/speaker switching is best-effort.** Android browsers expose only part of the audio-output API. Nest tries `setSinkId`; if the browser does not support it, use the phone's volume/output controls.
-- **Tuna free plan** includes a permanent `*.tuna.am` subdomain but not custom domains.
+- **Push needs permission and HTTPS.** Background delivery works with the tab and browser closed on Chrome/Edge/Firefox for Android and desktop. iOS Safari requires the site to be added to the Home Screen (16.4+); older iOS only notifies while the tab is open.
+- **Push subscriptions are per origin.** Changing from the Tuna address to your own domain means re-enabling notifications once on the new origin.
+- **Calls still need a usable network path.** With `TURN_URLS` configured, relayed calls work behind strict carrier NAT. Without TURN, two symmetric-NAT peers may fail; chat, media and groups are unaffected.
+- **Earpiece/speaker switching is best-effort.** The control is hidden when `setSinkId` is missing (notably iOS). On Android, Chrome honours it; other browsers may ignore the request, in which case the phone's own output routing applies.
+- **Video note camera flip** is offered on mobile only. On some browsers (Firefox) swapping tracks on a live `MediaRecorder` stops it, which is why the recorder consumes a canvas instead.
+- **Tuna free plan** includes one permanent auto-assigned `*.tuna.am` subdomain, not custom domains and not a chosen name.
 - **Channels are broadcast-only**: owner/admin can post, members read.
+- **GIF catalog is curated** (20 animated clips). Adding more means editing `GIF_CATALOG` in `server.js`; there is no Tenor API key and no user-supplied GIF search.
 
 ## Troubleshooting
 
@@ -305,9 +408,27 @@ pkill -f "node server.js"
 
 **Images show a broken icon** — cookies are blocked or the session expired. Log out and log in again.
 
-**Tunnel returns 530 / stops responding** — the Termux process was frozen or the tunnel died. Re-run `tuna http 3000 --subdomain=...`, keep `termux-wake-lock`, disable battery optimization.
+**Tunnel returns 530 / stops responding** — the Termux process was frozen or the tunnel died. Re-run `tuna http 3000`, keep `termux-wake-lock`, disable battery optimization.
 
-**Call says "User is offline"** — both people must be online and the chat must be a direct message.
+**`tuna domain reserve` returns 402** — own domains are a paid feature. Use the free
+`*.tuna.am` address, or see [Custom domain](#custom-domain-newvisualru-registered-at-beget)
+for the redirect and VPS options.
+
+**No push notifications** — check `GET /healthz` (`"push": true`), confirm the site is on
+HTTPS, allow notifications in the browser, then open profile → notifications again. On iOS
+add the site to the Home Screen first. `POST /api/push/test` reports how many devices
+accepted the message.
+
+**Calls connect but have no audio** — a firewall may be blocking UDP. Set `TURN_URLS` with
+`?transport=tcp` as one of the URLs so calls can fall back to TCP 443.
+
+**The speaker button is missing in a call** — the browser cannot switch audio outputs
+(`setSinkId` unsupported, common on iOS). Use the phone's own output control.
+
+**Call says "User is offline"** — the other person has no live tab **and** no push
+subscription to wake. Calls ring on a closed browser through Web Push; if they never enabled
+notifications, open the app once and tap the notification banner. Calls only exist in direct
+chats.
 
 **No sound for notifications** — tap the page once after opening it, allow notifications, and check the phone's media volume. Browsers suspend audio until the first user gesture.
 
@@ -317,8 +438,13 @@ pkill -f "node server.js"
 server.js                 Express + Socket.IO + node:sqlite backend
 public/index.html         UI shell, styles and inline SVG icon sprite
 public/app.js             frontend logic (chats, media, players, calls)
-public/sw.js              service worker for notification clicks
+public/sw.js              service worker: Web Push, notification clicks, offline shell
+public/emoji-index.json   CLDR keyword index for emoji search (1138 emoji)
 public/manifest.webmanifest
-public/icon.svg
+public/icon.svg, icon-192.png, icon-512.png
 data/                     created on first run (ignored by git)
+  nest.db                 SQLite database
+  media/                  uploaded photos, video, voice, files, stickers
+  gifs/                   cached GIF thumbnails
+  vapid.json              Web Push key pair (back this up)
 ```

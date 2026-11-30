@@ -28,6 +28,50 @@ const MAX_MEDIA = 10 * 1024 * 1024;
 const INVITE_CODE = String(process.env.INVITE_CODE || '').trim();
 const COOKIE_NAME = 'nest_session';
 const SESSION_TTL = 90 * 24 * 60 * 60 * 1000;
+const PUBLIC_URL = String(process.env.PUBLIC_URL || '').replace(/\/+$/, '');
+const EXTRA_ORIGINS = String(process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+const TURN_URLS = String(process.env.TURN_URLS || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+const TURN_SECRET = String(process.env.TURN_SECRET || '').trim();
+const TURN_USER = String(process.env.TURN_USERNAME || '').trim();
+const TURN_PASS = String(process.env.TURN_CREDENTIAL || '').trim();
+const TURN_TTL = 12 * 60 * 60;
+
+/* Web Push (VAPID). Generated once and persisted so restarts keep subscriptions valid.
+   DATA_DIR is created first: on a fresh install the key write would otherwise fail and
+   every restart would mint new keys, silently invalidating all push subscriptions. */
+fs.mkdirSync(DATA_DIR, { recursive: true });
+const VAPID_FILE = path.join(DATA_DIR, 'vapid.json');
+let webpush = null;
+let vapidPublicKey = '';
+try {
+  webpush = require('web-push');
+  let keys = null;
+  if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY) {
+    keys = { publicKey: process.env.VAPID_PUBLIC_KEY.trim(), privateKey: process.env.VAPID_PRIVATE_KEY.trim() };
+  } else if (fs.existsSync(VAPID_FILE)) {
+    try { keys = JSON.parse(fs.readFileSync(VAPID_FILE, 'utf8')); } catch (err) { keys = null; }
+  }
+  if (!keys || !keys.publicKey || !keys.privateKey) {
+    keys = webpush.generateVAPIDKeys();
+    fs.writeFileSync(VAPID_FILE, JSON.stringify(keys), { mode: 0o600 });
+  }
+  vapidPublicKey = keys.publicKey;
+  webpush.setVapidDetails(
+    process.env.VAPID_SUBJECT || 'mailto:admin@example.com',
+    keys.publicKey,
+    keys.privateKey
+  );
+  console.log('[push] ready');
+} catch (err) {
+  console.warn('[push] disabled:', err.message);
+  webpush = null;
+}
 
 fs.mkdirSync(MEDIA_DIR, { recursive: true });
 
@@ -142,16 +186,65 @@ CREATE TABLE IF NOT EXISTS calls (
   ended_at   INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_calls_active ON calls(status);
+
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  endpoint   TEXT NOT NULL UNIQUE,
+  p256dh     TEXT NOT NULL,
+  auth       TEXT NOT NULL,
+  user_agent TEXT,
+  created_at INTEGER NOT NULL,
+  last_used  INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS sticker_packs (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  owner_id   INTEGER REFERENCES users(id) ON DELETE CASCADE,
+  name       TEXT NOT NULL,
+  icon       TEXT NOT NULL,
+  builtin    INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS stickers (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  pack_id    INTEGER NOT NULL REFERENCES sticker_packs(id) ON DELETE CASCADE,
+  emoji      TEXT NOT NULL,
+  media_id   TEXT REFERENCES media(id) ON DELETE SET NULL,
+  created_at INTEGER NOT NULL
+);
 `);
 
 /* migrations for databases created by older Nest versions */
 try { db.exec('ALTER TABLE media ADD COLUMN waveform TEXT'); } catch (err) { /* already present */ }
 try { db.exec('ALTER TABLE sessions ADD COLUMN remember INTEGER NOT NULL DEFAULT 1'); } catch (err) { /* already present */ }
 
+
+
 /* ------------------------------------------------------------------ */
 /* helpers                                                             */
 /* ------------------------------------------------------------------ */
 const now = () => Date.now();
+
+/* A starter sticker pack so the picker is never empty; image stickers are added per user. */
+function ensureStarterPack() {
+  try {
+    const existing = db.prepare('SELECT id FROM sticker_packs WHERE builtin = 1').get();
+    if (existing) return;
+    const info = db
+      .prepare("INSERT INTO sticker_packs(owner_id,name,icon,builtin,created_at) VALUES(NULL,'Nest Basics','🙂',1,?)")
+      .run(now());
+    const packId = Number(info.lastInsertRowid);
+    const faces = ['🙂', '😄', '😎', '🤔', '😴', '😭', '🤯', '🥳', '👍', '🙏', '🔥', '💯'];
+    for (const f of faces) {
+      db.prepare('INSERT INTO stickers(pack_id,emoji,media_id,created_at) VALUES(?,?,NULL,?)').run(packId, f, now());
+    }
+  } catch (err) {
+    console.warn('[stickers]', err.message);
+  }
+}
+ensureStarterPack();
 const USERNAME_RE = /^[a-z0-9_]{3,24}$/;
 
 function cleanText(value, max) {
@@ -305,6 +398,120 @@ function setOnline(userId, socketId, on) {
   if (on) set.add(socketId);
   else set.delete(socketId);
   if (!set.size) online.delete(userId);
+}
+
+/* ------------------------------------------------------------------ */
+/* Web Push                                                            */
+/* ------------------------------------------------------------------ */
+function pushSubscriptionsFor(userId) {
+  return db.prepare('SELECT * FROM push_subscriptions WHERE user_id = ?').all(userId);
+}
+
+function savePushSubscription(userId, sub, userAgent) {
+  const endpoint = String((sub && sub.endpoint) || '').trim();
+  const keys = (sub && sub.keys) || {};
+  if (!/^https:\/\//.test(endpoint) || !keys.p256dh || !keys.auth) return null;
+  db.prepare(
+    `INSERT INTO push_subscriptions(user_id,endpoint,p256dh,auth,user_agent,created_at,last_used)
+     VALUES(?,?,?,?,?,?,?)
+     ON CONFLICT(endpoint) DO UPDATE SET
+       user_id = excluded.user_id,
+       p256dh  = excluded.p256dh,
+       auth    = excluded.auth,
+       user_agent = excluded.user_agent`
+  ).run(userId, endpoint, String(keys.p256dh), String(keys.auth), cleanText(userAgent, 200) || null, now(), null);
+  /* Keep the newest few devices per user so a reinstall or a dozen stale browsers cannot
+     grow the table without bound, and drop entries that have been silent for 90 days. */
+  const cutoff = now() - 90 * 24 * 60 * 60 * 1000;
+  db.prepare(
+    `DELETE FROM push_subscriptions
+      WHERE user_id = ? AND COALESCE(last_used, created_at) < ?`
+  ).run(userId, cutoff);
+  db.prepare(
+    `DELETE FROM push_subscriptions
+      WHERE user_id = ? AND id NOT IN (
+        SELECT id FROM push_subscriptions WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 8
+      )`
+  ).run(userId, userId);
+  return db.prepare('SELECT * FROM push_subscriptions WHERE endpoint = ?').get(endpoint);
+}
+
+function deletePushSubscription(endpoint) {
+  if (!endpoint) return;
+  db.prepare('DELETE FROM push_subscriptions WHERE endpoint = ?').run(String(endpoint));
+}
+
+function pushBodyFor(message, chat) {
+  const type = message.type;
+  let preview = '';
+  if (type === 'image') preview = '\u{1F4F7} Photo';
+  else if (type === 'video') preview = '\u{1F3AC} Video';
+  else if (type === 'video_note') preview = '\u{1F4F9} Video message';
+  else if (type === 'voice') preview = '\u{1F3A4} Voice message';
+  else if (type === 'audio') preview = '\u{1F3B5} Audio';
+  else if (type === 'file') preview = '\u{1F4C4} ' + ((message.media && message.media.name) || 'File');
+  else if (type === 'sticker') preview = '\u{1F642} Sticker';
+  else preview = String(message.text || '').slice(0, 140);
+  const isGroup = chat && chat.type !== 'dm';
+  const senderName = message.sender ? message.sender.displayName : 'Nest';
+  return {
+    title: isGroup ? (chat.title || 'Nest') : senderName,
+    body: isGroup ? senderName + ': ' + preview : preview || 'New message',
+  };
+}
+
+async function sendPushToUser(userId, payload) {
+  if (!webpush) return 0;
+  const subs = pushSubscriptionsFor(userId);
+  if (!subs.length) return 0;
+  const json = JSON.stringify(payload);
+  let delivered = 0;
+  await Promise.all(
+    subs.map(async (row) => {
+      try {
+        await webpush.sendNotification(
+          { endpoint: row.endpoint, keys: { p256dh: row.p256dh, auth: row.auth } },
+          json,
+          { TTL: 600, urgency: payload.urgency || 'normal' }
+        );
+        db.prepare('UPDATE push_subscriptions SET last_used = ? WHERE id = ?').run(now(), row.id);
+        delivered += 1;
+      } catch (err) {
+        const code = err && (err.statusCode || err.status);
+        if (code === 404 || code === 410 || code === 403) {
+          deletePushSubscription(row.endpoint);
+        } else {
+          console.warn('[push] delivery failed', code || err.message);
+        }
+      }
+    })
+  );
+  return delivered;
+}
+
+/* Push only reaches users who are not currently connected through a live socket. */
+function pushNewMessage(chatId, message) {
+  if (!webpush || !message || message.type === 'system') return;
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
+  if (!chat) return;
+  const { title, body } = pushBodyFor(message, chat);
+  const payload = {
+    title,
+    body,
+    tag: 'nest-chat-' + chatId,
+    chatId,
+    messageId: message.id,
+    icon: '/icon-192.png',
+    badge: '/icon-192.png',
+    renotify: true,
+  };
+  for (const member of chatMembers(chatId)) {
+    if (message.sender && member.id === message.sender.id) continue;
+    if (isOnline(member.id)) continue;
+    const mem = membership(chatId, member.id);
+    if (mem && message.seq <= (mem.last_read_seq || 0)) continue;
+    sendPushToUser(member.id, payload).catch((err) => console.warn('[push]', err.message));
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -471,7 +678,7 @@ function createMessage(opts) {
   if (!mem) throw httpError(403, 'Not a member of this chat');
   if (!canPost(chat, mem)) throw httpError(403, 'Only admins can post here');
 
-  const type = ['text', 'image', 'video', 'video_note', 'voice', 'audio', 'file'].includes(opts.type)
+  const type = ['text', 'image', 'video', 'video_note', 'voice', 'audio', 'file', 'sticker'].includes(opts.type)
     ? opts.type
     : 'text';
   const text = cleanText(opts.text, MAX_TEXT);
@@ -538,6 +745,7 @@ function createMessage(opts) {
       io.to('chat:' + chatId).emit('delivered', { chatId, userId: m.id, seq });
     }
   }
+  pushNewMessage(chatId, message);
   return { message, seq };
 }
 
@@ -583,14 +791,51 @@ const app = express();
 app.set('trust proxy', 1);
 app.disable('x-powered-by');
 
+/* Tunnels terminate TLS and forward the public host; rebuild the origin from it so
+   cookies, CSP and CORS stay correct no matter which tunnel domain is in use. */
+function requestOrigin(req) {
+  if (PUBLIC_URL) return PUBLIC_URL;
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  if (!host) return '';
+  return proto + '://' + host;
+}
+
+function originAllowed(req) {
+  if (!EXTRA_ORIGINS.length) return true;
+  const origin = requestOrigin(req);
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  return (
+    EXTRA_ORIGINS.includes(origin) ||
+    EXTRA_ORIGINS.includes(host) ||
+    EXTRA_ORIGINS.includes('*')
+  );
+}
+
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin && (originAllowed(req) || EXTRA_ORIGINS.includes('*'))) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Requested-With');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+  }
+  if (req.method === 'OPTIONS') return res.status(204).end();
+  next();
+});
+
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  const origin = requestOrigin(req);
+  const wsOrigin = origin ? origin.replace(/^http/, 'ws') : '';
   res.setHeader(
     'Content-Security-Policy',
     "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; " +
-      "style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ws: wss:; " +
+      "style-src 'self' 'unsafe-inline'; script-src 'self'; " +
+      "connect-src 'self' ws: wss: " + (origin ? origin + ' ' + wsOrigin : '') + '; ' +
       "object-src 'none'; base-uri 'none'; frame-ancestors 'self'"
   );
   if (req.path.startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
@@ -598,7 +843,96 @@ app.use((req, res, next) => {
 });
 
 app.get('/healthz', (_req, res) => {
-  res.json({ ok: true, uptime: Math.round(process.uptime()), users: db.prepare('SELECT COUNT(*) AS c FROM users').get().c });
+  res.json({
+    ok: true,
+    uptime: Math.round(process.uptime()),
+    users: db.prepare('SELECT COUNT(*) AS c FROM users').get().c,
+    push: !!webpush,
+    turn: !!TURN_URLS.length,
+  });
+});
+
+/* Public runtime config: never exposes secrets, only what the browser needs. */
+app.get('/api/config', (_req, res) => {
+  res.json({
+    push: !!webpush,
+    vapidPublicKey,
+    turn: !!TURN_URLS.length,
+    maxMedia: MAX_MEDIA,
+    maxFile: MAX_FILE,
+    /* The GIF picker talks only to this origin: the backend proxies and caches Tenor
+       thumbnails, so the client never needs an external host in img-src/connect-src. */
+    gifs: true,
+  });
+});
+
+/* ---- GIF picker catalog ------------------------------------------------------------
+   A curated hotlink list is proxied through this server. Benefits over hotlinking from
+   the browser: the page CSP stays `img-src 'self'`, the phone fetches each thumbnail once
+   (disk cache below), and the chat itself stores its own copy when a GIF is sent. */
+const GIF_CATALOG = [
+  { id: 'hello', tags: 'hello hi wave hey', url: 'https://media.tenor.com/EhvJ4_y_C-sAAAAM/hello-hi.gif' },
+  { id: 'thumbs', tags: 'thumbs up ok nice good like', url: 'https://media.tenor.com/sfm6jC4FqX8AAAAM/thumbs-up-like.gif' },
+  { id: 'laugh', tags: 'laugh lol haha funny', url: 'https://media.tenor.com/rL4hulhuEIYAAAAM/funny-laughing.gif' },
+  { id: 'party', tags: 'party celebrate yay hooray', url: 'https://media.tenor.com/EchjwzxeTxIAAAAM/party-cat.gif' },
+  { id: 'no', tags: 'no nope stop', url: 'https://media.tenor.com/q8fk2YxZqhQAAAAM/nope-no.gif' },
+  { id: 'yes', tags: 'yes sure ok agreed', url: 'https://media.tenor.com/ZR6rGhrbKGMAAAAM/no-actually-yes-red.gif' },
+  { id: 'love', tags: 'love heart hearts', url: 'https://media.tenor.com/8lTNroMNfQcAAAAM/heart-heartbeat-sparkles-hearts-throbbing-romantic-love-beautiful-red-heart.gif' },
+  { id: 'sad', tags: 'sad cry crying tears', url: 'https://media.tenor.com/0EiWetuFrLIAAAAM/sad-and-crying.gif' },
+  { id: 'dance', tags: 'dance dancing happy', url: 'https://media.tenor.com/yzBV3-2bMyUAAAAM/dancing-happy-dance.gif' },
+  { id: 'wow', tags: 'wow omg surprise shock', url: 'https://media.tenor.com/CNI1fSM1XSoAAAAM/shocked-surprised.gif' },
+  { id: 'thanks', tags: 'thank thanks please', url: 'https://media.tenor.com/_4a_txHQfkQAAAAM/thank-you-thanks.gif' },
+  { id: 'sleep', tags: 'sleep tired night zzz', url: 'https://media.tenor.com/eH2WxSyjJXUAAAAM/sleep-tired.gif' },
+  { id: 'cat', tags: 'cat cute kitten', url: 'https://media.tenor.com/PQJeTeX547oAAAAM/cute-cat-tiny-cat.gif' },
+  { id: 'dog', tags: 'dog puppy happy', url: 'https://media.tenor.com/f-paU3H3PAMAAAAM/dog-happy.gif' },
+  { id: 'clap', tags: 'clap applause bravo', url: 'https://media.tenor.com/ldtenI69xG8AAAAM/bravo-clapping.gif' },
+  { id: 'facepalm', tags: 'facepalm fail oops', url: 'https://media.tenor.com/ZFc20z8DItkAAAAM/facepalm-really.gif' },
+  { id: 'coffee', tags: 'coffee morning sleepy', url: 'https://media.tenor.com/yvPktveG_7MAAAAM/sleepy-cat-morning-coffee.gif' },
+  { id: 'fire', tags: 'fire burn cool wow', url: 'https://media.tenor.com/-B7Hy36aJwcAAAAM/fire-elmo-whahahah.gif' },
+  { id: 'unicorn', tags: 'rainbow unicorn magic', url: 'https://media.tenor.com/nmVn3OvAevUAAAAM/unicorn-magic-horse.gif' },
+  { id: 'shrug', tags: 'shrug whatever idk', url: 'https://media.tenor.com/Zc-ZTPzlEHoAAAAM/i-don%27t-know-idk.gif' },
+];
+const GIF_DIR = path.join(DATA_DIR, 'gifs');
+const GIF_TTL = 30 * 24 * 60 * 60 * 1000;
+fs.mkdirSync(GIF_DIR, { recursive: true });
+const gifCache = new Map();
+
+app.get('/api/gifs', requireAuth, (_req, res) => {
+  res.json({
+    gifs: GIF_CATALOG.map((g) => ({ id: g.id, tags: g.tags, thumb: '/api/gifs/' + g.id })),
+  });
+});
+
+app.get('/api/gifs/:id', requireAuth, async (req, res) => {
+  const entry = GIF_CATALOG.find((g) => g.id === req.params.id);
+  if (!entry) return res.status(404).send('Not found');
+  const file = path.join(GIF_DIR, entry.id + '.gif');
+  try {
+    const stat = fs.statSync(file);
+    if (Date.now() - stat.mtimeMs < GIF_TTL) {
+      res.setHeader('Content-Type', 'image/gif');
+      res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+      return fs.createReadStream(file).pipe(res);
+    }
+  } catch (err) { /* not cached yet */ }
+  if (gifCache.has(entry.id)) return res.redirect(302, gifCache.get(entry.id));
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+  try {
+    const upstream = await fetch(entry.url, { signal: controller.signal, headers: { 'User-Agent': 'Nest/3' } });
+    if (!upstream.ok) throw new Error('upstream ' + upstream.status);
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    if (buf.length > 8 * 1024 * 1024) throw new Error('too large');
+    fs.writeFileSync(file, buf);
+    res.setHeader('Content-Type', upstream.headers.get('content-type') || 'image/gif');
+    res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+    return res.send(buf);
+  } catch (err) {
+    return res.status(502).send('GIF unavailable');
+  } finally {
+    clearTimeout(timer);
+  }
 });
 
 function requireAuth(req, res, next) {
@@ -656,7 +990,7 @@ app.post(
       if (!Buffer.isBuffer(buf) || !buf.length) return res.status(400).json({ error: 'Empty upload' });
 
       let kind = String(req.query.kind || 'file');
-      if (!['image', 'video', 'video_note', 'voice', 'audio', 'file'].includes(kind)) kind = 'file';
+      if (!['image', 'video', 'video_note', 'voice', 'audio', 'file', 'sticker'].includes(kind)) kind = 'file';
       const mime = String(req.headers['content-type'] || 'application/octet-stream').split(';')[0].trim();
       const name = cleanText(req.query.name, 120).replace(/[\/\\]/g, '_') || 'file';
       const duration = Math.max(0, Math.min(3600, Number(req.query.duration) || 0));
@@ -679,6 +1013,9 @@ app.post(
       }
       if ((kind === 'voice' || kind === 'audio') && !/^audio\//.test(mime)) {
         return res.status(415).json({ error: 'Unsupported audio type' });
+      }
+      if (kind === 'sticker' && !/^(image|video)\//.test(mime)) {
+        return res.status(415).json({ error: 'Unsupported sticker type' });
       }
       const limit = kind === 'file' ? MAX_FILE : MAX_MEDIA;
       if (buf.length > limit) return res.status(413).json({ error: 'File too large' });
@@ -710,6 +1047,33 @@ app.post(
 );
 
 app.use(express.json({ limit: '2mb' }));
+
+/* Standalone sticker upload: stickers belong to a personal pack, not to a chat, so they
+   cannot go through /api/chats/:id/upload. */
+app.post(
+  '/api/stickers/upload',
+  requireAuth,
+  express.raw({ type: () => true, limit: '6mb' }),
+  (req, res) => {
+    try {
+      const buf = req.body;
+      if (!Buffer.isBuffer(buf) || !buf.length) return res.status(400).json({ error: 'Empty upload' });
+      const mime = String(req.headers['content-type'] || 'application/octet-stream').split(';')[0].trim();
+      if (!/^(image|video)\//.test(mime)) return res.status(415).json({ error: 'Stickers must be image or video' });
+      if (buf.length > 5 * 1024 * 1024) return res.status(413).json({ error: 'Sticker too large (max 5 MB)' });
+      const name = cleanText(req.query.name, 120).replace(/[\/\\]/g, '_') || 'sticker';
+      const id = crypto.randomBytes(16).toString('hex');
+      fs.writeFileSync(path.join(MEDIA_DIR, id), buf);
+      db.prepare(
+        'INSERT INTO media(id,owner_id,kind,mime,size,name,created_at) VALUES(?,?,?,?,?,?,?)'
+      ).run(id, req.user.id, 'sticker', mime, buf.length, name, now());
+      res.json({ media: { id, kind: 'sticker', mime, size: buf.length, name } });
+    } catch (err) {
+      console.error('[sticker upload]', err);
+      res.status(500).json({ error: 'Upload failed' });
+    }
+  }
+);
 
 /* ---------------- auth ---------------- */
 const attempts = new Map();
@@ -798,6 +1162,51 @@ app.post('/api/logout', requireAuth, (req, res) => {
 
 app.get('/api/me', requireAuth, (req, res) => {
   res.json({ user: publicUser(req.user) });
+});
+
+/* ---------------- Web Push ---------------- */
+app.post('/api/push/subscribe', requireAuth, (req, res) => {
+  if (!webpush) return res.status(503).json({ error: 'Push is not configured' });
+  const row = savePushSubscription(req.user.id, req.body && req.body.subscription, req.headers['user-agent']);
+  if (!row) return res.status(400).json({ error: 'Invalid subscription' });
+  res.json({ ok: true });
+});
+
+app.post('/api/push/unsubscribe', requireAuth, (req, res) => {
+  const endpoint = req.body && req.body.endpoint;
+  if (endpoint) {
+    db.prepare('DELETE FROM push_subscriptions WHERE endpoint = ? AND user_id = ?').run(String(endpoint), req.user.id);
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/push/test', requireAuth, (req, res) => {
+  if (!webpush) return res.status(503).json({ error: 'Push is not configured' });
+  sendPushToUser(req.user.id, {
+    title: 'Nest',
+    body: 'Push notifications are working on this device.',
+    tag: 'nest-test',
+    icon: '/icon-192.png',
+    chatId: 0,
+  })
+    .then((n) => res.json({ ok: true, delivered: n }))
+    .catch((err) => res.status(500).json({ error: err.message }));
+});
+
+/* Short-lived TURN credentials, generated with the coturn REST API secret. */
+app.get('/api/turn', requireAuth, (req, res) => {
+  if (!TURN_URLS.length) return res.json({ iceServers: [] });
+  const servers = [{ urls: TURN_URLS }];
+  if (TURN_SECRET) {
+    const username = Math.floor(now() / 1000) + TURN_TTL + ':' + req.user.id;
+    const credential = crypto.createHmac('sha1', TURN_SECRET).update(username).digest('base64');
+    servers[0].username = username;
+    servers[0].credential = credential;
+  } else if (TURN_USER && TURN_PASS) {
+    servers[0].username = TURN_USER;
+    servers[0].credential = TURN_PASS;
+  }
+  res.json({ iceServers: servers, ttl: TURN_TTL });
 });
 
 app.patch('/api/me', requireAuth, (req, res) => {
@@ -1136,7 +1545,11 @@ app.post('/api/messages/:id/react', requireAuth, (req, res) => {
   const msg = db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
   if (!msg || msg.deleted_at) return res.status(404).json({ error: 'Message not found' });
   if (!membership(msg.chat_id, req.user.id)) return res.status(403).json({ error: 'Not a member' });
-  const emoji = cleanText(req.body.emoji, 8);
+
+  /* Reactions accept any emoji, or a sticker reference ("sticker:<id>") plus optional custom
+     image URL, so the same table powers both. Length is capped to keep rows small. */
+  const raw = typeof (req.body && req.body.emoji) === 'string' ? req.body.emoji : '';
+  const emoji = raw.trim().slice(0, 64);
   if (!emoji) return res.status(400).json({ error: 'Emoji required' });
   const exists = db
     .prepare('SELECT 1 FROM reactions WHERE message_id = ? AND user_id = ? AND emoji = ?')
@@ -1144,6 +1557,7 @@ app.post('/api/messages/:id/react', requireAuth, (req, res) => {
   if (exists) {
     db.prepare('DELETE FROM reactions WHERE message_id = ? AND user_id = ? AND emoji = ?').run(id, req.user.id, emoji);
   } else {
+    /* one reaction per emoji per user, but allow several different emojis (Telegram behaviour) */
     db.prepare('INSERT INTO reactions(message_id,user_id,emoji,created_at) VALUES(?,?,?,?)').run(id, req.user.id, emoji, now());
   }
   const updated = serializeMessage(db.prepare('SELECT * FROM messages WHERE id = ?').get(id));
@@ -1198,6 +1612,98 @@ app.post('/api/messages/:id/forward', requireAuth, (req, res) => {
 });
 
 /* ------------------------------------------------------------------ */
+/* ---------------- stickers ---------------- */
+function serializePack(row) {
+  if (!row) return null;
+  const stickers = db
+    .prepare(
+      `SELECT s.id, s.emoji, s.media_id, m.mime, m.size
+       FROM stickers s LEFT JOIN media m ON m.id = s.media_id
+       WHERE s.pack_id = ? ORDER BY s.id ASC`
+    )
+    .all(row.id)
+    .map((s) => ({
+      id: s.id,
+      emoji: s.emoji,
+      mediaId: s.media_id,
+      mime: s.mime || '',
+      url: s.media_id ? '/media/' + s.media_id : null,
+    }));
+  return {
+    id: row.id,
+    name: row.name,
+    icon: row.icon,
+    builtin: !!row.builtin,
+    ownerId: row.owner_id,
+    stickers,
+  };
+}
+
+app.get('/api/stickers', requireAuth, (req, res) => {
+  const packs = db
+    .prepare('SELECT * FROM sticker_packs WHERE builtin = 1 OR owner_id = ? ORDER BY builtin DESC, id ASC')
+    .all(req.user.id)
+    .map(serializePack);
+  res.json({ packs });
+});
+
+app.post('/api/stickers/packs', requireAuth, (req, res) => {
+  const name = cleanText(req.body && req.body.name, 40);
+  const icon = cleanText(req.body && req.body.icon, 16) || '⭐';
+  if (!name) return res.status(400).json({ error: 'Pack name required' });
+  const info = db
+    .prepare('INSERT INTO sticker_packs(owner_id,name,icon,builtin,created_at) VALUES(?,?,?,0,?)')
+    .run(req.user.id, name, icon, now());
+  res.json({ pack: serializePack(db.prepare('SELECT * FROM sticker_packs WHERE id = ?').get(Number(info.lastInsertRowid))) });
+});
+
+app.delete('/api/stickers/packs/:id', requireAuth, (req, res) => {
+  const pack = db
+    .prepare('SELECT * FROM sticker_packs WHERE id = ? AND owner_id = ? AND builtin = 0')
+    .get(Number(req.params.id), req.user.id);
+  if (!pack) return res.status(404).json({ error: 'Pack not found' });
+  db.prepare('DELETE FROM sticker_packs WHERE id = ?').run(pack.id);
+  res.json({ ok: true });
+});
+
+app.post('/api/stickers/packs/:id/stickers', requireAuth, (req, res) => {
+  const pack = db
+    .prepare('SELECT * FROM sticker_packs WHERE id = ? AND owner_id = ? AND builtin = 0')
+    .get(Number(req.params.id), req.user.id);
+  if (!pack) return res.status(404).json({ error: 'Pack not found' });
+  const mediaId = cleanText(req.body && req.body.mediaId, 64);
+  const emoji = cleanText(req.body && req.body.emoji, 16) || '🙂';
+  const media = mediaId ? db.prepare('SELECT * FROM media WHERE id = ?').get(mediaId) : null;
+  if (!media) return res.status(400).json({ error: 'Sticker media required' });
+  const info = db
+    .prepare('INSERT INTO stickers(pack_id,emoji,media_id,created_at) VALUES(?,?,?,?)')
+    .run(pack.id, emoji, mediaId, now());
+  res.json({
+    sticker: {
+      id: Number(info.lastInsertRowid),
+      emoji,
+      mediaId,
+      mime: media.mime,
+      url: '/media/' + mediaId,
+    },
+  });
+});
+
+app.delete('/api/stickers/:id', requireAuth, (req, res) => {
+  const sticker = db
+    .prepare(
+      `SELECT s.*, p.owner_id, p.builtin FROM stickers s
+       JOIN sticker_packs p ON p.id = s.pack_id WHERE s.id = ?`
+    )
+    .get(Number(req.params.id));
+  if (!sticker || sticker.builtin || sticker.owner_id !== req.user.id) {
+    return res.status(404).json({ error: 'Sticker not found' });
+  }
+  db.prepare('DELETE FROM stickers WHERE id = ?').run(sticker.id);
+  res.json({ ok: true });
+});
+
+/* ------------------------------------------------------------------ */
 /* Socket.IO                                                           */
 /* ------------------------------------------------------------------ */
 const server = http.createServer(app);
@@ -1206,6 +1712,19 @@ const io = new Server(server, {
   maxHttpBufferSize: 2 * 1024 * 1024,
   pingInterval: 20000,
   pingTimeout: 30000,
+  /* A tunnel forwards its own public host, so the default host check would reject the
+     upgrade. Origins stay restricted to the same public origin when ALLOWED_ORIGINS is
+     set, which keeps the socket inaccessible to other sites. */
+  allowRequest: (req, callback) => {
+    if (!EXTRA_ORIGINS.length) return callback(null, true);
+    const origin = req.headers.origin;
+    if (!origin) return callback(null, true);
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    const allowed = EXTRA_ORIGINS.includes('*') ||
+      EXTRA_ORIGINS.includes(origin) ||
+      EXTRA_ORIGINS.includes(host);
+    callback(null, allowed);
+  },
 });
 
 io.use((socket, next) => {
@@ -1293,6 +1812,23 @@ io.on('connection', (socket) => {
     socket.to('chat:' + chatId).emit('presence', { userId: uid, online: true, lastSeen: now() });
   }
 
+  /* A callee who was offline when the call started never saw `call:incoming`: it was
+     emitted once, to no socket. Replaying still-ringing calls here makes tapping the push
+     notification actually ring instead of dropping the user into an empty chat. */
+  try {
+    const ringing = db
+      .prepare("SELECT id, caller_id, callee_id FROM calls WHERE status = 'ringing' AND (caller_id = ? OR callee_id = ?)")
+      .all(uid, uid);
+    for (const row of ringing) {
+      const call = callPayload(row.id);
+      if (!call) continue;
+      if (row.callee_id === uid) socket.emit('call:incoming', { call });
+      else socket.emit('call:ringing', { call });
+    }
+  } catch (err) {
+    console.warn('[call] replay', err.message);
+  }
+
   socket.on('chat:subscribe', (payload) => {
     const chatId = Number(payload && payload.chatId);
     if (membership(chatId, uid)) socket.join('chat:' + chatId);
@@ -1351,7 +1887,13 @@ io.on('connection', (socket) => {
         .prepare('SELECT user_id FROM chat_members WHERE chat_id = ? AND user_id <> ?')
         .get(chatId, uid);
       if (!other) return fail('No peer');
-      if (!isOnline(other.user_id)) return fail('User is offline');
+      /* An offline callee is fine as long as there is a push subscription to wake: the
+         call rings for 35 s, a Web Push with high urgency opens the call screen, and a
+         socket that connects later gets the ringing call replayed. Without any device to
+         notify, fail immediately instead of leaving the caller on a silent 35 s ring. */
+      if (!isOnline(other.user_id) && !pushSubscriptionsFor(other.user_id).length) {
+        return fail('User is offline');
+      }
       const busy = db
         .prepare("SELECT id FROM calls WHERE status IN ('ringing','active') AND (caller_id = ? OR callee_id = ? OR caller_id = ? OR callee_id = ?)")
         .get(uid, uid, other.user_id, other.user_id);
@@ -1365,6 +1907,18 @@ io.on('connection', (socket) => {
       const call = callPayload(id);
       io.to('user:' + uid).emit('call:ringing', { call });
       io.to('user:' + other.user_id).emit('call:incoming', { call });
+
+      /* Wake a closed browser with a push notification (call payload is high urgency). */
+      sendPushToUser(other.user_id, {
+        title: call.kind === 'video' ? 'Incoming video call' : 'Incoming call',
+        body: (user.display_name || 'Nest') + ' is calling',
+        tag: 'nest-call-' + id,
+        chatId,
+        callId: id,
+        kind: call.kind,
+        icon: '/icon-192.png',
+        urgency: 'high',
+      }).catch(() => {});
 
       const timer = setTimeout(() => {
         callTimers.delete(id);
@@ -1435,6 +1989,14 @@ io.on('connection', (socket) => {
       for (const call of active) endCall(call.id, 'disconnected', 'ended');
     }
   });
+});
+
+/* The emoji keyword index is content-addressed by its own bytes: long cache is safe and
+   saves a 42 KB request every time the picker opens on mobile data. */
+app.get('/emoji-index.json', (_req, res) => {
+  res.setHeader('Cache-Control', 'public, max-age=2592000, immutable');
+  res.type('application/json');
+  res.sendFile(path.join(__dirname, 'public', 'emoji-index.json'));
 });
 
 /* static frontend last */
