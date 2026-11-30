@@ -12,7 +12,8 @@ data/
 mobile/android/
 mobile/node_modules/
 desktop/dist/
-desktop/build/
 desktop/node_modules/
 *.keystore
 key.properties
+*.apk
+*.aab

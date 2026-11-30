@@ -4,9 +4,11 @@
   "private": true,
   "description": "Capacitor shell that wraps Nest for Android. The web app itself is loaded from your server, so a deploy updates every installed APK without a rebuild.",
   "scripts": {
-    "add:android": "npx cap add android",
-    "sync": "npx cap sync android",
+    "add:android": "npx cap add android && ./apply-native.sh",
+    "native": "./apply-native.sh",
+    "sync": "./apply-native.sh && npx cap sync android",
     "open": "npx cap open android",
+    "icons": "python3 ../tools/make_icons.py && ./apply-native.sh",
     "apk:debug": "npm run sync && cd android && ./gradlew assembleDebug",
     "apk:release": "npm run sync && cd android && ./gradlew assembleRelease",
     "bundle:release": "npm run sync && cd android && ./gradlew bundleRelease"

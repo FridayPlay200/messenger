@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <!-- Foreground layer for the Android adaptive icon.
+       Same drawing as public/icon.svg but without the rounded-square background: the launcher
+       supplies `@color/ic_launcher_background` (#0B1118) and crops the outer third, so a baked
+       square would show its own edges inside the mask. -->
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2b5278"/>
+      <stop offset="1" stop-color="#61a8e8"/>
+    </linearGradient>
+    <radialGradient id="glow" cx=".5" cy=".35" r=".6">
+      <stop offset="0" stop-color="#8b7cf6" stop-opacity=".55"/>
+      <stop offset="1" stop-color="#8b7cf6" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <circle cx="256" cy="256" r="210" fill="url(#glow)"/>
+  <circle cx="256" cy="256" r="150" fill="none" stroke="url(#g)" stroke-width="14" opacity=".35"/>
+  <circle cx="256" cy="256" r="112" fill="url(#g)"/>
+  <path d="M196 298V214l120 84V214" fill="none" stroke="#06121c" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="356" cy="158" r="18" fill="#8ee0ff"/>
+</svg>

@@ -3,6 +3,11 @@
   "version": "4.0.0",
   "private": true,
   "description": "Electron wrapper for Nest: tray icon, OS permission handling for mic/camera, and native builds for Windows and Linux.",
+  "homepage": "https://newvisual.ru",
+  "author": {
+    "name": "Nest",
+    "email": "nest@newvisual.ru"
+  },
   "main": "main.js",
   "scripts": {
     "start": "electron .",
@@ -14,11 +19,25 @@
     "appId": "ru.newvisual.nest",
     "productName": "Nest",
     "artifactName": "Nest-${version}-${os}-${arch}.${ext}",
-    "files": ["main.js", "preload.js", "*.png"],
+    "files": [
+      "main.js",
+      "preload.js",
+      "*.png"
+    ],
     "win": {
       "target": [
-        { "target": "nsis", "arch": ["x64"] },
-        { "target": "portable", "arch": ["x64"] }
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
       ],
       "icon": "build/icon.ico"
     },
@@ -29,13 +48,23 @@
       "createDesktopShortcut": true
     },
     "linux": {
-      "target": ["AppImage", "deb"],
+      "target": [
+        "AppImage",
+        "deb"
+      ],
       "category": "Network;Chat",
       "icon": "build/icons",
       "maintainer": "Nest <nest@newvisual.ru>"
     },
     "deb": {
-      "depends": ["libnotify4", "libnss3", "libxtst6", "libatspi2.0-0", "libuuid1", "libsecret-1-0"]
+      "depends": [
+        "libnotify4",
+        "libnss3",
+        "libxtst6",
+        "libatspi2.0-0",
+        "libuuid1",
+        "libsecret-1-0"
+      ]
     }
   },
   "dependencies": {

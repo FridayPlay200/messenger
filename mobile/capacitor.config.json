@@ -2,7 +2,6 @@
   "appId": "ru.newvisual.nest",
   "appName": "Nest",
   "webDir": "www",
-  "bundledWebRuntime": false,
   "android": {
     "allowMixedContent": true,
     "captureInput": true,
@@ -11,7 +10,14 @@
   "server": {
     "url": "https://newvisual.ru",
     "cleartext": true,
-    "androidScheme": "https"
+    "androidScheme": "https",
+    "errorPath": "index.html?error=1",
+    "allowNavigation": [
+      "newvisual.ru",
+      "*.newvisual.ru",
+      "*.tuna.am",
+      "*.cloudpub.ru"
+    ]
   },
   "plugins": {
     "PushNotifications": {

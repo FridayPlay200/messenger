@@ -164,16 +164,35 @@ Pinggy is no longer the primary option because its free addresses are unreliable
 **Reality check first.** Tuna's free plan does not include own domains: `tuna domain reserve
 newvisual.ru` answers `402 Payment Required`, and both Tuna (Профи, 299 ₽/mo) and CloudPub
 (PRO, 399 ₽/mo) charge for it. The free option is to keep the assigned `*.tuna.am` address
-and point `newvisual.ru` at it from the DNS side, or to run your own VPS proxy.
+and point `newvisual.ru` at it with a redirect service, or to run your own VPS proxy.
 
 ### Option A — free: redirect the domain to the tunnel
 
+DNS alone cannot return an HTTP redirect, and Beget's zone editor has no "forwarding" row.
+The free way is a redirect service that answers HTTPS for your apex domain:
+
 1. Start the tunnel and note the address from `tuna domain list` (for example
-   `https://calm-otter-4821.ru.tuna.am`).
-2. In Beget: **Домены → newvisual.ru → DNS-записи**, add a redirect. Beget supports a URL
-   redirect per domain; if your panel does not, use your registrar's forwarding feature.
-3. Result: `newvisual.ru` opens the messenger, but the address bar keeps showing the Tuna
-   host. Zero cost, no certificate to manage.
+   `https://abcdef.tuna.am`).
+2. Register at [redirect.pizza](https://redirect.pizza/register) → **Add redirect**:
+   source `newvisual.ru`, destination `https://abcdef.tuna.am`, type **308**, with path and
+   query forwarding on. Add `www.newvisual.ru` to the same destination.
+3. In Beget: **Домены → newvisual.ru → DNS-записи** (the zone editor, not nameservers).
+   Delete the old A record for `@`, then add:
+
+   | Type | Name | Value |
+   | --- | --- | --- |
+   | A | `@` | `89.106.200.1` |
+   | AAAA | `@` | `2a12:5240::1` |
+   | CNAME | `www` | `edge.redirect.pizza` |
+
+   Copy the addresses from the redirect.pizza panel — they are theirs and can change.
+   Keep the NS, MX and `v=spf1 redirect=beget.com` TXT records: removing them breaks mail.
+4. Result: `newvisual.ru` opens the messenger, but the address bar switches to the Tuna
+   host. Zero cost, certificate handled by the redirect service.
+
+Because the app then runs on the tunnel origin, point `server.url` in
+`mobile/capacitor.config.json` and the deep-link host in the Android manifest at the tunnel
+address, not at the domain. Step-by-step with verification commands: [`DOMAIN.md`](DOMAIN.md).
 
 ### Option B — paid: Tuna custom domain (apex)
 
@@ -236,14 +255,16 @@ to use Nest on a phone — "Add to Home Screen" already gives you a full-screen 
 deploy updates every installed copy without a rebuild:
 
 ```bash
-cd mobile && npm install && npx cap add android
-cp AndroidManifest.template.xml android/app/src/main/AndroidManifest.xml
-npm run apk:debug        # -> android/app/build/outputs/apk/debug/app-debug.apk
+cd mobile && npm install
+npx cap add android      # once, generates mobile/android
+npm run apk:debug        # manifest + icons + sync + build
 adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Android builds need a JDK and the Android SDK, so do this on a computer, not in Termux. Set
-`server.url` in `mobile/capacitor.config.json` to your public address first. Details:
+`npm run apk:debug` runs `apply-native.sh`, which copies the manifest and the checked-in
+icons into the generated project — `npx cap add android` resets both to Capacitor defaults.
+Android builds need a JDK 17 and the Android SDK, so do this on a computer, not in Termux.
+Set `server.url` in `mobile/capacitor.config.json` to your public address first. Details:
 [`mobile/README.md`](mobile/README.md).
 
 **Desktop** (`desktop/`, Electron) — a window with working microphone/camera permissions and a
@@ -255,6 +276,9 @@ NEST_URL=https://your-address npm start     # run
 npm run dist:linux                          # AppImage + .deb
 npm run dist:win                            # NSIS installer + portable .exe
 ```
+
+Both shells are built from one icon: edit `assets/icon-1024.png`, run
+`python3 tools/make_icons.py`, then rebuild.
 
 Details: [`desktop/README.md`](desktop/README.md).
 
