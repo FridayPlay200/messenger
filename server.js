@@ -2003,6 +2003,15 @@ app.get('/emoji-index.json', (_req, res) => {
 app.use(express.static(path.join(__dirname, 'public'), { index: 'index.html', maxAge: 0 }));
 
 app.use((err, _req, res, _next) => {
+  /* A phone on mobile data drops the connection halfway through an upload all the time:
+     the browser goes to the background, the tunnel reconnects, the radio sleeps. The body
+     parser then sees a truncated request. That is a client-side abort, not a server fault,
+     so it must not print a stack trace — it used to fill the log with scary tracebacks. */
+  const aborted = err && (err.code === 'ECONNABORTED' || err.type === 'request.aborted' || err.message === 'request aborted');
+  if (aborted) {
+    if (!res.headersSent && !res.writableEnded) res.status(499).end();
+    return;
+  }
   console.error('[http]', err);
   if (res.headersSent) return;
   res.status(err.status || 500).json({ error: err.status ? err.message : 'Server error' });
