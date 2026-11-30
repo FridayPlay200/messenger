@@ -2552,7 +2552,15 @@ app.use(express.static(PUBLIC_DIR, { index: 'index.html', maxAge: 0 }));
    the phone it is absent and these routes simply 404, which is why they are marked for
    removal rather than guarded by a check at startup. */
 const RELEASE_DIR = path.join(__dirname, 'release');
-app.get(['/apps', '/apps/'], (_req, res) => res.sendFile(path.join(RELEASE_DIR, 'index.html'), (err) => {
+/* The landing page uses relative links (`Nest-….apk`, `shots/…`), which only resolve under a
+   trailing slash — so `/apps` has to become `/apps/` before the page is served. */
+app.get('/apps', (req, res, next) => {
+  /* Express matches `/apps/` against this route too when strict routing is off; only the
+     slash-less form is redirected, otherwise `/apps/` would loop into itself. */
+  if (req.path !== '/apps') return next();
+  res.redirect(301, '/apps/');
+});
+app.get('/apps/', (_req, res) => res.sendFile(path.join(RELEASE_DIR, 'index.html'), (err) => {
   /* On the phone the folder does not exist; that is a plain "not here", not a server fault. */
   if (err && !res.headersSent) res.status(404).send('No builds here');
 }));
