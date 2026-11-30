@@ -95,11 +95,42 @@ one). Check:
 ```bash
 dig +short newvisual.ru A        # 89.106.200.1
 dig +short newvisual.ru AAAA     # 2a12:5240::1
-dig +short www.newvisual.ru      # edge.redirect.pizza
+dig +short www.newvisual.ru      # edge.redirect.pizza (or the two addresses)
 curl -sI https://newvisual.ru/   # HTTP/2 308, location: https://abcdef.tuna.am/
 ```
 
+Until step 2.1 is complete on the service side you get their `404 Unable to redirect` page
+instead — that is not a DNS error, see 2.2.1.
+
+### 2.2.1 `404 Unable to redirect` from redirect.pizza
+
+That page is the service itself answering, so the DNS part is already done. It means: *the
+request arrived, but no redirect exists for this hostname on the account*. Nothing is wrong
+with Beget — do not touch the zone.
+
+Checklist, in the redirect.pizza panel:
+
+1. **Hostnames** — is there a row with exactly `newvisual.ru`? Not `https://newvisual.ru`,
+   not `newvisual.ru/`, not `www.newvisual.ru` only. The field takes a bare hostname.
+2. Is it **paused** or still a **draft**? A paused redirect answers exactly like this.
+3. **Destination** — must be `https://<your-name>.tuna.am` (no trailing slash needed) and
+   the tunnel must be running for the health check to pass.
+4. Save, then wait a minute and reload. The row should go from *awaiting DNS* to a green
+   check; HTTPS is issued right after.
+
+Then `www` — it has no record at all yet (`dig +short www.newvisual.ru` is empty). Add
+`www.newvisual.ru` as a second hostname and the A/AAAA pair for `www` in Beget (see above).
+
+Verify:
+
+```bash
+curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' -H 'Host: newvisual.ru' http://89.106.200.1/
+# 404 with no redirect_url  -> the hostname is still missing in the panel
+# 308 https://…tuna.am/     -> done
+```
+
 ### 2.3 What this does and does not give you
+
 
 - `newvisual.ru` in the address bar → **works**: it redirects, HTTPS included, and the
   certificate is issued by the redirect service.
