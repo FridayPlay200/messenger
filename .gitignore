@@ -8,7 +8,11 @@ data/
 *.db-wal
 *.db-shm
 
-# packaging artifacts
+# packaging artifacts: the folder is versioned for its landing page, the binaries are not
+release/*
+!release/index.html
+!release/SHA256SUMS.txt
+!release/shots/
 mobile/android/
 mobile/node_modules/
 desktop/dist/

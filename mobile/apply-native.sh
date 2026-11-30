@@ -41,3 +41,10 @@ else
   echo "sdk.dir=$ANDROID_HOME" > android/local.properties
   echo "sdk       -> android/local.properties ($ANDROID_HOME)"
 fi
+
+# The generated build.gradle always says versionName "1.0", versionCode 1. Keep the APK in
+# step with package.json so "4.0.0" is what Settings → Apps and adb report.
+VERSION="$(node -p "require('./package.json').version" 2>/dev/null || echo 0.0.0)"
+CODE="$(( $(echo "$VERSION" | cut -d. -f1) * 10000 + $(echo "$VERSION" | cut -d. -f2) * 100 + $(echo "$VERSION" | cut -d. -f3) ))"
+sed -i -E "s/^([[:space:]]*)versionCode [0-9]+/\1versionCode $CODE/; s/^([[:space:]]*)versionName \".*\"/\1versionName \"$VERSION\"/" android/app/build.gradle
+echo "version   -> $VERSION ($CODE)"

@@ -2547,6 +2547,17 @@ app.use((req, res, next) => {
 
 app.use(express.static(PUBLIC_DIR, { index: 'index.html', maxAge: 0 }));
 
+/* Installers, so they can be downloaded from the same address as the app instead of copying
+   200 MB through adb. `release/` only exists on the machine where the builds were made; on
+   the phone it is absent and these routes simply 404, which is why they are marked for
+   removal rather than guarded by a check at startup. */
+const RELEASE_DIR = path.join(__dirname, 'release');
+app.get(['/apps', '/apps/'], (_req, res) => res.sendFile(path.join(RELEASE_DIR, 'index.html'), (err) => {
+  /* On the phone the folder does not exist; that is a plain "not here", not a server fault. */
+  if (err && !res.headersSent) res.status(404).send('No builds here');
+}));
+app.use('/apps', express.static(RELEASE_DIR, { index: 'index.html', maxAge: 0, dotfiles: 'deny' }));
+
 app.use((err, _req, res, _next) => {
   /* A phone on mobile data drops the connection halfway through an upload all the time:
      the browser goes to the background, the tunnel reconnects, the radio sleeps. The body

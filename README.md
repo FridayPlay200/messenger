@@ -263,7 +263,9 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
 `npm run apk:debug` runs `apply-native.sh`, which copies the manifest and the checked-in
-icons into the generated project — `npx cap add android` resets both to Capacitor defaults.
+icons into the generated project — `npx cap add android` resets both to Capacitor defaults —
+and stamps the version from `package.json` into `build.gradle`, so the APK reports `4.0.0`
+instead of Gradle's default `1.0`.
 Android builds need a JDK 17 and the Android SDK, so do this on a computer, not in Termux.
 Set `server.url` in `mobile/capacitor.config.json` to your public address first. Details:
 [`mobile/README.md`](mobile/README.md).
@@ -280,6 +282,19 @@ npm run dist:win                            # NSIS installer + portable .exe
 
 Both shells are built from one icon: edit `assets/icon-1024.png`, run
 `python3 tools/make_icons.py`, then rebuild.
+
+The three installers are also committed nowhere but collected by one script, because the
+build folders are wiped on every rebuild:
+
+```bash
+./tools/pack-apps.sh     # -> release/Nest-<version>-{android.apk,linux-x86_64.AppImage,linux-amd64.deb}
+```
+
+It copies what is already built, writes `release/SHA256SUMS.txt` and prints the sums; it does
+not build anything. The server also serves that folder at **`/apps`**, so a phone on the same
+network (or anyone with the tunnel URL) can download the APK straight from the app's own
+address instead of transferring it over adb. `release/` is gitignored except for the landing
+page and the checksums; on a machine without it, `/apps` answers 404 and nothing else changes.
 
 Details: [`desktop/README.md`](desktop/README.md).
 

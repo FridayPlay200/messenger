@@ -1,0 +1,3 @@
+4c39a1afc5fb9bf53c0770dcb0fec69f1188df338dfc7e05910338bf6cc6970a  Nest-4.0.0-android.apk
+c40a25becbfe9c69434b2298270f8b8fcbfa6311ddbb5509d4e3bc4ab38e94a4  Nest-4.0.0-linux-amd64.deb
+bad40da63c708d6f8b2e9dd223ae063ebb77a794dfbc6c35316c40c3098b5b96  Nest-4.0.0-linux-x86_64.AppImage

@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nest 4.0.0 — установка</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 24px 18px 48px; background: #0b1118; color: #e6edf6;
+         font: 16px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  .wrap { max-width: 640px; margin: 0 auto; }
+  h1 { font-size: 24px; margin: 0 0 4px; }
+  h1 span { color: #7ab6ee; }
+  .sub { color: #93a4b8; font-size: 14px; margin: 0 0 26px; }
+  .card { background: #131c26; border: 1px solid #1e2a37; border-radius: 16px; padding: 18px;
+          margin-bottom: 14px; }
+  .card h2 { font-size: 16px; margin: 0 0 4px; }
+  .card p { color: #93a4b8; font-size: 13px; margin: 0 0 14px; }
+  a.dl { display: block; padding: 14px 16px; border-radius: 12px; text-decoration: none;
+         background: #3fb6ff; color: #04121d; font-weight: 650; text-align: center; }
+  .meta { display: flex; justify-content: space-between; font-size: 12px; color: #6b7d92;
+          margin-top: 10px; gap: 10px; flex-wrap: wrap; }
+  code { background: #0d151d; border: 1px solid #1e2a37; border-radius: 6px; padding: 2px 6px;
+         font-size: 13px; color: #b9cfe4; }
+  pre { background: #0d151d; border: 1px solid #1e2a37; border-radius: 10px; padding: 12px;
+        overflow-x: auto; font-size: 13px; margin: 0; }
+  .note { font-size: 12px; color: #6b7d92; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1><span>●</span> Nest 4.0.0</h1>
+  <p class="sub">Собранные приложения. Приложение — тонкая оболочка: оно открывает ваш сервер,
+     поэтому обновление сервера подхватывают все уже установленные копии.</p>
+  <img src="shots/app-desktop.png" alt="Nest" width="430" style="width:100%;height:auto;border-radius:14px;border:1px solid #1e2a37;margin:0 0 18px">
+
+  <div class="card">
+    <h2>Android</h2>
+    <p>APK для телефона. При первом запуске спросит адрес сервера один раз и запомнит его.</p>
+    <a class="dl" href="Nest-4.0.0-android.apk">Скачать APK · 4.8 МБ</a>
+    <div class="meta"><span>ru.newvisual.nest · 4.0.0 (40000) · minSdk 22 · targetSdk 34</span><span>debug-подпись</span></div>
+  </div>
+
+  <div class="card">
+    <h2>Linux — AppImage</h2>
+    <p>Один файл, ничего ставить не нужно: <code>chmod +x</code> и запустить.</p>
+    <a class="dl" href="Nest-4.0.0-linux-x86_64.AppImage">Скачать AppImage · 104 МБ</a>
+    <div class="meta"><span>x86_64 · Electron 31.7.7</span><span>микрофон и камера разрешены</span></div>
+  </div>
+
+  <div class="card">
+    <h2>Linux — .deb</h2>
+    <p>Для Debian / Ubuntu / Mint, ставится в меню приложений и в трей.</p>
+    <a class="dl" href="Nest-4.0.0-linux-amd64.deb">Скачать .deb · 72 МБ</a>
+    <pre>sudo apt install ./Nest-4.0.0-linux-amd64.deb</pre>
+  </div>
+
+  <div class="card">
+    <h2>Android через adb</h2>
+    <pre>adb install -r Nest-4.0.0-android.apk</pre>
+    <p class="note">Если ставите вручную: разрешите файловому менеджеру установку из неизвестных
+      источников. Debug-подпись годится для личного использования; при переходе на release
+      нужен свой keystore.</p>
+  </div>
+
+  <div class="card">
+    <h2>Контрольные суммы</h2>
+    <p>Полные SHA-256 лежат рядом: <a href="SHA256SUMS.txt" style="color:#7ab6ee">SHA256SUMS.txt</a>.
+       Пересчитать после пересборки: <code>./tools/pack-apps.sh</code>.</p>
+    <pre>sha256sum -c SHA256SUMS.txt</pre>
+  </div>
+</div>
+</body>
+</html>
