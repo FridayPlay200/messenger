@@ -11,9 +11,37 @@
 
 const { app, BrowserWindow, Menu, Tray, shell, ipcMain, nativeImage, session } = require('electron');
 const path = require('path');
+const fs = require('fs');
 
-/* Override with NEST_URL when testing against a local server. */
-const APP_URL = String(process.env.NEST_URL || 'https://newvisual.ru').replace(/\/+$/, '');
+/* The server address is not compiled in. It is written to `server.json` in the app's own
+   data directory the first time the setup screen runs, so one installed package works with
+   any tunnel and moving to a new tunnel is a field edit, not a rebuild.
+
+   NEST_URL still wins, which is how the dev server is tested. */
+const CONFIG_FILE = () => path.join(app.getPath('userData'), 'server.json');
+
+function readServer() {
+  if (process.env.NEST_URL) return String(process.env.NEST_URL).replace(/\/+$/, '');
+  try {
+    const raw = JSON.parse(fs.readFileSync(CONFIG_FILE(), 'utf8'));
+    if (raw && typeof raw.url === 'string' && raw.url) return raw.url.replace(/\/+$/, '');
+  } catch (err) { /* first run, or a corrupt file: the setup screen handles both */ }
+  return '';
+}
+
+function writeServer(url) {
+  fs.mkdirSync(path.dirname(CONFIG_FILE()), { recursive: true });
+  fs.writeFileSync(CONFIG_FILE(), JSON.stringify({ url }, null, 2));
+  /* Trust the new origin immediately: the window reloads into it, and the permission
+     handlers must not deny the microphone there just because the list was built at start. */
+  const origin = originOf(url);
+  if (origin) ALLOWED_ORIGINS.add(origin);
+  return url;
+}
+
+/* Only a placeholder for the setup screen's empty field. Pre-filling it with a value would
+   present an address that may not answer yet as if it had been configured. */
+const FALLBACK_URL = 'https://newvisual.ru';
 
 function originOf(url) {
   try { return new URL(url).origin; } catch (err) { return ''; }
@@ -24,7 +52,9 @@ function originOf(url) {
    the origin the page finally runs on, so the allow-list starts with the configured address
    and grows only when the app itself navigates onwards. `NEST_ALLOW` can pin extra hosts
    (comma separated) for a setup whose redirect lands somewhere unexpected. */
-const ALLOWED_ORIGINS = new Set([originOf(APP_URL)]);
+const ALLOWED_ORIGINS = new Set();
+const initialOrigin = originOf(readServer());
+if (initialOrigin) ALLOWED_ORIGINS.add(initialOrigin);
 for (const extra of String(process.env.NEST_ALLOW || '').split(',')) {
   const origin = originOf(extra.trim());
   if (origin) ALLOWED_ORIGINS.add(origin);
@@ -47,11 +77,35 @@ function isAppUrl(url, fromUrl) {
   return true;
 }
 
+/* A single instance is the rule, but a lock left behind by a killed process (a crash, a
+   logout, the old AppImage) makes every later launch exit before it draws anything — which
+   reads as "the application does not start". The lock is only trusted while its PID is
+   alive and is this program, so a stale one is cleared instead of obeyed. */
+function acquireSingleInstance() {
+  if (app.requestSingleInstanceLock()) return true;
+  try {
+    const lockFile = path.join(app.getPath('userData'), 'SingletonLock');
+    const target = fs.readlinkSync(lockFile);          // "<hostname>-<pid>"
+    const pid = Number(target.split('-').pop());
+    if (!pid || pid === process.pid) return false;
+    process.kill(pid, 0);                              // throws when nothing is running
+    return false;                                      // a live copy really is running
+  } catch (err) {
+    if (err && err.code === 'ESRCH') {
+      for (const name of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
+        try { fs.unlinkSync(path.join(app.getPath('userData'), name)); } catch (e) { /* gone */ }
+      }
+      return app.requestSingleInstanceLock();
+    }
+    return false;                                       // no lock file: not a stale one
+  }
+}
+
 let win = null;
 let tray = null;
 let quitting = false;
 
-if (!app.requestSingleInstanceLock()) {
+if (!acquireSingleInstance()) {
   app.quit();
 } else {
   app.on('second-instance', () => {
@@ -83,6 +137,14 @@ function buildTray() {
   });
 }
 
+/* The setup screen, loaded from disk. It talks back through preload.js, so it can read the
+   saved address, replace it, or forget it without any filesystem access of its own. */
+function showSetup(errorCode) {
+  if (!win) return;
+  const q = errorCode ? '?error=' + encodeURIComponent(errorCode) : '';
+  win.loadFile(path.join(__dirname, 'setup.html'), { search: q });
+}
+
 function createWindow() {
   win = new BrowserWindow({
     width: 1180,
@@ -102,7 +164,20 @@ function createWindow() {
     },
   });
 
-  win.loadURL(APP_URL);
+  const server = readServer();
+  if (!server) showSetup();
+  else win.loadURL(server);
+
+  /* A server that is down, still booting, or on a tunnel that has not been started must not
+     leave an empty grey window: that is what "the app does not work" looks like. Showing the
+     setup screen with the saved address and the error code turns it into an actionable
+     message, and it is also the only place the address can be changed. */
+  win.webContents.on('did-fail-load', (_event, code, description, url, isMainFrame) => {
+    if (!isMainFrame) return;
+    /* -3 is ERR_ABORTED: a redirect or a reload, not a failure. */
+    if (code === -3) return;
+    showSetup('NET::' + code);
+  });
 
   /* External links open in the user's browser, never inside the app shell. */
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -188,11 +263,31 @@ app.setAsDefaultProtocolClient('nest');
 app.on('open-url', (event, url) => {
   event.preventDefault();
   const m = /^nest:\/\/chat\/(\d+)/.exec(url);
-  if (m && win) {
+  const server = readServer();
+  if (m && win && server) {
     win.show();
-    win.loadURL(APP_URL + '/?chat=' + m[1]);
+    win.loadURL(server + '/?chat=' + m[1]);
   }
 });
 
 ipcMain.handle('nest:version', () => app.getVersion());
+
+/* Setup screen: read, write, forget the server address. Writing reloads the window into the
+   new address straight away, so the button does what it says.
+   `suggestion` is only a placeholder for an empty field: pre-filling it would put a value
+   that does not answer yet (the domain, until its redirect exists) in front of the user as
+   if it had been configured. */
+ipcMain.handle('nest:server:get', () => ({ saved: readServer(), suggestion: FALLBACK_URL }));
+ipcMain.handle('nest:server:set', (_event, url) => {
+  const value = String(url || '').replace(/\/+$/, '');
+  if (!/^https?:\/\//i.test(value)) return { ok: false, error: 'bad url' };
+  writeServer(value);
+  if (win) win.loadURL(value);
+  return { ok: true, url: value };
+});
+ipcMain.handle('nest:server:clear', () => {
+  try { fs.unlinkSync(CONFIG_FILE()); } catch (err) { /* already gone */ }
+  if (win) showSetup();
+  return { ok: true };
+});
 ipcMain.handle('nest:platform', () => process.platform);

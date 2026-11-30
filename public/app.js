@@ -510,6 +510,9 @@
     }
     /* Paint from cache first so a returning user sees chats immediately. */
     hydrateFromCache();
+    /* Warm socket.io while /api/me is in flight, so the socket joins as soon as the user is
+       known instead of adding a download to that step. */
+    loadSocketIo().catch(() => {});
     try {
       const res = await fetchWithTimeout('/api/me', {
         headers: { Authorization: 'Bearer ' + S.token },
@@ -641,9 +644,45 @@
   /* ------------------------------------------------------------------ */
   /* socket                                                              */
   /* ------------------------------------------------------------------ */
-  function connectSocket() {
+  /* socket.io is 37 KB gzipped and only the logged-in app uses it. Downloading it with the
+     login screen meant every visitor paid for it before typing a password; loading it on
+     demand (started as soon as the login succeeds, in parallel with the first paint) removes
+     it from the cold start entirely. */
+  let socketIoLoader = null;
+  function loadSocketIo() {
+    if (typeof io === 'function') return Promise.resolve();
+    if (socketIoLoader) return socketIoLoader;
+    socketIoLoader = new Promise((resolve, reject) => {
+      const el = document.createElement('script');
+      el.src = '/socket.io/socket.io.js';
+      el.async = true;
+      el.onload = () => (typeof io === 'function' ? resolve() : reject(new Error('socket.io missing')));
+      el.onerror = () => reject(new Error('socket.io failed'));
+      document.head.appendChild(el);
+    });
+    /* A failed load must not poison every later attempt (a phone that comes back online). */
+    socketIoLoader.catch(() => { socketIoLoader = null; });
+    return socketIoLoader;
+  }
+
+  /* Every caller is UI code that must not await this (a click handler that delays a paint),
+     so the async part is started and the function returns. Reconnects are retried by
+     socket.io itself; a failed *download* is retried here, a few times with a growing
+     pause, and the connection bar stays visible so this is not a silent dead app. */
+  async function connectSocket() {
     if (S.socket) S.socket.disconnect();
-    if (typeof io !== 'function') { toast('socket.io failed to load'); return; }
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        await loadSocketIo();
+        break;
+      } catch (err) {
+        $('connBar').hidden = false;
+        toast('socket.io failed to load — retrying');
+        await new Promise((resolve) => setTimeout(resolve, 2000 * (attempt + 1)));
+        if (!S.me) return;   // logged out while waiting: nothing to connect
+      }
+    }
+    if (typeof io !== 'function') { $('connBar').hidden = false; return; }
     const socket = io({
       auth: { token: S.token },
       transports: ['websocket', 'polling'],

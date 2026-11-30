@@ -1497,8 +1497,9 @@
 <input type="file" id="fileInput" hidden multiple />
 <input type="file" id="videoNoteInput" accept="video/*" capture="user" hidden />
 
-<!-- Both are deferred so the shell paints before any script runs; order is preserved. -->
-<script src="/socket.io/socket.io.js" defer></script>
+<!-- Only the app itself is loaded up front. socket.io is 37 KB gzipped and is needed by
+     nobody standing on the login screen, so app.js pulls it in on demand the moment a login
+     succeeds. The shell now paints without waiting for it. -->
 <script src="/app.js" defer></script>
 </body>
 </html>

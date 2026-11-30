@@ -5,6 +5,7 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const zlib = require('zlib');
+const os = require('os');
 const express = require('express');
 const { Server } = require('socket.io');
 
@@ -2492,8 +2493,30 @@ app.get('/emoji-index.json', (_req, res) => {
    The gzip buffer is cached in memory keyed by path+mtime+size, so a deploy invalidates it
    automatically and no stale bytes are ever served. */
 const PUBLIC_DIR = path.join(__dirname, 'public');
+/* Tested against the file that will actually be sent, not against `req.path`: the app shell
+   is `/`, which has no extension, and that is the one 82 KB file that matters most. */
 const COMPRESSIBLE = /\.(js|css|html?|json|svg|webmanifest|txt|map)$/i;
 const gzipCache = new Map();
+
+/* A content hash of a public file, memoised by mtime+size. It is what lets the shell ask for
+   `/app.js?v=<hash>`: that URL changes exactly when the bytes change, so it can be cached for
+   a year instead of costing a revalidation round-trip through the tunnel on every visit. */
+const hashCache = new Map();
+function hashFor(filePath) {
+  const stat = fs.statSync(filePath);
+  const key = filePath + ':' + stat.mtimeMs + ':' + stat.size;
+  const hit = hashCache.get(key);
+  if (hit) return hit;
+  const digest = crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex').slice(0, 12);
+  hashCache.set(key, digest);
+  if (hashCache.size > 64) {
+    for (const k of hashCache.keys()) {
+      hashCache.delete(k);
+      if (hashCache.size <= 48) break;
+    }
+  }
+  return digest;
+}
 
 function gzipFor(filePath) {
   const stat = fs.statSync(filePath);
@@ -2513,18 +2536,63 @@ function gzipFor(filePath) {
   return buf;
 }
 
+/* index.html is static on disk so it can be edited by hand and read by the editor; the
+   `?v=` suffixes are added on the way out. Nothing else about the file changes. */
+const shellCache = new Map();
+function shellWithHashes(filePath, stat) {
+  const key = filePath + ':' + stat.mtimeMs + ':' + stat.size;
+  const hit = shellCache.get(key);
+  if (hit) return hit;
+  const appPath = path.join(PUBLIC_DIR, 'app.js');
+  let html = fs.readFileSync(filePath, 'utf8');
+  try {
+    const v = hashFor(appPath);
+    html = html
+      .replace(/(<script[^>]+src="\/app\.js)(")/, '$1?v=' + v + '$2')
+      .replace(/(<link[^>]+href="\/manifest\.webmanifest)(")/, '$1?v=' + hashFor(path.join(PUBLIC_DIR, 'manifest.webmanifest')) + '$2')
+      .replace(/(<link[^>]+href="\/icon\.svg)(")/, '$1?v=' + hashFor(path.join(PUBLIC_DIR, 'icon.svg')) + '$2');
+  } catch (err) { /* a missing asset: serve the shell as-is */ }
+  /* Write the rendered copy to a temp file and reuse gzipFor, so there is one gzip path. */
+  const tmp = path.join(os.tmpdir(), 'nest-shell-' + process.pid + '.html');
+  fs.writeFileSync(tmp, html);
+  shellCache.set(key, tmp);
+  if (shellCache.size > 8) {
+    for (const [k, v] of shellCache) {
+      if (k === key) continue;
+      shellCache.delete(k);
+      try { fs.unlinkSync(v); } catch (e) { /* gone */ }
+      if (shellCache.size <= 4) break;
+    }
+  }
+  return tmp;
+}
+
 app.use((req, res, next) => {
   if (req.method !== 'GET' && req.method !== 'HEAD') return next();
-  if (!COMPRESSIBLE.test(req.path)) return next();
   const rel = decodeURIComponent(req.path).replace(/^\/+/, '') || 'index.html';
   const filePath = path.resolve(PUBLIC_DIR, rel);
   if (!filePath.startsWith(PUBLIC_DIR + path.sep)) return next();
   let stat;
   try { stat = fs.statSync(filePath); } catch (err) { return next(); }
   if (!stat.isFile()) return next();
+  /* `/` and `/anything` resolve to files without a useful extension, so the test uses the
+     resolved name. Anything that is not text is left to express.static. */
+  if (!COMPRESSIBLE.test(filePath)) return next();
 
   const etag = 'W/"' + stat.size.toString(16) + '-' + Math.floor(stat.mtimeMs).toString(16) + '"';
-  const cacheControl = /\.html?$/i.test(filePath) ? 'no-cache' : 'public, max-age=300, must-revalidate';
+  /* index.html and app.js are the two files a slow phone waits on. The shell must revalidate
+     (it is how a deploy reaches an installed copy), but app.js carries the same hash-free
+     name forever, so a long max-age would pin old code — keep it short and revalidated. */
+  const isShell = /index\.html$/i.test(filePath);
+  /* A `?v=<hash>` URL is unique per content, so it can never go stale: cache it for a year.
+     A plain URL keeps the short revalidating lifetime. app.js has no hash in its name, so
+     without the hash it must stay revalidated — otherwise a deploy would pin old code. */
+  const versioned = typeof req.query.v === 'string' && /^[a-f0-9]{8,16}$/.test(req.query.v);
+  const cacheControl = isShell
+    ? 'no-cache'
+    : versioned
+      ? 'public, max-age=31536000, immutable'
+      : 'public, max-age=300, must-revalidate';
   res.setHeader('Cache-Control', cacheControl);
   res.setHeader('ETag', etag);
   res.setHeader('Vary', 'Accept-Encoding');
@@ -2533,13 +2601,25 @@ app.use((req, res, next) => {
 
   const type = express.static.mime.lookup(filePath);
   if (type) res.setHeader('Content-Type', type);
+  /* The shell is the only file whose contents depend on another file (the versioned app.js
+     URL), so it is rendered once and served from the rendered copy for both gzip and plain
+     clients. */
+  let sendPath = filePath;
+  let sendSize = stat.size;
+  if (isShell) {
+    try {
+      sendPath = shellWithHashes(filePath, stat);
+      sendSize = fs.statSync(sendPath).size;
+    } catch (err) { sendPath = filePath; sendSize = stat.size; }
+  }
+
   const accepts = String(req.headers['accept-encoding'] || '');
   if (!/\bgzip\b/.test(accepts)) {
-    res.setHeader('Content-Length', stat.size);
-    return res.sendFile(filePath);
+    res.setHeader('Content-Length', sendSize);
+    return res.sendFile(sendPath);
   }
   let buf;
-  try { buf = gzipFor(filePath); } catch (err) { return next(); }
+  try { buf = gzipFor(sendPath); } catch (err) { return next(); }
   res.setHeader('Content-Encoding', 'gzip');
   res.setHeader('Content-Length', buf.length);
   res.end(req.method === 'HEAD' ? undefined : buf);

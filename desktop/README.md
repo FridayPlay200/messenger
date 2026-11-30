@@ -6,16 +6,27 @@ A window around the same web app. The point of the native build is:
 - tray icon so closing the window does not kill an upload or a call;
 - native installers: `.exe` (NSIS + portable) and `.AppImage` / `.deb`.
 
-## Run against your server
+## Run
 
 ```bash
 cd desktop
 npm install
-NEST_URL=https://newvisual.ru npm start
+npm start                 # first run asks for a server address
+NEST_URL=http://127.0.0.1:4020 npm start   # or point it directly at a local server
 ```
 
-`NEST_URL` defaults to `https://newvisual.ru`. Point it at `http://127.0.0.1:4020` for local
-work — `127.0.0.1` is a secure context, so `getUserMedia` works without TLS.
+The address is **not compiled in**. On first start the app shows a setup screen, saves what
+you type to `server.json` in its own data directory (`~/.config/nest-desktop/server.json` on
+Linux), and loads it on every later start. One installed package therefore works with any
+tunnel, and moving to a new tunnel is a field edit rather than a rebuild. If the saved address
+stops answering, the same screen returns with the error code and a "Forget address" button
+instead of an empty grey window.
+
+`NEST_URL` overrides the saved address, which is how the dev server is tested. `127.0.0.1` is a
+secure context, so `getUserMedia` works there without TLS.
+
+A stale single-instance lock left by a killed process is detected and cleared at startup;
+before that, one killed instance made every later launch exit silently.
 
 ## Build
 
@@ -38,7 +49,7 @@ Output lands in `desktop/dist/`:
 ```
 Nest-4.0.0-win-x64.exe
 Nest-4.0.0-linux-x86_64.AppImage
-nest_4.0.0_amd64.deb
+Nest-4.0.0-linux-amd64.deb
 ```
 
 ### Icons

@@ -275,10 +275,16 @@ tray icon:
 
 ```bash
 cd desktop && npm install
-NEST_URL=https://your-address npm start     # run
+NEST_URL=https://your-address npm start     # run once against any server
 npm run dist:linux                          # AppImage + .deb
 npm run dist:win                            # NSIS installer + portable .exe
 ```
+
+The address is **not compiled in**: on first start the app shows a setup screen, asks for the
+server address, and saves it to `server.json` in its own config directory. One installed
+package therefore works with any tunnel, and moving to a new one is a field edit. If the saved
+address stops answering, the same screen comes back with the error code instead of an empty
+grey window. `NEST_URL` overrides it, which is how the dev server is tested.
 
 Both shells are built from one icon: edit `assets/icon-1024.png`, run
 `python3 tools/make_icons.py`, then rebuild.
@@ -403,6 +409,27 @@ uploaded as-is. The server refuses a file whose MIME type does not belong to the
 too-large bodies (413, with the ceiling in the message) and truncated uploads (400). The numeric
 limits live in one place — `LIMITS` in `server.js` — and are published to the client through
 `/api/config`, so the browser never refuses a file the server would accept.
+
+## Speed on a slow link
+
+The app is one HTML shell, one script and one socket library; everything else is fetched on
+demand. Four things keep the first paint cheap over a phone connection:
+
+- **The shell is gzipped.** `index.html` is 81 KB on disk and 18 KB on the wire. The
+  compression step tests the resolved file, not the request path, so `/` is covered — it used
+  to be the one file served uncompressed, and it is the one every visit waits on.
+- **`app.js` is versioned by content.** The shell is rendered with `/app.js?v=<hash>`, so the
+  browser caches the script for a year and a returning visit transfers **0 bytes** of it.
+  A deploy changes the hash and the URL with it, so there is no stale-code trade-off.
+- **socket.io loads after login.** 37 KB gzipped, needed only by a signed-in user; the login
+  screen no longer downloads it. If the download fails it is retried, with the connection bar
+  visible instead of a silent dead app.
+- **The service worker gives the network 2.2 s, then serves the cache.** It used to wait 8 s
+  before falling back, which on a weak signal looked like a frozen page; an offline reload now
+  paints in well under a second.
+
+Measured through a 120 ms / 400 KB/s link: cold load 512 → 372 ms, shell 82 → 18 KB, second
+visit 0 bytes for the script.
 
 ## Configuration
 

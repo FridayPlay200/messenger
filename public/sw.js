@@ -1,5 +1,5 @@
 /* Nest service worker: Web Push delivery, notification clicks, offline shell. */
-const VERSION = 'nest-v4';
+const VERSION = 'nest-v4.1';
 /* Only the offline fallback shell is precached. app.js and index.html are fetched
    network-first: a cache-first app.js is how a deploy keeps running old code on a phone
    for days, which is exactly the bug this version fixes. */
@@ -18,6 +18,38 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+/* Network first, but not forever. A phone on a weak signal can take ten seconds to fail a
+   request; waiting that long makes the app feel broken even though a perfectly good copy is
+   in the cache. So the network gets a short head start, and if it has not answered by then
+   the cached copy is served while the request finishes in the background and refreshes the
+   cache for next time. Fast network wins, slow network falls back — no 8 s blank screen. */
+const NET_GRACE = 2200;
+
+function networkOrCache(req, grace, fallbackKey) {
+  const network = fetch(req).then((res) => {
+    if (res && res.ok) {
+      const copy = res.clone();
+      const key = fallbackKey || req;
+      caches.open(VERSION).then((c) => c.put(key, copy)).catch(() => undefined);
+    }
+    return res;
+  });
+  return (async () => {
+    const timed = new Promise((resolve) => setTimeout(() => resolve(null), grace));
+    const first = await Promise.race([network.catch(() => null), timed]);
+    if (first) return first;
+    /* A navigation to `/?chat=5` has no cache entry of its own; the precached shell is the
+       right thing to show, and the page reads the query string after it loads anyway. */
+    const hit = await caches.match(req);
+    if (hit) return hit;
+    if (fallbackKey) {
+      const shell = await caches.match(fallbackKey);
+      if (shell) return shell;
+    }
+    return network;
+  })();
+}
+
 /* Network-first for navigation and API, cache-first only for the static shell, so a stale
    cache never blocks a fresh deploy while the app still opens offline. */
 self.addEventListener('fetch', (event) => {
@@ -28,46 +60,16 @@ self.addEventListener('fetch', (event) => {
   if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/media/') || url.pathname.startsWith('/socket.io/')) return;
 
   if (req.mode === 'navigate') {
-    event.respondWith(
-      (async () => {
-        try {
-          const res = await Promise.race([
-            fetch(req),
-            new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 8000)),
-          ]);
-          const copy = res.clone();
-          caches.open(VERSION).then((c) => c.put('/', copy)).catch(() => undefined);
-          return res;
-        } catch (err) {
-          return (await caches.match('/')) || fetch(req);
-        }
-      })()
-    );
+    /* Always cache the shell under `/`, so a later `/?chat=5` navigation finds it. */
+    event.respondWith(networkOrCache(req, NET_GRACE, '/'));
     return;
   }
 
-  /* Network-first with a cache fallback for the app code too, and a hard 6 s guard so a
-     flaky radio cannot leave the page waiting on a request that is never going to finish. */
+  /* Same rule for the code bundle: a short network head start, then whatever is cached, so a
+     flaky radio cannot leave the page waiting on a request that may never finish. */
   if (SHELL.includes(url.pathname) || url.pathname === '/app.js' || url.pathname === '/styles.css') {
-    event.respondWith(
-      (async () => {
-        try {
-          const res = await Promise.race([
-            fetch(req),
-            new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 6000)),
-          ]);
-          if (res && res.ok) {
-            const copy = res.clone();
-            caches.open(VERSION).then((c) => c.put(req, copy)).catch(() => undefined);
-          }
-          return res;
-        } catch (err) {
-          const hit = await caches.match(req);
-          if (hit) return hit;
-          throw err;
-        }
-      })()
-    );
+    event.respondWith(networkOrCache(req, NET_GRACE));
+    return;
   }
 });
 

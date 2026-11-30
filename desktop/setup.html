@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Nest</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: grid; place-items: center;
+    background: #0b1118; color: #e6edf6;
+    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    padding: 24px; -webkit-app-region: drag;
+  }
+  .card { width: 100%; max-width: 380px; -webkit-app-region: no-drag; }
+  .logo {
+    width: 84px; height: 84px; margin: 0 auto 18px; border-radius: 24px;
+    background: radial-gradient(circle at 50% 35%, rgba(139,124,246,.55), transparent 60%), #0b1118;
+    border: 1px solid rgba(139,124,246,.35);
+    display: grid; place-items: center; font-size: 38px; font-weight: 700; color: #7ab6ee;
+  }
+  h1 { font-size: 22px; margin: 0 0 6px; text-align: center; }
+  p { color: #93a4b8; margin: 0 0 18px; font-size: 14px; text-align: center; }
+  label { display: block; font-size: 13px; color: #93a4b8; margin: 0 0 6px; }
+  input {
+    width: 100%; padding: 14px 16px; border-radius: 12px; font-size: 16px;
+    background: #16202c; color: #e6edf6; border: 1px solid #24313f; outline: none;
+  }
+  input:focus { border-color: #61a8e8; }
+  button {
+    width: 100%; margin-top: 12px; padding: 14px 16px; border: 0; border-radius: 12px;
+    background: #3fb6ff; color: #04121d; font-weight: 650; font-size: 16px; cursor: pointer;
+  }
+  button.ghost { background: transparent; color: #9fc4e4; border: 1px solid #24313f; font-weight: 500; font-size: 14px; }
+  .hint { font-size: 12px; color: #6b7d92; margin-top: 16px; text-align: center; line-height: 1.55; }
+  .err { color: #ff9d9d; font-size: 13px; margin-top: 10px; text-align: center; min-height: 1em; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="logo">N</div>
+  <h1>Nest</h1>
+  <p id="sub">Укажите адрес вашего сервера</p>
+
+  <form id="form" novalidate>
+    <label for="url">Адрес</label>
+    <input id="url" type="text" autocomplete="off" autocapitalize="off" autocorrect="off"
+           spellcheck="false" placeholder="https://abcdef.tuna.am">
+    <div class="err" id="err"></div>
+    <button id="go" type="submit">Подключиться</button>
+    <button class="ghost" id="forget" type="button" hidden>Забыть адрес</button>
+  </form>
+
+  <p class="hint">
+    Это адрес, который выдаёт Tuna или CloudPub, либо ваш домен.
+    Схему <code>https://</code> можно не писать.
+  </p>
+</div>
+
+<script>
+/* Окно настройки Electron-приложения.
+
+   Оно открывается, когда адреса сервера ещё нет или сервер по нему не ответил — вместо
+   пустого белого окна. Адрес хранится в userData/server.json и применяется к следующему
+   запуску, поэтому один и тот же установленный пакет работает с любым туннелем.
+
+   ?error=<код>  — пришли после неудачной загрузки, показать причину */
+(function () {
+  var params = new URLSearchParams(location.search);
+  var input = document.getElementById('url');
+  var err = document.getElementById('err');
+  var form = document.getElementById('form');
+  var forget = document.getElementById('forget');
+  var sub = document.getElementById('sub');
+
+  function normalise(value) {
+    var v = String(value || '').trim().replace(/\/+$/, '');
+    if (!v) return '';
+    var host = v.replace(/^https?:\/\//i, '').split('/')[0].split(':')[0].toLowerCase();
+    var loopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+    if (!/^https?:\/\//i.test(v)) v = (loopback ? 'http://' : 'https://') + v;
+    try {
+      var u = new URL(v);
+      if (!u.hostname) return '';
+      if (u.hostname.indexOf('.') === -1 && !loopback) return '';
+      return u.origin;
+    } catch (e) { return ''; }
+  }
+
+  if (!window.nestDesktop) {
+    err.textContent = 'Мост приложения не загрузился.';
+    return;
+  }
+
+  window.nestDesktop.getServer().then(function (state) {
+    var saved = (state && state.saved) || '';
+    var suggestion = (state && state.suggestion) || '';
+    if (saved) {
+      input.value = saved;
+      forget.hidden = false;
+    } else {
+      input.placeholder = suggestion || 'https://abcdef.tuna.am';
+    }
+    if (params.get('error')) {
+      var code = params.get('error');
+      sub.textContent = 'Не удалось открыть сервер';
+      err.textContent = saved
+        ? 'Адрес ' + saved.replace(/^https?:\/\//, '') + ' не ответил (' + code + '). Проверьте, что сервер и туннель запущены.'
+        : 'Сервер не ответил (' + code + '). Укажите адрес.';
+    }
+    input.focus();
+    input.select();
+  });
+
+  form.addEventListener('submit', function (event) {
+    event.preventDefault();
+    var url = normalise(input.value);
+    if (!url) {
+      err.textContent = 'Похоже, это не адрес. Пример: abcdef.tuna.am';
+      return;
+    }
+    err.textContent = '';
+    window.nestDesktop.setServer(url);
+  });
+
+  forget.addEventListener('click', function () {
+    window.nestDesktop.clearServer();
+  });
+
+  input.addEventListener('input', function () { err.textContent = ''; });
+})();
+</script>
+</body>
+</html>
