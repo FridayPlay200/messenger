@@ -243,7 +243,12 @@
         const n = new Notification(title, options);
         n.onclick = () => { window.focus(); if (chat.id !== S.activeId) openChat(chat.id); n.close(); };
       }
-    } catch (e) { /* ignore */ }
+    } catch (e) {
+      try {
+        const n = new Notification(title, options);
+        n.onclick = () => { window.focus(); if (chat.id !== S.activeId) openChat(chat.id); n.close(); };
+      } catch (err) { /* ignore */ }
+    }
   }
 
   function notifyIncomingCall(call) {
@@ -400,6 +405,11 @@
       const data = await api('/api/me');
       S.me = data.user;
       enterApp();
+      const wantedChat = Number(new URLSearchParams(location.search).get('chat'));
+      if (wantedChat) {
+        history.replaceState(null, '', location.pathname);
+        setTimeout(() => openChat(wantedChat), 60);
+      }
     } catch (err) {
       clearStoredToken();
       showAuth();
