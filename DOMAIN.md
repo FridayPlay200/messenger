@@ -58,7 +58,22 @@ The panel then shows the DNS records for your account. They are the same for eve
 | AAAA | `@` (newvisual.ru) | `2a12:5240::1` | 300 |
 | CNAME | `www` | `edge.redirect.pizza` | 300 |
 
-Always copy the values from the panel: the addresses are theirs and may change.
+Always copy the values from the panel: the addresses are theirs and may change. These are
+not Beget's addresses — they belong to the redirect service, which is the point: the request
+has to reach them, not Beget's parking page.
+
+**If your DNS editor has no CNAME type** (some simplified editors only offer A/AAAA/MX/TXT,
+and some only show CNAME after switching to an advanced mode): skip it and point `www` at
+the same addresses instead. A second copy of the A/AAAA pair does exactly the same job, it
+just does not follow the service if its IP changes:
+
+| Type | Name | Value | TTL |
+| --- | --- | --- | --- |
+| A | `www` | `89.106.200.1` | 300 |
+| AAAA | `www` | `2a12:5240::1` | 300 |
+
+Then add `www.newvisual.ru` as another source hostname in the redirect panel. The apex
+(`@`) can never be a CNAME anyway — DNS forbids it next to the NS/MX records.
 
 ### 2.2 Enter them at Beget
 

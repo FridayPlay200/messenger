@@ -186,6 +186,7 @@ The free way is a redirect service that answers HTTPS for your apex domain:
    | CNAME | `www` | `edge.redirect.pizza` |
 
    Copy the addresses from the redirect.pizza panel — they are theirs and can change.
+   If the editor offers no CNAME, use A + AAAA on `www` with the same two addresses.
    Keep the NS, MX and `v=spf1 redirect=beget.com` TXT records: removing them breaks mail.
 4. Result: `newvisual.ru` opens the messenger, but the address bar switches to the Tuna
    host. Zero cost, certificate handled by the redirect service.
