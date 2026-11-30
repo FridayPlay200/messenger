@@ -3464,8 +3464,12 @@
       closePicker();
       return;
     }
+    /* Builtin pack stickers are emoji, not files: they are inserted into the composer and the
+       picker must close for the tap to feel like a choice. It used to stay open, which left the
+       composer covered and the send button unreachable. */
     if (!sticker.mediaId) {
       insertAtCursor(sticker.emoji);
+      closePicker();
       return;
     }
     if (!S.activeId) { closePicker(); return toast('Open a chat first'); }

@@ -227,6 +227,37 @@ the apex.
 This is the only free way to get your own domain in the address bar, and it needs a VPS
 plus a reliable SSH connection.
 
+## Installable apps (optional)
+
+The web app is the product; the two shells below only add native packaging. Neither is needed
+to use Nest on a phone — "Add to Home Screen" already gives you a full-screen app with push.
+
+**Android APK** (`mobile/`, Capacitor) — a thin WebView shell that loads your server, so a
+deploy updates every installed copy without a rebuild:
+
+```bash
+cd mobile && npm install && npx cap add android
+cp AndroidManifest.template.xml android/app/src/main/AndroidManifest.xml
+npm run apk:debug        # -> android/app/build/outputs/apk/debug/app-debug.apk
+adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+Android builds need a JDK and the Android SDK, so do this on a computer, not in Termux. Set
+`server.url` in `mobile/capacitor.config.json` to your public address first. Details:
+[`mobile/README.md`](mobile/README.md).
+
+**Desktop** (`desktop/`, Electron) — a window with working microphone/camera permissions and a
+tray icon:
+
+```bash
+cd desktop && npm install
+NEST_URL=https://your-address npm start     # run
+npm run dist:linux                          # AppImage + .deb
+npm run dist:win                            # NSIS installer + portable .exe
+```
+
+Details: [`desktop/README.md`](desktop/README.md).
+
 ## First use
 
 1. Open the HTTPS URL.
@@ -261,22 +292,51 @@ The right-hand button in the composer does everything in one gesture:
 | Flip button in the video preview | switches front/rear camera **without restarting the recorder** |
 
 Recording starts only after a ~130 ms hold, so a tap never flashes the camera or asks for
-microphone permission. Video notes are recorded from a canvas fed by the camera, which is
-why the camera can be swapped mid-clip: the `MediaRecorder` keeps recording the same
-stream. Max length is 5 minutes for voice and 60 seconds for a video note, and a short
-preview with caption/removal appears before anything is uploaded.
+microphone permission. Video notes are recorded from a square canvas fed by the camera, which
+is why the camera can be swapped mid-clip: the `MediaRecorder` keeps recording the same stream.
+
+What happens when you let go:
+
+- **Voice** — sent immediately. There is no preview card, because the waveform in the chat
+  already shows what you recorded. Max 5 minutes.
+- **Circular video** — max 90 s, with the ring around the button counting down (violet → amber
+  at 62 % → red at 86 %). At the limit the clip stops itself and both an early release and the
+  auto-stop open a review sheet with the clip playing muted, a timer, and **Send / Delete**.
+  Nothing is uploaded until you tap Send, and `Esc` deletes.
 
 ## Sending media
 
 - **Paperclip → Photo or video** opens the gallery/file picker.
 - **Paperclip → Camera** opens the phone camera and sends the photo.
-- **Paperclip → File** sends any file up to 25 MB.
+- **Paperclip → File** sends any file up to 50 MB.
 - **Smiley button** opens the unified picker: emoji (8 categories + keyword search),
-  stickers (packs, plus your own uploaded packs) and GIFs (searchable grid).
+  stickers (packs, plus your own) and GIFs (searchable grid).
 - **Ctrl+V** pastes a screenshot from the clipboard as an attachment.
 - Drag files onto the window on desktop.
-- Every attachment opens a preview first: remove items, add a caption, or cancel before sending.
+- Photos, videos and files open a preview first: remove items, add a caption, or cancel before
+  sending. A voice note does not — it goes straight to the chat.
 - Tap an image to open it fullscreen. Tap a text file to preview its contents. All files have a download button.
+
+### Sticker Studio
+
+**Picker → Stickers → + Add** opens the editor. A static image becomes a 512×512 transparent
+sticker; a GIF, animated WebP or APNG skips the editor and asks for an emoji tag, because
+flattening it would cost the animation.
+
+| Tool | What it does |
+|---|---|
+| Move | drag the image to reframe it, or drag a piece of text/emoji to place it |
+| Brush | freehand drawing, six colours, size slider |
+| Eraser | rubs pixels back to transparent |
+| Wand | flood-fills from the tapped pixel and makes that colour transparent (one tap on the background) |
+| Text | type into the field, then tap the canvas; drag to move, adjust size |
+| Emoji | same placement, from the emoji field |
+| Contour | white outline behind text and emoji so they read on any chat background |
+| Undo | back to the previous edit, 40 steps |
+
+The result is stored as a real PNG with an alpha channel, in the pack you selected. Packs can be
+created, renamed and removed from the same drawer, and a sticker's emoji tag is used for its
+search and for reactions.
 
 ### Reactions
 
@@ -377,16 +437,28 @@ Update the app (data is kept):
 
 ```bash
 cd ~/my_messenger
+git stash push README.md      # only if you edited the README on the phone
 git pull
 npm install --omit=dev
 # restart: Ctrl-C in the server window, then node server.js
 ```
+
+The schema migrates itself on start: sticker packs and stickers gain the v4 columns, old
+packs get a title and a creator, every user is attached to the builtin pack, and media files
+stay where they are (`/media/:id` reads both the old flat layout and `media/<kind>/`). Nothing
+is deleted, but take the backup above anyway.
+
+After the restart, **close the app completely once** (swipe it out of recents) and reopen it.
+The v4 service worker is network-first for `app.js` and `index.html`, so from this version on a
+deploy takes effect on the next open instead of after a cache clear.
 
 ## Security notes
 
 - Passwords are hashed with scrypt and a random salt; session tokens are random 256-bit values.
 - Sessions live in an HttpOnly `SameSite=Lax` cookie and a Bearer token. **Remember me** uses `localStorage` + a 90-day cookie; without it the token is kept in `sessionStorage` and the cookie expires when the browser closes.
 - Media files require a valid session **and** membership in a chat that contains the file.
+  Sticker files are the one exception: a pack is shared, so a sticker image is readable by any
+  signed-in account. The id is 128 random bits and there is no endpoint that lists them.
 - CSP, `no-referrer`, `nosniff` and `SAMEORIGIN` headers are enabled. `img-src`/`media-src` stay `'self'`, so even the GIF picker is served through this server rather than a third-party CDN.
 - Socket upgrades are origin-checked when `ALLOWED_ORIGINS` is set, which stops another site from opening your socket through a tunnel.
 - Push payloads are encrypted end-to-end between this server and the browser's push service. Message text never goes to Tenor, Google or any other third party.
@@ -402,6 +474,11 @@ npm install --omit=dev
 - **Calls still need a usable network path.** With `TURN_URLS` configured, relayed calls work behind strict carrier NAT. Without TURN, two symmetric-NAT peers may fail; chat, media and groups are unaffected.
 - **Earpiece/speaker switching is best-effort.** The control is hidden when `setSinkId` is missing (notably iOS). On Android, Chrome honours it; other browsers may ignore the request, in which case the phone's own output routing applies.
 - **Video note camera flip** is offered on mobile only. On some browsers (Firefox) swapping tracks on a live `MediaRecorder` stops it, which is why the recorder consumes a canvas instead.
+- **Video stickers work but are not created in the app.** A `.webm` sticker uploaded through the
+  API is stored, flagged animated, rendered as a looping muted video in the picker and in the
+  chat. There is no in-app recorder for one, and no Telegram pack import: a pack lives on the
+  server that stores its files, so installing someone's pack on the same server works while
+  importing a `.tgs`/Telegram link does not.
 - **Tuna free plan** includes one permanent auto-assigned `*.tuna.am` subdomain, not custom domains and not a chosen name.
 - **Channels are broadcast-only**: owner/admin can post, members read.
 - **GIF catalog is curated** (20 animated clips). Adding more means editing `GIF_CATALOG` in `server.js`; there is no Tenor API key and no user-supplied GIF search.
@@ -447,6 +524,27 @@ notifications, open the app once and tap the notification banner. Calls only exi
 chats.
 
 **No sound for notifications** — tap the page once after opening it, allow notifications, and check the phone's media volume. Browsers suspend audio until the first user gesture.
+
+**The app looks like an old version after an update** — in v4 or later, close it fully and
+reopen. On an older version, clear the site data once, or open the address with
+`?v=4` appended. The v4 service worker never serves a cached `app.js` when the network answers.
+
+**"Too many uploads. Try again in 10 min."** — the per-user upload budget (120 files per
+10 minutes). It exists so a phone stuck in a retry loop cannot fill the disk. Usually it means
+a large file kept aborting: check the signal, then retry once.
+
+**Stickers from a pack added by someone else show as blank** — v4 makes sticker files readable
+to any signed-in user, because a pack is shared. If you still see blanks, the server is running
+pre-v4 code: restart it and check that `git log -1` shows the v4 commit.
+
+**"Too many accounts from this network, try later"** — registration is capped at 10 new
+accounts per hour per address, which a family behind one router can reach while testing. Wait,
+or start the server with a higher allowance by editing the `limited('reg|'…)` call in
+`server.js`. Existing accounts are unaffected.
+
+**A video message is refused as "too short"** — anything under 2 seconds (or a clip the
+recorder produced with no frames) is discarded rather than stored as an unplayable file. Hold
+the button slightly longer.
 
 ## Project layout
 

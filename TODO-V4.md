@@ -54,7 +54,9 @@ Status: `[ ]` todo · `[~]` in progress · `[x]` done + verified
       for every existing user on migration and for every new user (`installBuiltinForAll`).
       Positions are always appended — a supplied position used to collide (`apifull.mjs`).
 - [x] 2.4 `isAnimatedImage(buf, mime)` — GIF frame blocks, PNG `acTL`, WebP `ANIM`/VP8X flag.
-      Proven with a real 2-frame GIF: `is_animated: 1`, pack `isAnimated: true`.
+      Proven with a real 2-frame GIF: `is_animated: 1`, pack `isAnimated: true`. A `video/webm`
+      sticker is flagged animated by MIME (`vidstick.mjs`), renders as a looping muted video in
+      the drawer and in the message.
 - [x] 2.5 Pack POST/PATCH/DELETE, sticker add/DELETE, `PATCH /api/stickers/order`,
       `POST|DELETE /api/stickers/packs/:id/install`.
 - [x] 2.6 `GET /api/stickers` returns installed packs in the user's order, builtin pinned first,
@@ -215,5 +217,6 @@ Status: `[ ]` todo · `[~]` in progress · `[x]` done + verified
       `desktop/main.js`, `desktop/preload.js`; JSON/XML of the packaging files parse.
 - [x] 14.4 Fresh DB boots: schema, `user_sticker_packs`, starter pack (12 stickers), all
       `media/<kind>/` dirs, `vapid.json`; a user registered through the real auth form sees the
-      empty state with zero errors (`freshui.mjs`).
+      empty state with zero errors (`freshui.mjs`, `flow.mjs`: two new accounts → DM → photo +
+      voice upload → emoji sticker → text → menu → mute, zero errors, no horizontal scroll).
 - [x] 14.5 Commit + push (v4.0.0).

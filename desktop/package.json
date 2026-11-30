@@ -14,7 +14,7 @@
     "appId": "ru.newvisual.nest",
     "productName": "Nest",
     "artifactName": "Nest-${version}-${os}-${arch}.${ext}",
-    "files": ["main.js", "preload.js", "tray.png"],
+    "files": ["main.js", "preload.js", "*.png"],
     "win": {
       "target": [
         { "target": "nsis", "arch": ["x64"] },

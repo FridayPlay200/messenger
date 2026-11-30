@@ -2152,7 +2152,9 @@ app.post('/api/stickers/packs/:id/stickers', requireAuth, (req, res) => {
   const media = mediaId ? db.prepare('SELECT * FROM media WHERE id = ?').get(mediaId) : null;
   if (!media) return res.status(400).json({ error: 'Sticker media required' });
   if (media.owner_id !== req.user.id) return res.status(403).json({ error: 'Not your media' });
-  const animated = isAnimatedImage(readMediaBytes(media), media.mime);
+  /* A video sticker (Telegram's .webm format) is animated by definition; the byte sniffing
+     only knows the still-image containers. */
+  const animated = /^video\//.test(media.mime) || isAnimatedImage(readMediaBytes(media), media.mime);
   const max = db.prepare('SELECT COALESCE(MAX(order_index), -1) AS m FROM stickers WHERE pack_id = ?').get(pack.id).m;
   const info = db
     .prepare('INSERT INTO stickers(pack_id,emoji,media_id,file_url,mime_type,is_animated,order_index,created_at) VALUES(?,?,?,?,?,?,?,?)')
