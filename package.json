@@ -1,6 +1,6 @@
 {
   "name": "nest-messenger",
-  "version": "4.1.0",
+  "version": "5.0.0",
   "private": true,
   "description": "Self-hosted mobile messenger: profiles and a directory, a canvas Sticker Studio, Telegram-style voice and 90 s circular video messages, Media Session playback, Web Push and 1:1 audio/video calls",
   "main": "server.js",

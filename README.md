@@ -627,8 +627,9 @@ track, no group photo, 1:1 call".
 Nothing is deleted, but take the backup above anyway.
 
 After the restart, **close the app completely once** (swipe it out of recents) and reopen it.
-The v4 service worker is network-first for `app.js` and `index.html`, so from this version on a
-deploy takes effect on the next open instead of after a cache clear.
+The service worker is network-first for `app.js` and `index.html`, so from this version on a
+deploy takes effect on the next open instead of after a cache clear. Open tabs are told as well:
+they poll `/api/version` once a minute and show a green "New version — reload" bar.
 
 ## Security notes
 

@@ -78,3 +78,10 @@ Two real defects were found while making screen share actually arrive:
       an SW header); packaged builds are unaffected.
 - [ ] `PLAN.md` Phase 5 still ticks screen share as if it had been implemented last round.
       It is implemented now, but the note should say when.
+
+## Version numbers
+
+`package.json` said 4.1.0 while the service worker cache said `nest-v4.3`, so
+"New version 4.1.0 — reload" could appear for a completely different release. Both now say
+**5.0.0** / `nest-v5.0`, and `/api/version` reports the package version next to the build hash.
+The hash is still what decides whether the bar appears — the number is only there to be read.
