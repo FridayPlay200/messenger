@@ -176,6 +176,10 @@ db.exec(`
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
+/* A phone-hosted server writes in small bursts. WAL frames are checkpointed every ~200
+   pages instead of the 1000-page default, which keeps the -wal file small (less flash wear
+   and less to recover on an unclean shutdown) at no measurable cost for this workload. */
+PRAGMA wal_autocheckpoint = 200;
 
 CREATE TABLE IF NOT EXISTS users (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -283,6 +287,43 @@ CREATE TABLE IF NOT EXISTS calls (
 );
 CREATE INDEX IF NOT EXISTS idx_calls_active ON calls(status);
 
+/* One row per person in a call. 1:1 calls create one row for the caller and one for the
+   callee, so the same code path drives a mesh group call: every participant asks this table
+   who else is on the line instead of assuming "the other one". */
+CREATE TABLE IF NOT EXISTS call_participants (
+  call_id   TEXT NOT NULL REFERENCES calls(id) ON DELETE CASCADE,
+  user_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  state     TEXT NOT NULL DEFAULT 'invited',
+  joined_at INTEGER,
+  left_at   INTEGER,
+  PRIMARY KEY (call_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_call_participants_user ON call_participants(user_id);
+
+CREATE TABLE IF NOT EXISTS polls (
+  message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+  chat_id    INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+  question   TEXT NOT NULL,
+  multiple   INTEGER NOT NULL DEFAULT 0,
+  anonymous  INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS poll_options (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  position   INTEGER NOT NULL,
+  text       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_poll_options ON poll_options(message_id, position);
+
+CREATE TABLE IF NOT EXISTS poll_votes (
+  message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  option_id  INTEGER NOT NULL REFERENCES poll_options(id) ON DELETE CASCADE,
+  user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (message_id, option_id, user_id)
+);
+
 CREATE TABLE IF NOT EXISTS push_subscriptions (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -327,6 +368,14 @@ try { db.exec('ALTER TABLE stickers ADD COLUMN file_url TEXT'); } catch (err) { 
 try { db.exec('ALTER TABLE stickers ADD COLUMN mime_type TEXT'); } catch (err) { /* already present */ }
 try { db.exec('ALTER TABLE stickers ADD COLUMN is_animated INTEGER NOT NULL DEFAULT 0'); } catch (err) { /* already present */ }
 try { db.exec('ALTER TABLE stickers ADD COLUMN order_index INTEGER NOT NULL DEFAULT 0'); } catch (err) { /* already present */ }
+/* v4.2: per-user chat state. Archived chats live on the membership row, not on the chat, so
+   one person archiving a family group does not hide it for everybody. */
+try { db.exec('ALTER TABLE chat_members ADD COLUMN archived INTEGER NOT NULL DEFAULT 0'); } catch (err) { /* already present */ }
+/* v4.2: a track pinned to a profile, like Telegram's profile music. */
+try { db.exec('ALTER TABLE users ADD COLUMN pinned_track_media_id TEXT'); } catch (err) { /* already present */ }
+/* v4.2: a call can now have more than two sides; callee_id keeps its old meaning (the peer of
+   a 1:1 call) and becomes 0 for a group call. */
+try { db.exec("ALTER TABLE calls ADD COLUMN group_mode INTEGER NOT NULL DEFAULT 0"); } catch (err) { /* already present */ }
 
 /* A user keeps their own list/order of installed packs. The builtin pack is installed for
    everybody on first boot, and existing owners are backfilled so nothing disappears. */
@@ -520,6 +569,19 @@ function clearSessionCookie(res) {
 }
 
 
+function pinnedTrackFor(row) {
+  if (!row || !row.pinned_track_media_id) return null;
+  const m = db.prepare('SELECT * FROM media WHERE id = ?').get(row.pinned_track_media_id);
+  if (!m) return null;
+  return {
+    id: m.id,
+    url: '/media/' + m.id,
+    name: m.name || 'Pinned track',
+    mime: m.mime,
+    duration: m.duration,
+  };
+}
+
 function publicUser(row) {
   if (!row) return null;
   return {
@@ -531,6 +593,7 @@ function publicUser(row) {
     avatarUrl: row.avatar_media_id ? '/media/' + row.avatar_media_id : null,
     lastSeen: row.last_seen,
     online: isOnline(row.id),
+    pinnedTrack: pinnedTrackFor(row),
   };
 }
 
@@ -728,6 +791,8 @@ function chatPayload(chatId, viewerId) {
 
   const members = chatMembers(chatId);
   const other = chat.type === 'dm' ? members.find((m) => m.id !== viewerId) || null : null;
+  /* A DM with only yourself is Saved Messages: Telegram's personal cloud chat. */
+  const self = chat.type === 'dm' && !other;
   const last = db
     .prepare('SELECT * FROM messages WHERE chat_id = ? AND deleted_at IS NULL ORDER BY seq DESC LIMIT 1')
     .get(chatId);
@@ -740,24 +805,26 @@ function chatPayload(chatId, viewerId) {
   return {
     id: chat.id,
     type: chat.type,
-    title: chat.type === 'dm' ? (other ? other.displayName : 'Saved messages') : chat.title,
+    title: chat.type === 'dm' ? (other ? other.displayName : 'Saved Messages') : chat.title,
+    isSelf: self,
     ownerId: chat.owner_id,
     createdAt: chat.created_at,
     lastSeq: chat.last_seq,
     role: mem.role,
     lastReadSeq: mem.last_read_seq,
+    archived: !!mem.archived,
     members,
     other,
     unread,
     mutedUntil: mem.muted_until || null,
     muted: !!(mem.muted_until && mem.muted_until > now()),
-    lastMessage: last ? serializeMessage(last) : null,
+    lastMessage: last ? serializeMessage(last, viewerId) : null,
     pinnedCount: db.prepare('SELECT COUNT(*) AS c FROM pins WHERE chat_id = ?').get(chatId).c,
-    color: other ? other.color : chat.type === 'channel' ? '#6c8ebf' : '#5aa9e6',
+    color: self ? '#7f91a3' : other ? other.color : chat.type === 'channel' ? '#6c8ebf' : '#5aa9e6',
   };
 }
 
-function serializeMessage(row) {
+function serializeMessage(row, viewerId) {
   if (!row) return null;
   const sender = row.sender_id ? userById(row.sender_id) : null;
   const media = row.media_id ? db.prepare('SELECT * FROM media WHERE id = ?').get(row.media_id) : null;
@@ -794,6 +861,42 @@ function serializeMessage(row) {
     const f = userById(row.forwarded_from);
     forwardedFrom = f ? f.display_name : 'Deleted';
   }
+  let poll = null;
+  if (row.type === 'poll') {
+    const p = db.prepare('SELECT * FROM polls WHERE message_id = ?').get(row.id);
+    if (p) {
+      const options = db
+        .prepare('SELECT id, position, text FROM poll_options WHERE message_id = ? ORDER BY position')
+        .all(row.id);
+      const votes = db
+        .prepare('SELECT option_id, user_id FROM poll_votes WHERE message_id = ?')
+        .all(row.id);
+      const byOption = new Map();
+      for (const v of votes) {
+        if (!byOption.has(v.option_id)) byOption.set(v.option_id, []);
+        byOption.get(v.option_id).push(v.user_id);
+      }
+      poll = {
+        question: p.question,
+        multiple: !!p.multiple,
+        anonymous: !!p.anonymous,
+        totalVoters: new Set(votes.map((v) => v.user_id)).size,
+        options: options.map((o) => {
+          const voters = byOption.get(o.id) || [];
+          return {
+            id: o.id,
+            text: o.text,
+            votes: voters.length,
+            /* An anonymous poll must not tell every member who picked what. The full list goes
+               only to the viewer's own copy of the message, which is why this cannot be one
+               broadcast payload; a named poll ships the real names to everyone. */
+            voters: p.anonymous ? voters.filter((id) => id === viewerId) : voters,
+            mine: viewerId ? voters.includes(viewerId) : false,
+          };
+        }),
+      };
+    }
+  }
   return {
     id: row.id,
     chatId: row.chat_id,
@@ -823,6 +926,7 @@ function serializeMessage(row) {
       : null,
     reply,
     forwardedFrom,
+    poll,
     reactions: Array.from(grouped, ([emoji, users]) => ({ emoji, users })),
     pinned: !!db.prepare('SELECT 1 FROM pins WHERE message_id = ?').get(row.id),
     createdAt: row.created_at,
@@ -836,6 +940,32 @@ function membership(chatId, userId) {
   return db
     .prepare('SELECT * FROM chat_members WHERE chat_id = ? AND user_id = ?')
     .get(chatId, userId) || null;
+}
+
+/* Telegram's "Saved Messages": a DM whose only member is you, used as personal cloud storage.
+   Created once per account and reused; chatPayload exposes it under the Saved Messages name. */
+function ensureSelfChat(userId) {
+  const existing = db
+    .prepare(
+      `SELECT c.id FROM chats c
+         JOIN chat_members cm ON cm.chat_id = c.id
+        WHERE c.type = 'dm' AND cm.user_id = ?
+          AND (SELECT COUNT(*) FROM chat_members WHERE chat_id = c.id) = 1
+        LIMIT 1`
+    )
+    .get(userId);
+  if (existing) return existing.id;
+  const t = now();
+  let chatId;
+  tx(() => {
+    const info = db
+      .prepare("INSERT INTO chats(type,title,owner_id,created_at,last_seq) VALUES('dm',NULL,?,?,0)")
+      .run(userId, t);
+    chatId = Number(info.lastInsertRowid);
+    db.prepare("INSERT INTO chat_members(chat_id,user_id,role,joined_at) VALUES(?,?,'owner',?)")
+      .run(chatId, userId, t);
+  });
+  return chatId;
 }
 
 function canModerate(chat, mem) {
@@ -860,12 +990,15 @@ function createMessage(opts) {
   if (!mem) throw httpError(403, 'Not a member of this chat');
   if (!canPost(chat, mem)) throw httpError(403, 'Only admins can post here');
 
-  const type = ['text', 'image', 'video', 'video_note', 'voice', 'audio', 'file', 'sticker'].includes(opts.type)
+  const type = ['text', 'image', 'video', 'video_note', 'voice', 'audio', 'file', 'sticker', 'poll'].includes(opts.type)
     ? opts.type
     : 'text';
   const text = cleanText(opts.text, MAX_TEXT);
   if (type === 'text' && !text) throw httpError(400, 'Message is empty');
-  if (type !== 'text' && !opts.mediaId) throw httpError(400, 'Media required');
+  if (type !== 'text' && type !== 'poll' && !opts.mediaId) throw httpError(400, 'Media required');
+  if (type === 'poll' && (!text || !Array.isArray(opts.pollOptions) || opts.pollOptions.length < 2)) {
+    throw httpError(400, 'A poll needs a question and two options');
+  }
 
   if (opts.mediaId && !db.prepare('SELECT 1 FROM media WHERE id = ?').get(opts.mediaId)) {
     throw httpError(400, 'Unknown media');
@@ -874,7 +1007,7 @@ function createMessage(opts) {
     const dup = db
       .prepare('SELECT * FROM messages WHERE sender_id = ? AND client_id = ?')
       .get(user.id, opts.clientId);
-    if (dup) return { message: serializeMessage(dup), seq: dup.seq };
+    if (dup) return { message: serializeMessage(dup, user.id), seq: dup.seq };
   }
 
   let replyTo = opts.replyTo ? Number(opts.replyTo) : null;
@@ -913,10 +1046,19 @@ function createMessage(opts) {
       'UPDATE chat_members SET last_read_seq = MAX(last_read_seq, ?), last_delivered_seq = MAX(last_delivered_seq, ?) WHERE chat_id = ? AND user_id = ?'
     ).run(seq, seq, chatId, user.id);
     row = db.prepare('SELECT * FROM messages WHERE id = ?').get(Number(info.lastInsertRowid));
+    if (type === 'poll') {
+      db.prepare('INSERT INTO polls(message_id,chat_id,question,multiple,anonymous) VALUES(?,?,?,?,?)')
+        .run(row.id, chatId, text, opts.pollMultiple ? 1 : 0, opts.pollAnonymous === false ? 0 : 1);
+      const ins = db.prepare('INSERT INTO poll_options(message_id,position,text) VALUES(?,?,?)');
+      opts.pollOptions.slice(0, 10).forEach((label, i) => {
+        const clean = cleanText(label, 100);
+        if (clean) ins.run(row.id, i, clean);
+      });
+    }
   });
 
-  const message = serializeMessage(row);
-  io.to('chat:' + chatId).emit('message:new', { chatId, message });
+  const message = serializeMessage(row, user.id);
+  emitMessage(chatId, 'message:new', row);
 
   for (const m of chatMembers(chatId)) {
     if (m.id === user.id) continue;
@@ -946,7 +1088,7 @@ function systemMessage(chatId, text) {
       .run(chatId, seq, 'system', cleanText(text, 300), now());
     row = db.prepare('SELECT * FROM messages WHERE id = ?').get(Number(info.lastInsertRowid));
   });
-  io.to('chat:' + chatId).emit('message:new', { chatId, message: serializeMessage(row) });
+  emitMessage(chatId, 'message:new', row);
 }
 
 function attachSocketsToChat(chatId, userIds) {
@@ -958,6 +1100,31 @@ function attachSocketsToChat(chatId, userIds) {
 function emitChatUpdated(chatId) {
   for (const m of chatMembers(chatId)) {
     io.to('user:' + m.id).emit('chat:updated', chatPayload(chatId, m.id));
+  }
+}
+
+/* Who voted for what is the one part of a message that differs per reader: an anonymous poll
+   marks your own choice but must not name anyone else. Such a message is emitted per member;
+   everything else is identical for the whole room and goes out once. */
+function emitMessage(chatId, event, row) {
+  if (!row || row.type !== 'poll') {
+    io.to('chat:' + chatId).emit(event, { chatId, message: serializeMessage(row) });
+    return;
+  }
+  for (const m of chatMembers(chatId)) {
+    io.to('user:' + m.id).emit(event, { chatId, message: serializeMessage(row, m.id) });
+  }
+}
+
+function emitPins(chatId) {
+  for (const m of chatMembers(chatId)) {
+    const pins = db
+      .prepare('SELECT message_id FROM pins WHERE chat_id = ? ORDER BY pinned_at DESC LIMIT 50')
+      .all(chatId)
+      .map((p) => db.prepare('SELECT * FROM messages WHERE id = ?').get(p.message_id))
+      .filter(Boolean)
+      .map((row) => serializeMessage(row, m.id));
+    io.to('user:' + m.id).emit('pins:updated', { chatId, pins });
   }
 }
 
@@ -1372,6 +1539,8 @@ app.post('/api/register', (req, res) => {
       )
       .run(username, displayName, hashPassword(password), colorFor(username), t, t);
     const user = userById(Number(info.lastInsertRowid));
+    /* Every account gets its Saved Messages chat immediately, so it is there on first open. */
+    try { ensureSelfChat(user.id); } catch (err) { console.error('[self-chat]', err.message); }
     const remember = req.body.remember !== false;
     const token = createSession(user.id, remember);
     setSessionCookie(req, res, token, remember);
@@ -1517,6 +1686,36 @@ app.post(
   }
 );
 
+/* Upload a track for the profile without attaching it to a chat. The avatar route above
+   exists for the same reason: a profile field should not require an open chat. */
+app.post(
+  '/api/me/track',
+  requireAuth,
+  express.raw({ type: () => true, limit: '20mb' }),
+  (req, res) => {
+    if (!uploadGate(req, res)) return;
+    try {
+      const buf = req.body;
+      if (!Buffer.isBuffer(buf) || buf.length < 32) return res.status(400).json({ error: 'Empty upload' });
+      const mime = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+      if (!/^audio\/(mpeg|mp4|ogg|wav|x-wav|aac|flac|webm|oga)$/.test(mime)) {
+        return res.status(415).json({ error: 'Use MP3, M4A, OGG or WAV' });
+      }
+      if (buf.length > LIMITS.audio) return res.status(413).json({ error: 'Track too large' });
+      const name = cleanText(req.query.name, 120).replace(/[\/\\]/g, '_') || 'Pinned track';
+      const id = crypto.randomBytes(16).toString('hex');
+      storeMedia(id, 'audio', buf);
+      db.prepare(
+        'INSERT INTO media(id,owner_id,kind,mime,size,name,created_at) VALUES(?,?,?,?,?,?,?)'
+      ).run(id, req.user.id, 'audio', mime, buf.length, name, now());
+      res.json({ media: { id, kind: 'audio', mime, size: buf.length, name } });
+    } catch (err) {
+      console.error('[track]', err);
+      res.status(500).json({ error: 'Upload failed' });
+    }
+  }
+);
+
 app.post('/api/me/password', requireAuth, (req, res) => {
   try {
     const current = String(req.body.currentPassword || '');
@@ -1538,6 +1737,27 @@ app.post('/api/me/password', requireAuth, (req, res) => {
     console.error('[password]', err);
     return res.status(500).json({ error: 'Could not change password' });
   }
+});
+
+/* A song pinned to the profile, like Telegram's profile music. The track must be an audio
+   file the user already uploaded, so it is covered by the same size/MIME checks as every
+   other upload and cannot point at someone else's file. */
+app.put('/api/me/pinned-track', requireAuth, (req, res) => {
+  const raw = req.body && req.body.mediaId;
+  const mediaId = raw ? cleanText(raw, 64) : null;
+  if (mediaId) {
+    const media = db.prepare('SELECT * FROM media WHERE id = ?').get(mediaId);
+    if (!media || media.owner_id !== req.user.id) {
+      return res.status(400).json({ error: 'Pick a track you uploaded' });
+    }
+    if (!/^audio\//.test(media.mime)) {
+      return res.status(415).json({ error: 'Only audio files can be pinned' });
+    }
+  }
+  db.prepare('UPDATE users SET pinned_track_media_id = ? WHERE id = ?').run(mediaId, req.user.id);
+  const updated = publicUser(userById(req.user.id));
+  io.emit('user:updated', updated);
+  res.json({ user: updated });
 });
 
 app.get('/api/users', requireAuth, (req, res) => {
@@ -1574,6 +1794,11 @@ app.post('/api/chats', requireAuth, (req, res) => {
     const me = req.user;
 
     if (type === 'dm') {
+      /* `self: true` is Saved Messages. It is created once and returned on every later call. */
+      if (req.body.self) {
+        const chatId = ensureSelfChat(me.id);
+        return res.json({ chat: chatPayload(chatId, me.id) });
+      }
       const username = cleanText(req.body.username, 24).toLowerCase().replace(/^@/, '');
       const other = db.prepare('SELECT * FROM users WHERE username = ?').get(username);
       if (!other) return res.status(404).json({ error: 'User not found' });
@@ -1660,7 +1885,7 @@ app.get('/api/chats/:id', requireAuth, (req, res) => {
     .all(chat.id)
     .map((p) => db.prepare('SELECT * FROM messages WHERE id = ?').get(p.message_id))
     .filter(Boolean)
-    .map(serializeMessage);
+    .map((row) => serializeMessage(row, req.user.id));
   res.json({ chat, pins });
 });
 
@@ -1775,7 +2000,10 @@ app.get('/api/chats/:id/messages', requireAuth, (req, res) => {
   sql += ' ORDER BY seq DESC LIMIT ?';
   params.push(limit);
   const rows = db.prepare(sql).all(...params).reverse();
-  res.json({ messages: rows.map(serializeMessage), hasMore: rows.length === limit });
+  res.json({
+    messages: rows.map((row) => serializeMessage(row, req.user.id)),
+    hasMore: rows.length === limit,
+  });
 });
 
 app.post('/api/chats/:id/messages', requireAuth, (req, res) => {
@@ -1788,11 +2016,50 @@ app.post('/api/chats/:id/messages', requireAuth, (req, res) => {
       mediaId: req.body.mediaId,
       replyTo: req.body.replyTo,
       clientId: cleanText(req.body.clientId, 64) || null,
+      pollOptions: req.body.pollOptions,
+      pollMultiple: req.body.multiple,
+      pollAnonymous: req.body.anonymous,
     });
     res.json(result);
   } catch (err) {
     res.status(err.status || 500).json({ error: err.message || 'Send failed' });
   }
+});
+
+/* Cast or retract a vote. `optionId` is required; `multiple` polls accept several options. */
+app.post('/api/messages/:id/vote', requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  const msg = db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
+  if (!msg || msg.deleted_at || msg.type !== 'poll') {
+    return res.status(404).json({ error: 'Poll not found' });
+  }
+  if (!membership(msg.chat_id, req.user.id)) return res.status(403).json({ error: 'Not a member' });
+  const poll = db.prepare('SELECT * FROM polls WHERE message_id = ?').get(id);
+  const option = db
+    .prepare('SELECT * FROM poll_options WHERE id = ? AND message_id = ?')
+    .get(Number(req.body.optionId), id);
+  if (!poll || !option) return res.status(400).json({ error: 'Unknown option' });
+
+  tx(() => {
+    const mine = db
+      .prepare('SELECT 1 FROM poll_votes WHERE message_id = ? AND option_id = ? AND user_id = ?')
+      .get(id, option.id, req.user.id);
+    /* Tapping the option you already picked withdraws the vote; tapping another option in a
+       single-choice poll replaces it. The order matters: check first, then clear. */
+    if (mine) {
+      db.prepare('DELETE FROM poll_votes WHERE message_id = ? AND option_id = ? AND user_id = ?')
+        .run(id, option.id, req.user.id);
+    } else {
+      if (!poll.multiple) {
+        db.prepare('DELETE FROM poll_votes WHERE message_id = ? AND user_id = ?').run(id, req.user.id);
+      }
+      db.prepare('INSERT INTO poll_votes(message_id,option_id,user_id,created_at) VALUES(?,?,?,?)')
+        .run(id, option.id, req.user.id, now());
+    }
+  });
+  const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
+  emitMessage(msg.chat_id, 'message:updated', row);
+  res.json({ message: serializeMessage(row, req.user.id) });
 });
 
 app.patch('/api/messages/:id', requireAuth, (req, res) => {
@@ -1811,9 +2078,9 @@ app.patch('/api/messages/:id', requireAuth, (req, res) => {
   const text = cleanText(req.body.text, MAX_TEXT);
   if (msg.type === 'text' && !text) return res.status(400).json({ error: 'Message is empty' });
   db.prepare('UPDATE messages SET text = ?, edited_at = ? WHERE id = ?').run(text || null, now(), id);
-  const updated = serializeMessage(db.prepare('SELECT * FROM messages WHERE id = ?').get(id));
-  io.to('chat:' + msg.chat_id).emit('message:updated', { chatId: msg.chat_id, message: updated });
-  res.json({ message: updated });
+  const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
+  emitMessage(msg.chat_id, 'message:updated', row);
+  res.json({ message: serializeMessage(row, req.user.id) });
 });
 
 app.delete('/api/messages/:id', requireAuth, (req, res) => {
@@ -1858,9 +2125,9 @@ app.post('/api/messages/:id/react', requireAuth, (req, res) => {
     /* one reaction per emoji per user, but allow several different emojis (Telegram behaviour) */
     db.prepare('INSERT INTO reactions(message_id,user_id,emoji,created_at) VALUES(?,?,?,?)').run(id, req.user.id, emoji, now());
   }
-  const updated = serializeMessage(db.prepare('SELECT * FROM messages WHERE id = ?').get(id));
-  io.to('chat:' + msg.chat_id).emit('message:updated', { chatId: msg.chat_id, message: updated });
-  res.json({ message: updated });
+  const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
+  emitMessage(msg.chat_id, 'message:updated', row);
+  res.json({ message: serializeMessage(row, req.user.id) });
 });
 
 app.post('/api/messages/:id/pin', requireAuth, (req, res) => {
@@ -1877,14 +2144,15 @@ app.post('/api/messages/:id/pin', requireAuth, (req, res) => {
   if (pinned) db.prepare('DELETE FROM pins WHERE message_id = ?').run(id);
   else db.prepare('INSERT INTO pins(chat_id,message_id,pinned_by,pinned_at) VALUES(?,?,?,?)').run(msg.chat_id, id, req.user.id, now());
 
-  const pins = db
-    .prepare('SELECT message_id FROM pins WHERE chat_id = ? ORDER BY pinned_at DESC LIMIT 50')
-    .all(msg.chat_id)
-    .map((p) => db.prepare('SELECT * FROM messages WHERE id = ?').get(p.message_id))
-    .filter(Boolean)
-    .map(serializeMessage);
-  io.to('chat:' + msg.chat_id).emit('pins:updated', { chatId: msg.chat_id, pins });
-  res.json({ pins });
+  emitPins(msg.chat_id);
+  res.json({
+    pins: db
+      .prepare('SELECT message_id FROM pins WHERE chat_id = ? ORDER BY pinned_at DESC LIMIT 50')
+      .all(msg.chat_id)
+      .map((p) => db.prepare('SELECT * FROM messages WHERE id = ?').get(p.message_id))
+      .filter(Boolean)
+      .map((row) => serializeMessage(row, req.user.id)),
+  });
 });
 
 app.post('/api/messages/:id/forward', requireAuth, (req, res) => {
@@ -1988,6 +2256,22 @@ app.post('/api/chats/:id/mute', requireAuth, (req, res) => {
   res.json({ ok: true, mutedUntil: until });
 });
 
+/* Archive hides a chat from the main list for this user only; nothing is deleted and the
+   other members never learn about it. One endpoint, because the client toggles. */
+app.post('/api/chats/:id/archive', requireAuth, (req, res) => {
+  const chatId = Number(req.params.id);
+  const mem = membership(chatId, req.user.id);
+  if (!mem) return res.status(404).json({ error: 'Chat not found' });
+  const archived = req.body && req.body.archived !== undefined
+    ? !!req.body.archived
+    : !mem.archived;
+  db.prepare('UPDATE chat_members SET archived = ? WHERE chat_id = ? AND user_id = ?')
+    .run(archived ? 1 : 0, chatId, req.user.id);
+  const chat = chatPayload(chatId, req.user.id);
+  io.to('user:' + req.user.id).emit('chat:updated', chat);
+  res.json({ ok: true, archived, chat });
+});
+
 /* Clear history for me only: messages are hidden from my list, untouched for everyone else. */
 app.delete('/api/chats/:id/messages', requireAuth, (req, res) => {
   const chatId = Number(req.params.id);
@@ -2012,7 +2296,7 @@ app.get('/api/chats/:id/search', requireAuth, (req, res) => {
         ORDER BY seq DESC LIMIT 50`
     )
     .all(chatId, '%' + q.replace(/[%_]/g, (c) => '\\' + c) + '%', req.user.id);
-  res.json({ messages: rows.map(serializeMessage) });
+  res.json({ messages: rows.map((row) => serializeMessage(row, req.user.id)) });
 });
 
 /* ------------------------------------------------------------------ */
@@ -2229,16 +2513,56 @@ io.use((socket, next) => {
 
 const callTimers = new Map();
 
+/* Caps for a mesh call. A mesh of n people is n(n−1)/2 peer connections and every phone
+   uploads its stream n−1 times, so on home Wi-Fi and mobile data the honest ceiling is low.
+   Enforced here as well as in the UI, because a client can always send the event itself. */
+const CALL_LIMITS = { audio: 6, video: 4 };
+
+function callParticipants(id) {
+  return db
+    .prepare(
+      `SELECT cp.user_id, cp.state, cp.joined_at, cp.left_at
+         FROM call_participants cp WHERE cp.call_id = ? ORDER BY cp.joined_at`
+    )
+    .all(id)
+    .map((p) => {
+      const u = publicUser(userById(p.user_id));
+      return {
+        id: p.user_id,
+        state: p.state,
+        joinedAt: p.joined_at,
+        leftAt: p.left_at,
+        displayName: u ? u.displayName : 'Deleted',
+        color: u ? u.color : '#555',
+        online: isOnline(p.user_id),
+      };
+    });
+}
+
+/* Everyone who should hear about this call: every invited participant, whether or not they
+   have joined yet. A 1:1 call is just a two-row case of the same table. */
+function callAudience(id) {
+  return db
+    .prepare('SELECT user_id FROM call_participants WHERE call_id = ?')
+    .all(id)
+    .map((r) => r.user_id);
+}
+
 function callPayload(id) {
   const call = db.prepare('SELECT * FROM calls WHERE id = ?').get(id);
   if (!call) return null;
+  const participants = callParticipants(id);
+  const live = participants.filter((p) => p.state === 'joined');
   return {
     id: call.id,
     chatId: call.chat_id,
     kind: call.kind,
     status: call.status,
+    group: !!call.group_mode,
     caller: publicUser(userById(call.caller_id)),
-    callee: publicUser(userById(call.callee_id)),
+    callee: call.callee_id ? publicUser(userById(call.callee_id)) : null,
+    participants,
+    joinedCount: live.length,
     createdAt: call.created_at,
     startedAt: call.started_at,
   };
@@ -2247,7 +2571,7 @@ function callPayload(id) {
 function emitCall(id, event, extra) {
   const call = callPayload(id);
   if (!call) return;
-  for (const uid of [call.caller.id, call.callee.id]) {
+  for (const uid of callAudience(id)) {
     io.to('user:' + uid).emit(event, Object.assign({ call }, extra || {}));
   }
 }
@@ -2255,6 +2579,20 @@ function emitCall(id, event, extra) {
 function fmtCallDuration(ms) {
   const total = Math.max(0, Math.round((Number(ms) || 0) / 1000));
   return Math.floor(total / 60) + ':' + String(total % 60).padStart(2, '0');
+}
+
+function setParticipantState(callId, userId, state) {
+  const t = now();
+  if (state === 'joined') {
+    db.prepare(
+      `INSERT INTO call_participants(call_id,user_id,state,joined_at) VALUES(?,?,'joined',?)
+       ON CONFLICT(call_id,user_id) DO UPDATE SET state='joined', joined_at=COALESCE(call_participants.joined_at, excluded.joined_at), left_at=NULL`
+    ).run(callId, userId, t);
+  } else {
+    db.prepare(
+      'UPDATE call_participants SET state = ?, left_at = ? WHERE call_id = ? AND user_id = ?'
+    ).run(state, state === 'left' || state === 'declined' ? t : null, callId, userId);
+  }
 }
 
 function endCall(id, reason, status) {
@@ -2274,11 +2612,18 @@ function endCall(id, reason, status) {
 
   if (call.chat_id) {
     const label = call.kind === 'video' ? 'Video call' : 'Audio call';
+    const joiner = db
+      .prepare("SELECT COUNT(*) AS c FROM call_participants WHERE call_id = ? AND state = 'joined'")
+      .get(id).c;
     let text;
     if (status === 'declined') text = 'Declined ' + label.toLowerCase();
     else if (status === 'missed') text = 'Missed ' + label.toLowerCase();
-    else if (call.started_at) text = label + ' · ' + fmtCallDuration(endedAt - call.started_at);
-    else text = 'Cancelled ' + label.toLowerCase();
+    else if (call.started_at) {
+      const dur = fmtCallDuration(endedAt - call.started_at);
+      text = call.group_mode
+        ? label + ' · ' + Math.max(1, joiner) + ' people · ' + dur
+        : label + ' · ' + dur;
+    } else text = 'Cancelled ' + label.toLowerCase();
     systemMessage(call.chat_id, text);
   }
 }
@@ -2305,14 +2650,27 @@ io.on('connection', (socket) => {
      notification actually ring instead of dropping the user into an empty chat. */
   try {
     const ringing = db
-      .prepare("SELECT id, caller_id, callee_id FROM calls WHERE status = 'ringing' AND (caller_id = ? OR callee_id = ?)")
-      .all(uid, uid);
+      .prepare(
+        `SELECT c.id, c.caller_id FROM calls c
+           JOIN call_participants cp ON cp.call_id = c.id
+          WHERE cp.user_id = ? AND cp.state = 'invited' AND c.status = 'ringing'`
+      )
+      .all(uid);
     for (const row of ringing) {
       const call = callPayload(row.id);
       if (!call) continue;
-      if (row.callee_id === uid) socket.emit('call:incoming', { call });
-      else socket.emit('call:ringing', { call });
+      if (row.caller_id === uid) socket.emit('call:ringing', { call });
+      else socket.emit('call:incoming', { call });
     }
+    /* Rejoining a call that is already running: a phone that reloaded the page mid-call. */
+    const active = db
+      .prepare(
+        `SELECT c.id FROM calls c
+           JOIN call_participants cp ON cp.call_id = c.id
+          WHERE cp.user_id = ? AND cp.state = 'joined' AND c.status = 'active'`
+      )
+      .all(uid);
+    for (const row of active) socket.emit('call:resumed', { call: callPayload(row.id) });
   } catch (err) {
     console.warn('[call] replay', err.message);
   }
@@ -2332,6 +2690,9 @@ io.on('connection', (socket) => {
         mediaId: payload && payload.mediaId,
         replyTo: payload && payload.replyTo,
         clientId: cleanText(payload && payload.clientId, 64) || null,
+        pollOptions: payload && payload.pollOptions,
+        pollMultiple: payload && payload.multiple,
+        pollAnonymous: payload && payload.anonymous,
       });
       if (typeof ack === 'function') ack({ ok: true, message: result.message });
     } catch (err) {
@@ -2363,55 +2724,99 @@ io.on('connection', (socket) => {
     io.to('chat:' + chatId).emit('read', { chatId, userId: uid, seq });
   });
 
-  /* ---------------- calls ---------------- */
+  /* ---------------- calls ----------------
+     One code path for 1:1 and group. `call_participants` is the roster; a 1:1 call simply
+     has two rows. Everyone joins the same socket room, so a new participant's offer reaches
+     the whole mesh and the mesh speakers ignore offers that are not addressed to them. */
   socket.on('call:start', (payload, ack) => {
     const fail = (msg) => { if (typeof ack === 'function') ack({ ok: false, error: msg }); };
     try {
       const chatId = Number(payload && payload.chatId);
+      const kind = payload && payload.kind === 'video' ? 'video' : 'audio';
       const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
-      if (!chat || chat.type !== 'dm') return fail('Calls are only available in direct chats');
-      if (!membership(chatId, uid)) return fail('Not a member');
-      const other = db
-        .prepare('SELECT user_id FROM chat_members WHERE chat_id = ? AND user_id <> ?')
-        .get(chatId, uid);
-      if (!other) return fail('No peer');
-      /* An offline callee is fine as long as there is a push subscription to wake: the
-         call rings for 35 s, a Web Push with high urgency opens the call screen, and a
-         socket that connects later gets the ringing call replayed. Without any device to
-         notify, fail immediately instead of leaving the caller on a silent 35 s ring. */
-      if (!isOnline(other.user_id) && !pushSubscriptionsFor(other.user_id).length) {
-        return fail('User is offline');
+      if (!chat || (chat.type !== 'dm' && chat.type !== 'group')) {
+        return fail('Calls are available in direct and group chats');
       }
+      if (!membership(chatId, uid)) return fail('Not a member');
+
+      const others = db
+        .prepare('SELECT user_id FROM chat_members WHERE chat_id = ? AND user_id <> ?')
+        .all(chatId, uid)
+        .map((r) => r.user_id);
+      if (!others.length) return fail('No one to call');
+      if (others.length + 1 > CALL_LIMITS[kind]) {
+        return fail(kind === 'video'
+          ? 'A group video call is limited to ' + CALL_LIMITS.video + ' people on this server'
+          : 'A group call is limited to ' + CALL_LIMITS.audio + ' people on this server');
+      }
+      /* Busy is checked against the roster, so somebody already on a call anywhere cannot be
+         rung by a second caller. */
+      const roster = others.concat(uid);
       const busy = db
-        .prepare("SELECT id FROM calls WHERE status IN ('ringing','active') AND (caller_id = ? OR callee_id = ? OR caller_id = ? OR callee_id = ?)")
-        .get(uid, uid, other.user_id, other.user_id);
-      if (busy) return fail('Busy');
+        .prepare(
+          `SELECT DISTINCT cp.user_id FROM call_participants cp
+             JOIN calls c ON c.id = cp.call_id
+            WHERE c.status IN ('ringing','active') AND cp.user_id IN (${roster.map(() => '?').join(',')})`
+        )
+        .all(...roster);
+      if (busy.length) {
+        return fail(busy.some((b) => b.user_id === uid) ? 'You are already in a call' : 'Someone is already in a call');
+      }
+      /* An offline peer is fine if a push subscription can wake it; otherwise the call rings
+         into the void for 35 s. For a group, one reachable device is enough to start. */
+      const reachable = others.some((id) => isOnline(id) || pushSubscriptionsFor(id).length);
+      if (!reachable) return fail('Everyone is offline');
 
       const id = crypto.randomUUID();
-      db.prepare(
-        "INSERT INTO calls(id,chat_id,caller_id,callee_id,kind,status,created_at) VALUES(?,?,?,?,?,'ringing',?)"
-      ).run(id, chatId, uid, other.user_id, payload.kind === 'video' ? 'video' : 'audio', now());
+      const t = now();
+      const group = chat.type === 'group' ? 1 : 0;
+      const calleeId = group ? 0 : others[0];
+      tx(() => {
+        db.prepare(
+          'INSERT INTO calls(id,chat_id,caller_id,callee_id,kind,status,created_at,group_mode) VALUES(?,?,?,?,?,\'ringing\',?,?)'
+        ).run(id, chatId, uid, calleeId, kind, t, group);
+        const ins = db.prepare(
+          "INSERT INTO call_participants(call_id,user_id,state) VALUES(?,?,'invited')"
+        );
+        ins.run(id, uid);
+        for (const other of others) ins.run(id, other);
+        setParticipantState(id, uid, 'joined');
+      });
 
+      /* The caller and everyone who is already on the line see "ringing"; the invited see the
+         incoming screen. The caller joins immediately so the mesh can form around it. */
       const call = callPayload(id);
       io.to('user:' + uid).emit('call:ringing', { call });
-      io.to('user:' + other.user_id).emit('call:incoming', { call });
-
-      /* Wake a closed browser with a push notification (call payload is high urgency). */
-      sendPushToUser(other.user_id, {
-        title: call.kind === 'video' ? 'Incoming video call' : 'Incoming call',
-        body: (user.display_name || 'Nest') + ' is calling',
-        tag: 'nest-call-' + id,
-        chatId,
-        callId: id,
-        kind: call.kind,
-        icon: '/icon-192.png',
-        urgency: 'high',
-      }).catch(() => {});
+      for (const other of others) {
+        io.to('user:' + other).emit('call:incoming', { call });
+        sendPushToUser(other, {
+          title: kind === 'video' ? 'Incoming video call' : 'Incoming call',
+          body: (user.display_name || 'Nest') + ' is calling' +
+            (chat.type === 'group' ? ' · ' + (chat.title || 'Group') : ''),
+          tag: 'nest-call-' + id,
+          chatId,
+          callId: id,
+          kind,
+          icon: '/icon-192.png',
+          urgency: 'high',
+        }).catch(() => {});
+      }
 
       const timer = setTimeout(() => {
         callTimers.delete(id);
         const cur = db.prepare('SELECT status FROM calls WHERE id = ?').get(id);
-        if (cur && cur.status === 'ringing') endCall(id, 'missed', 'missed');
+        if (!cur || cur.status !== 'ringing') return;
+        /* A 1:1 call that nobody answered is missed; a group call where nobody joined is
+           just cancelled, and a group with at least the caller keeps going. */
+        const joined = db
+          .prepare("SELECT COUNT(*) AS c FROM call_participants WHERE call_id = ? AND state = 'joined'")
+          .get(id).c;
+        if (group && joined > 1) {
+          db.prepare("UPDATE calls SET status = 'active', started_at = COALESCE(started_at, ?) WHERE id = ?")
+            .run(now(), id);
+          return;
+        }
+        endCall(id, group ? 'cancelled' : 'missed', group ? 'ended' : 'missed');
       }, 35000);
       callTimers.set(id, timer);
       if (typeof ack === 'function') ack({ ok: true, call });
@@ -2421,32 +2826,74 @@ io.on('connection', (socket) => {
     }
   });
 
+  const isParticipant = (call, userId) => !!(call && db
+    .prepare('SELECT 1 FROM call_participants WHERE call_id = ? AND user_id = ?')
+    .get(call.id, userId));
+
   socket.on('call:accept', (payload, ack) => {
     const id = payload && payload.callId;
     const call = db.prepare('SELECT * FROM calls WHERE id = ?').get(id);
-    if (!call || call.callee_id !== uid || call.status !== 'ringing') {
+    if (!call || !['ringing', 'active'].includes(call.status) || !isParticipant(call, uid)) {
       if (typeof ack === 'function') ack({ ok: false });
       return;
     }
-    db.prepare("UPDATE calls SET status = 'active', started_at = ? WHERE id = ?").run(now(), id);
+    const joined = db
+      .prepare("SELECT COUNT(*) AS c FROM call_participants WHERE call_id = ? AND state = 'joined'")
+      .get(id).c;
+    if (joined >= CALL_LIMITS[call.kind]) {
+      if (typeof ack === 'function') ack({ ok: false, error: 'This call is full' });
+      return;
+    }
+    db.prepare(
+      `UPDATE calls SET status = 'active', started_at = COALESCE(started_at, ?) WHERE id = ?`
+    ).run(now(), id);
+    setParticipantState(id, uid, 'joined');
     const timer = callTimers.get(id);
-    if (timer) { clearTimeout(timer); callTimers.delete(id); }
-    emitCall(id, 'call:accepted');
+    /* A 1:1 call stops ringing the moment it is answered. A group keeps the ring open so
+       late joiners still get an invite, and the timer above handles "nobody joined". */
+    if (timer && !call.group_mode) { clearTimeout(timer); callTimers.delete(id); }
+    emitCall(id, 'call:accepted', { joinedUserId: uid });
+    emitCall(id, 'call:roster');
     if (typeof ack === 'function') ack({ ok: true, call: callPayload(id) });
   });
 
   socket.on('call:decline', (payload) => {
     const id = payload && payload.callId;
     const call = db.prepare('SELECT * FROM calls WHERE id = ?').get(id);
-    if (!call || call.callee_id !== uid || call.status !== 'ringing') return;
-    endCall(id, 'declined', 'declined');
+    if (!call || !['ringing', 'active'].includes(call.status) || !isParticipant(call, uid)) return;
+    setParticipantState(id, uid, 'declined');
+    emitCall(id, 'call:roster');
+    const left = db
+      .prepare("SELECT COUNT(*) AS c FROM call_participants WHERE call_id = ? AND state IN ('invited','joined')")
+      .get(id).c;
+    /* A 1:1 decline ends the call. In a group the call lives on for everyone else. */
+    if (!call.group_mode) endCall(id, 'declined', 'declined');
+    else if (left === 0) endCall(id, 'ended', 'ended');
+  });
+
+  /* Leaving is not ending: a group call continues for the rest. A 1:1 'leave' means hang up.
+     A group call without the person who started it has nobody to keep the roster together,
+     so the starter leaving ends it for everybody. */
+  socket.on('call:leave', (payload) => {
+    const id = payload && payload.callId;
+    const call = db.prepare('SELECT * FROM calls WHERE id = ?').get(id);
+    if (!call || !isParticipant(call, uid)) return;
+    if (!call.group_mode) return endCall(id, 'ended', 'ended');
+    if (call.caller_id === uid) return endCall(id, 'ended', 'ended');
+    setParticipantState(id, uid, 'left');
+    emitCall(id, 'call:roster');
+    const joined = db
+      .prepare("SELECT COUNT(*) AS c FROM call_participants WHERE call_id = ? AND state = 'joined'")
+      .get(id).c;
+    if (joined === 0) endCall(id, 'ended', 'ended');
   });
 
   socket.on('call:end', (payload) => {
     const id = payload && payload.callId;
     const call = db.prepare('SELECT * FROM calls WHERE id = ?').get(id);
-    if (!call) return;
-    if (call.caller_id !== uid && call.callee_id !== uid) return;
+    if (!call || !isParticipant(call, uid)) return;
+    /* Only the person who started a group call (or anyone in a 1:1) can end it for all. */
+    if (call.group_mode && call.caller_id !== uid) return;
     endCall(id, 'ended', 'ended');
   });
 
@@ -2454,13 +2901,18 @@ io.on('connection', (socket) => {
     const callId = payload && payload.callId;
     const call = db.prepare('SELECT * FROM calls WHERE id = ?').get(callId);
     if (!call || !['ringing', 'active'].includes(call.status)) return;
-    if (call.caller_id !== uid && call.callee_id !== uid) return;
-    const other = call.caller_id === uid ? call.callee_id : call.caller_id;
-    io.to('user:' + other).emit('rtc:signal', {
-      callId,
-      fromUserId: uid,
-      data: payload.data,
-    });
+    if (!isParticipant(call, uid)) return;
+    /* An offer is addressed to one peer in a mesh; everything else goes to the whole roster. */
+    const to = Number(payload.toUserId) || 0;
+    if (to) {
+      if (!isParticipant(call, to)) return;
+      io.to('user:' + to).emit('rtc:signal', { callId, fromUserId: uid, data: payload.data });
+      return;
+    }
+    for (const target of callAudience(callId)) {
+      if (target === uid) continue;
+      io.to('user:' + target).emit('rtc:signal', { callId, fromUserId: uid, data: payload.data });
+    }
   });
 
   socket.on('disconnect', () => {
@@ -2471,10 +2923,26 @@ io.on('connection', (socket) => {
       for (const chatId of chatIds) {
         io.to('chat:' + chatId).emit('presence', { userId: uid, online: false, lastSeen: t });
       }
+      /* A dropped socket is a hang-up, the same as pressing Leave. In a group the others stay. */
       const active = db
-        .prepare("SELECT id FROM calls WHERE status IN ('ringing','active') AND (caller_id = ? OR callee_id = ?)")
-        .all(uid, uid);
-      for (const call of active) endCall(call.id, 'disconnected', 'ended');
+        .prepare(
+          `SELECT c.id, c.group_mode FROM calls c
+             JOIN call_participants cp ON cp.call_id = c.id
+            WHERE cp.user_id = ? AND c.status IN ('ringing','active') AND cp.state IN ('invited','joined')`
+        )
+        .all(uid);
+      for (const call of active) {
+        setParticipantState(call.id, uid, 'left');
+        if (!call.group_mode) {
+          endCall(call.id, 'disconnected', 'ended');
+        } else {
+          emitCall(call.id, 'call:roster');
+          const joined = db
+            .prepare("SELECT COUNT(*) AS c FROM call_participants WHERE call_id = ? AND state IN ('invited','joined')")
+            .get(call.id).c;
+          if (joined === 0) endCall(call.id, 'ended', 'ended');
+        }
+      }
     }
   });
 });
@@ -2681,4 +3149,26 @@ server.on('error', (err) => {
 server.listen(PORT, HOST, () => {
   console.log('[nest] listening on http://' + HOST + ':' + PORT);
   console.log('[nest] data: ' + DATA_DIR);
+  const origin = PUBLIC_URL || ('http://' + HOST + ':' + PORT);
+  console.log('[nest] origin: ' + origin + (PUBLIC_URL ? ' (PUBLIC_URL)' : ' (derived from request host)'));
+  if (EXTRA_ORIGINS.length) console.log('[nest] extra origins: ' + EXTRA_ORIGINS.join(', '));
+
+  /* Startup housekeeping. Runs once, off the request path: every existing account gets its
+     Saved Messages chat if it was created before this version, expired sessions and calls
+     from last week are dropped, and the query planner is given fresh statistics so the
+     chat-list queries stay fast after months of messages. */
+  try {
+    const users = db.prepare('SELECT id FROM users').all();
+    for (const u of users) ensureSelfChat(u.id);
+  } catch (err) { console.warn('[boot] self-chats', err.message); }
+  try {
+    db.prepare('DELETE FROM sessions WHERE last_seen < ?').run(now() - 180 * 24 * 3600 * 1000);
+    db.prepare("DELETE FROM calls WHERE ended_at IS NOT NULL AND ended_at < ?").run(now() - 7 * 24 * 3600 * 1000);
+  } catch (err) { console.warn('[boot] prune', err.message); }
+  try { db.exec('PRAGMA optimize'); } catch (err) { /* older sqlite */ }
+  /* Cheap and idempotent; keeps the planner honest on a database that only grows. */
+  const optimizeTimer = setInterval(() => {
+    try { db.exec('PRAGMA optimize'); } catch (err) { /* ignore */ }
+  }, 30 * 60 * 1000);
+  optimizeTimer.unref();
 });

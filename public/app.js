@@ -39,10 +39,8 @@
     pending: [],
     previewReturn: false,
     call: null,
-    pc: null,
     localStream: null,
     remoteStream: null,
-    pendingIce: [],
     callTimer: null,
     ringTimer: null,
     audioCtx: null,
@@ -68,6 +66,28 @@
     iceServers: null,
     faceMode: 'user',
     outputSupported: null,
+    /* chat list reconciliation */
+    chatListDirty: null,
+    chatListRaf: 0,
+    archivedChats: [],
+    archiveOpen: false,
+    folder: 'all',
+    /* group calls: one peer connection per participant */
+    peers: new Map(),
+    peerAudio: new Map(),
+    remoteStreams: new Map(),
+    speakerAnalysers: null,
+    /* audio output routing */
+    audioOutputs: [],
+    outputSheetOpen: false,
+    outputDeviceId: null,
+    deviceWatcher: false,
+    /* profile music */
+    miniTrack: null,
+    miniPlaying: false,
+    /* theme */
+    theme: 'dark',
+    accent: '#61a8e8',
   };
 
   /* ------------------------------------------------------------------ */
@@ -172,6 +192,7 @@
     if (m.type === 'voice') return 'mic';
     if (m.type === 'audio') return 'music';
     if (m.type === 'file') return 'file';
+    if (m.type === 'poll') return 'grid';
     return '';
   }
   function summary(m) {
@@ -184,6 +205,7 @@
     if (m.type === 'voice') return 'Voice message';
     if (m.type === 'audio') return m.media && m.media.name ? m.media.name : 'Audio';
     if (m.type === 'file') return m.media ? m.media.name : 'File';
+    if (m.type === 'poll') return 'Poll: ' + (m.poll ? m.poll.question : m.text || '');
     return m.text || '';
   }
   function audioCtx() {
@@ -348,7 +370,7 @@
     $('auth').hidden = true;
     $('app').hidden = false;
     applyAvatar($('profileBtn'), S.me.displayName, S.me.color);
-    renderChatList();
+    renderChatList(true);
     return true;
   }
 
@@ -514,8 +536,13 @@
   }
 
   let bootRetries = 0;
+  let reconnectBootTimer = 0;
+  let offlineMode = false;
 
   async function boot() {
+    /* The theme has to be on <body> before anything paints, otherwise a returning user on the
+       light theme sees a single dark frame. This is synchronous and reads localStorage only. */
+    applyTheme();
     S.token = getStoredToken();
     const params = new URLSearchParams(location.search);
     const wantedChat = Number(params.get('chat'));
@@ -526,7 +553,7 @@
       return;
     }
     /* Paint from cache first so a returning user sees chats immediately. */
-    hydrateFromCache();
+    const painted = hydrateFromCache();
     /* Warm socket.io while /api/me is in flight, so the socket joins as soon as the user is
        known instead of adding a download to that step. */
     loadSocketIo().catch(() => {});
@@ -534,7 +561,15 @@
       const res = await fetchWithTimeout('/api/me', {
         headers: { Authorization: 'Bearer ' + S.token },
       }, 5000);
-      if (!res.ok) throw new Error('unauthorized');
+      /* Only a real answer from the server may end the session. An offline reload, a tunnel
+         that is down or a 502 from a proxy is not a rejected token, and throwing the user out
+         on one is how a messenger loses the chat it was showing. */
+      if (res.status === 401 || res.status === 403) {
+        clearStoredToken();
+        showAuth();
+        return;
+      }
+      if (!res.ok) throw new Error('unreachable');
       const data = await res.json();
       S.me = data.user;
       enterApp();
@@ -552,29 +587,63 @@
         }, 2500);
       }
     } catch (err) {
-      /* A slow tunnel is not a reason to loop forever with no feedback: the retry is capped
-         and counted, and after that the login screen appears with an explanation. Endless
-         silent retries were indistinguishable from a frozen page. Three tries at 5 s each
-         and short gaps put a definite answer on screen in about 20 s, which is long enough
-         for a genuinely slow link and short enough not to look hung. */
-      if (err && err.name === 'AbortError') {
+      /* The token stays. With a cached chat list the app is already usable, so it just says
+         it is offline and keeps retrying in the background; without one it shows the login
+         screen but does not delete anything the user would have to type again. */
+      if (painted) {
+        showOffline();
+        scheduleReconnectBoot();
+      } else {
         bootRetries += 1;
         if (bootRetries <= 2) {
-          toast('Slow connection — retrying (' + bootRetries + '/2)');
           setTimeout(boot, 1500 * bootRetries);
           return;
         }
         bootRetries = 0;
-        clearStoredToken();
         showAuth();
         $('authError').textContent = 'The server is not answering. Check your connection and try again.';
-        return;
       }
-      bootRetries = 0;
-      clearStoredToken();
-      showAuth();
     }
     loadRuntimeConfig();
+  }
+
+  /* "Not signed in" and "not reachable" must not look the same: signed out clears the token
+     and the cache, unreachable keeps both and keeps asking. The bar that socket reconnects
+     already use says it, so there is no second piece of UI to keep in sync. */
+  function showOffline() {
+    $('auth').hidden = true;
+    $('app').hidden = false;
+    const bar = $('connBar');
+    if (bar) {
+      bar.textContent = 'No connection — showing saved chats';
+      bar.hidden = false;
+    }
+    offlineMode = true;
+  }
+
+  function scheduleReconnectBoot() {
+    clearTimeout(reconnectBootTimer);
+    reconnectBootTimer = setTimeout(async () => {
+      if (!S.token || !offlineMode) return;
+      try {
+        const res = await fetchWithTimeout('/api/me', {
+          headers: { Authorization: 'Bearer ' + S.token },
+        }, 5000);
+        if (res.status === 401 || res.status === 403) {
+          clearStoredToken();
+          showAuth();
+          return;
+        }
+        if (!res.ok) throw new Error('unreachable');
+        const data = await res.json();
+        S.me = data.user;
+        offlineMode = false;
+        if ($('connBar')) $('connBar').textContent = 'Reconnecting…';
+        enterApp();
+      } catch (err) {
+        scheduleReconnectBoot();
+      }
+    }, 5000);
   }
 
   function registerServiceWorker() {
@@ -726,6 +795,8 @@
     socket.on('connect', () => {
       S.connected = true;
       $('connBar').hidden = true;
+      $('connBar').textContent = 'Reconnecting…';
+      offlineMode = false;
       loadChats();
       if (S.activeId) reloadActive();
       if (S.swReg && S.swReg.active) {
@@ -758,30 +829,71 @@
 
     socket.on('call:ringing', (payload) => {
       if (S.call) return;
-      S.call = { call: payload.call, role: 'caller', phase: 'ringing', kind: payload.call.kind || 'audio' };
+      S.call = {
+        call: payload.call,
+        role: 'caller',
+        phase: 'ringing',
+        kind: payload.call.kind || 'audio',
+      };
       showCall();
+      /* The caller joins immediately, so in a group call the other early joiners can already
+         be dialled before anybody picks up the ringing phone. */
+      beginCaller();
     });
     socket.on('call:incoming', (payload) => {
       if (S.call) {
         socket.emit('call:decline', { callId: payload.call.id });
         return;
       }
-      S.call = { call: payload.call, role: 'callee', phase: 'incoming', kind: payload.call.kind || 'audio' };
+      S.call = {
+        call: payload.call,
+        role: 'callee',
+        phase: 'incoming',
+        kind: payload.call.kind || 'audio',
+      };
       showCall();
       sfx('call');
       startRingtone();
       notifyIncomingCall(payload.call);
     });
-    socket.on('call:accepted', () => {
+    /* A group call already in progress, or one that started while this phone was asleep. */
+    socket.on('call:roster', (payload) => {
+      if (!S.call || !payload.call || payload.call.id !== S.call.call.id) return;
+      S.call.call = payload.call;
+      if (S.call.phase === 'active' || S.call.phase === 'connecting') syncMesh();
+      renderCall();
+      updatePip();
+    });
+    socket.on('call:accepted', (payload) => {
       if (!S.call) return;
+      if (payload && payload.call) S.call.call = payload.call;
+      /* The server tells the whole roster. Somebody else accepting must not take away an
+         incoming screen that this phone has not answered yet. */
+      const meJoined = payload && payload.joinedUserId === S.me.id;
+      if (S.call.phase === 'incoming' && !meJoined) {
+        renderCall();
+        return;
+      }
       S.call.phase = 'connecting';
       stopRingtone();
       closeCallNote();
       renderCall();
-      if (S.call.role === 'caller') beginCaller();
+      beginCaller();
+    });
+    socket.on('call:resumed', (payload) => {
+      if (!payload || !payload.call || S.call) return;
+      S.call = {
+        call: payload.call,
+        role: payload.call.caller.id === S.me.id ? 'caller' : 'callee',
+        phase: 'connecting',
+        kind: payload.call.kind || 'audio',
+        startedAt: payload.call.startedAt || Date.now(),
+      };
+      showCall();
+      beginCaller();
     });
     socket.on('call:ended', (payload) => {
-      if (!S.call || payload.call.id !== S.call.call.id) return;
+      if (!S.call || !payload.call || payload.call.id !== S.call.call.id) return;
       const reason = payload.reason;
       cleanupCall(false);
       toast(reason === 'declined' ? 'Call declined' : reason === 'missed' ? 'Missed call' : reason === 'disconnected' ? 'Call disconnected' : 'Call ended');
@@ -796,7 +908,7 @@
     try {
       const data = await api('/api/chats');
       S.chats = new Map(data.chats.map((c) => [c.id, c]));
-      renderChatList();
+      renderChatList(true);
       if (S.activeId && S.chats.has(S.activeId)) {
         renderChatHeader();
         renderPinned();
@@ -817,97 +929,438 @@
     return prefix + summary(m);
   }
 
-  function renderChatList() {
-    const list = $('chatList');
-    const scroll = list.scrollTop;
-    list.innerHTML = '';
-    const q = S.search.trim().toLowerCase();
-    const chats = Array.from(S.chats.values())
-      .filter((c) => {
-        if (!q) return true;
-        return (c.title || '').toLowerCase().includes(q) ||
-          (c.other && c.other.username.toLowerCase().includes(q));
-      })
-      .sort((a, b) => {
-        const at = a.lastMessage ? a.lastMessage.createdAt : a.createdAt;
-        const bt = b.lastMessage ? b.lastMessage.createdAt : b.createdAt;
-        return bt - at;
-      });
-
-    if (!chats.length) {
-      const empty = document.createElement('div');
-      empty.className = 'empty';
-      empty.style.padding = '24px 12px';
-      empty.textContent = q ? 'No chats found' : 'No chats yet — tap + to start';
-      list.appendChild(empty);
-    }
-
-    for (const c of chats) {
-      const item = document.createElement('button');
-      item.type = 'button';
-      item.className = 'chat-item' + (c.id === S.activeId ? ' active' : '');
-      item.dataset.chat = String(c.id);
-
-      const av = document.createElement('div');
-      av.className = 'avatar';
-      applyAvatar(av, c.title, c.color);
-      item.appendChild(av);
-
-      const body = document.createElement('div');
-      body.className = 'ci-body';
-      const top = document.createElement('div');
-      top.className = 'ci-top';
-      const title = document.createElement('div');
-      title.className = 'ci-title';
-      title.textContent = c.title;
-      const time = document.createElement('div');
-      time.className = 'ci-time';
-      const stamp = c.lastMessage ? c.lastMessage.createdAt : c.createdAt;
-      time.textContent = fmtListTime(stamp);
-      top.appendChild(title);
-      top.appendChild(time);
-      body.appendChild(top);
-
-      const prev = document.createElement('div');
-      prev.className = 'ci-preview';
-      if (c.type === 'dm' && c.other && c.other.online) {
-        const dot = document.createElement('span');
-        dot.className = 'online-dot';
-        prev.appendChild(dot);
-      }
-      const ic = c.lastMessage ? summaryIcon(c.lastMessage) : '';
-      if (ic) prev.appendChild(iconEl(ic));
-      const p = document.createElement('span');
-      p.textContent = preview(c);
-      prev.appendChild(p);
-      if (c.unread > 0 && c.id !== S.activeId) {
-        const b = document.createElement('span');
-        b.className = 'badge';
-        b.textContent = String(c.unread > 99 ? '99+' : c.unread);
-        prev.appendChild(b);
-      }
-      body.appendChild(prev);
-      item.appendChild(body);
-
-      item.addEventListener('click', () => openChat(c.id));
-      list.appendChild(item);
-    }
-    list.scrollTop = scroll;
-    const total = Array.from(S.chats.values()).reduce(
-      (n, c) => n + (c.id === S.activeId ? 0 : c.unread || 0), 0
-    );
-    document.title = (total ? '(' + (total > 99 ? '99+' : total) + ') ' : '') + 'Nest';
-  }
+  /* ------------------------------------------------------------------ */
+  /* chat list — reconciled, not rebuilt                                 */
+  /* ------------------------------------------------------------------ */
+  /* The old version did `innerHTML = ''` on every incoming message, which destroyed and
+     re-created every row ~40 times a minute in a busy family group. That is what made the
+     list flicker, dropped the "tap registered" feel and lost the scroll position. Now a row
+     is built once, patched in place afterwards, and moved with insertBefore instead of being
+     re-created. */
 
   function chatSubtitle(chat) {
     if (!chat) return '';
     if (chat.type === 'dm') {
+      if (chat.isSelf) return 'your cloud';
       if (!chat.other) return '';
       return chat.other.online ? 'online' : timeAgo(chat.other.lastSeen);
     }
     if (chat.type === 'channel') return chat.members.length + ' subscribers';
     return chat.members.length + ' members';
   }
+
+  /* Sort key: pinned-by-archive rows are handled separately, everything else by activity. */
+  function chatStamp(c) {
+    return c.lastMessage ? c.lastMessage.createdAt : c.createdAt;
+  }
+
+  /* Filled by buildChatItem so patchChatItem can update text without re-creating nodes. */
+  function chatItemParts(item) {
+    if (item._parts) return item._parts;
+    const parts = {
+      av: item.querySelector('.avatar'),
+      title: item.querySelector('.ci-title'),
+      time: item.querySelector('.ci-time'),
+      prev: item.querySelector('.ci-preview'),
+      previewText: item.querySelector('.ci-text'),
+      icon: item.querySelector('.ci-icon'),
+      dot: item.querySelector('.online-dot'),
+      badge: item.querySelector('.badge'),
+      ticks: item.querySelector('.ci-ticks'),
+      pin: item.querySelector('.ci-pin'),
+      archiveBtn: item.querySelector('.ci-archive'),
+      swiped: false,
+    };
+    item._parts = parts;
+    return parts;
+  }
+
+  /* One row. Pure: no state writes, no network. `opts.archive` switches it into the compact
+     archive-row shape (no preview, count instead of time). */
+  function buildChatItem(c, opts) {
+    opts = opts || {};
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.dataset.chat = String(c.id);
+    item.className = 'chat-item' + (opts.archive ? ' archive-row' : '');
+
+    const av = document.createElement('div');
+    av.className = 'avatar';
+    item.appendChild(av);
+
+    const body = document.createElement('div');
+    body.className = 'ci-body';
+    const top = document.createElement('div');
+    top.className = 'ci-top';
+    const title = document.createElement('div');
+    title.className = 'ci-title';
+    top.appendChild(title);
+    const time = document.createElement('div');
+    time.className = 'ci-time';
+    top.appendChild(time);
+    body.appendChild(top);
+
+    const prev = document.createElement('div');
+    prev.className = 'ci-preview';
+    const dot = document.createElement('span');
+    dot.className = 'online-dot';
+    prev.appendChild(dot);
+    const icSlot = document.createElement('span');
+    icSlot.className = 'ci-icon';
+    prev.appendChild(icSlot);
+    const text = document.createElement('span');
+    text.className = 'ci-text';
+    prev.appendChild(text);
+    const badge = document.createElement('span');
+    badge.className = 'badge';
+    prev.appendChild(badge);
+    body.appendChild(prev);
+    item.appendChild(body);
+
+    /* Archive toggle, only on a chat that is not archived already: a tap target that does not
+       open the chat. Rows inside the archive get the swipe-instead-of-button shape. */
+    if (!opts.archive && !c.archived) {
+      const arch = document.createElement('button');
+      arch.type = 'button';
+      arch.className = 'ci-archive';
+      arch.title = 'Archive';
+      arch.setAttribute('aria-label', 'Archive chat');
+      arch.innerHTML = icon('archive');
+      arch.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        setArchived(c.id, true);
+      });
+      item.appendChild(arch);
+    }
+
+    item.addEventListener('click', () => {
+      if (opts.archive) { S.archiveOpen = !S.archiveOpen; renderChatList(true); return; }
+      openChat(c.id);
+    });
+    if (!opts.archive) attachSwipeToArchive(item, c, !!c.archived);
+    return item;
+  }
+
+  function patchChatItem(item, c, opts) {
+    opts = opts || {};
+    const p = chatItemParts(item);
+    item.dataset.chat = String(c.id);
+    item.classList.toggle('active', !opts.archive && c.id === S.activeId);
+    item.classList.toggle('archived', !!c.archived);
+
+    const avName = c.isSelf ? 'Saved' : c.title;
+    const wasText = p.av.textContent;
+    if (wasText !== initials(avName)) applyAvatar(p.av, avName, c.color);
+    else p.av.style.background = c.color || 'hsl(210, 40%, 45%)';
+
+    if (p.title.textContent !== (c.title || '')) p.title.textContent = c.title || '';
+
+    if (opts.archive) {
+      const n = S.archivedChats.length;
+      p.time.textContent = String(n);
+      p.time.classList.add('count');
+      p.prev.hidden = true;
+      return;
+    }
+    p.time.classList.remove('count');
+
+    if (p.time.textContent !== fmtListTime(chatStamp(c))) p.time.textContent = fmtListTime(chatStamp(c));
+
+    /* Online dot only for a 1:1 with a live peer. */
+    const online = c.type === 'dm' && c.other && c.other.online;
+    if (p.dot) p.dot.hidden = !online;
+
+    const icName = c.lastMessage ? summaryIcon(c.lastMessage) : '';
+    const icNow = p.icon.dataset.ic || '';
+    if (icName !== icNow) {
+      p.icon.dataset.ic = icName;
+      p.icon.innerHTML = icName ? icon(icName) : '';
+    }
+    const prevText = preview(c);
+    if (p.previewText.textContent !== prevText) p.previewText.textContent = prevText;
+
+    const unread = c.unread > 0 && c.id !== S.activeId;
+    p.badge.hidden = !unread;
+    if (unread) {
+      const label = String(c.unread > 99 ? '99+' : c.unread);
+      if (p.badge.textContent !== label) p.badge.textContent = label;
+    }
+    item.classList.toggle('unread', unread);
+    item.classList.toggle('muted-chat', !!c.muted);
+  }
+
+  /* rAF coalescing: 20 events in one frame produce one pass. */
+  function scheduleChatList(force) {
+    if (force) S.chatListDirty = 'force';
+    else if (!S.chatListDirty) S.chatListDirty = 'soft';
+    if (S.chatListRaf) return;
+    S.chatListRaf = requestAnimationFrame(() => {
+      S.chatListRaf = 0;
+      const mode = S.chatListDirty;
+      S.chatListDirty = null;
+      renderChatList(mode === 'force');
+    });
+  }
+
+  function sortChats(list) {
+    return list.sort((a, b) => chatStamp(b) - chatStamp(a));
+  }
+
+  /* Which section a chat belongs to: 'archive', 'personal', 'groups', 'channels'. */
+  function folderOf(c) {
+    if (c.archived) return 'archive';
+    if (c.type === 'channel') return 'channels';
+    if (c.type === 'group') return 'groups';
+    return 'personal';
+  }
+
+  function matchesFilter(c) {
+    const q = S.search.trim().toLowerCase();
+    if (q) {
+      const inTitle = (c.title || '').toLowerCase().includes(q);
+      const inUser = c.other && c.other.username.toLowerCase().includes(q);
+      if (!inTitle && !inUser) return false;
+    }
+    if (q) return true; /* search spans every folder */
+    if (S.folder === 'all') return true;
+    return folderOf(c) === S.folder;
+  }
+
+  /* `force` = structure changed (rows added/removed/reordered, search or folder changed).
+     Otherwise patch in place and only touch the DOM where a value differs. */
+  function renderChatList(force) {
+    const list = $('chatList');
+    const scroll = list.scrollTop;
+
+    const all = Array.from(S.chats.values());
+    S.archivedChats = all.filter((c) => c.archived);
+    const archivedCount = S.archivedChats.reduce(
+      (n, c) => n + (c.id === S.activeId ? 0 : c.unread || 0), 0
+    );
+
+    const visible = sortChats(all.filter((c) => !c.archived && matchesFilter(c)));
+    const wantIds = visible.map((c) => String(c.id));
+
+    /* Only direct rows count. The archive row and the archived children live in the same
+       container but must not influence the order comparison. */
+    const haveIds = Array.from(list.children)
+      .filter((el) => el.classList && el.classList.contains('chat-item') && !el.classList.contains('archive-row'))
+      .map((el) => el.dataset.chat);
+
+    const structural = force || wantIds.length !== haveIds.length ||
+      wantIds.some((id, i) => id !== haveIds[i]);
+
+    /* The archive block always sits above the list. It is detached for the reorder pass and
+       put back afterwards, because otherwise `insertBefore(chat, firstChild)` would move
+       chats above it. */
+    const archiveRow = list.querySelector('.archive-row');
+    const archiveBox = list.querySelector('.archive-children');
+    if (structural) {
+      if (archiveRow) archiveRow.remove();
+      if (archiveBox) archiveBox.remove();
+    }
+
+    if (structural) {
+      const byId = new Map();
+      for (const el of Array.from(list.children)) {
+        if (el.classList && el.classList.contains('chat-item') && !el.classList.contains('archive-row')) {
+          byId.set(el.dataset.chat, el);
+        }
+      }
+      for (const [id, el] of byId) {
+        if (!wantIds.includes(id)) el.remove();
+      }
+      /* Insert / move in one pass. Existing nodes are reused, so an in-flight swipe and the
+         CSS animation survive a reorder instead of restarting. */
+      let ref = list.firstChild;
+      for (const c of visible) {
+        const id = String(c.id);
+        let el = byId.get(id);
+        if (!el) el = buildChatItem(c);
+        if (el === ref) { ref = ref.nextSibling; continue; }
+        list.insertBefore(el, ref);
+      }
+    }
+
+    /* Archive: one compact row above the list, collapsed by default. */
+    if (S.archivedChats.length) {
+      const row = archiveRow || buildChatItem(S.archivedChats[0], { archive: true });
+      /* The archive row must not share a chat id with any real row: it is a container, and a
+         duplicate id would make the lookup below patch the wrong node. */
+      delete row.dataset.chat;
+      row.classList.toggle('open', !!S.archiveOpen);
+      let dot = row.querySelector('.archive-badge');
+      if (archivedCount && !dot) {
+        dot = document.createElement('span');
+        dot.className = 'badge archive-badge';
+        row.appendChild(dot);
+      }
+      if (dot) {
+        if (archivedCount) dot.textContent = String(archivedCount > 99 ? '99+' : archivedCount);
+        else dot.remove();
+      }
+      if (list.firstChild !== row) list.insertBefore(row, list.firstChild);
+      renderArchiveChildren(list);
+    } else {
+      S.archiveOpen = false;
+      const box = list.querySelector('.archive-children');
+      if (box) box.remove();
+    }
+
+    for (const c of visible) {
+      const el = list.querySelector(':scope > .chat-item[data-chat="' + c.id + '"]');
+      if (el) patchChatItem(el, c);
+    }
+
+    if (!visible.length && !S.archivedChats.length) {
+      let empty = list.querySelector('.empty');
+      if (!empty) {
+        empty = document.createElement('div');
+        empty.className = 'empty';
+        empty.style.padding = '24px 12px';
+        list.appendChild(empty);
+      }
+      empty.textContent = S.search.trim() ? 'No chats found'
+        : S.folder === 'all' ? 'No chats yet — tap + to start'
+          : 'Nothing in this folder';
+    } else {
+      const empty = list.querySelector('.empty');
+      if (empty) empty.remove();
+    }
+
+    list.scrollTop = scroll;
+    const total = all.reduce((n, c) => n + (c.id === S.activeId ? 0 : c.unread || 0), 0);
+    document.title = (total ? '(' + (total > 99 ? '99+' : total) + ') ' : '') + 'Nest';
+    updateFolderTabs();
+  }
+
+  /* Expanded archive: the archived chats are appended under the archive row, inside a
+     container so collapsing them is one class toggle rather than a rebuild. */
+  function renderArchiveChildren(list) {
+    let box = list.querySelector('.archive-children');
+    if (!S.archiveOpen) {
+      if (box) box.remove();
+      return;
+    }
+    if (!box) {
+      box = document.createElement('div');
+      box.className = 'archive-children';
+      const row = list.querySelector('.archive-row');
+      if (row && row.nextSibling) list.insertBefore(box, row.nextSibling);
+      else list.appendChild(box);
+    }
+    const ids = S.archivedChats.map((c) => String(c.id));
+    for (const el of Array.from(box.querySelectorAll('.chat-item'))) {
+      if (!ids.includes(el.dataset.chat)) el.remove();
+    }
+    for (const c of sortChats(S.archivedChats.slice())) {
+      let el = box.querySelector('.chat-item[data-chat="' + c.id + '"]');
+      if (!el) {
+        el = buildChatItem(c);
+        el.classList.add('in-archive');
+      }
+      box.appendChild(el);
+      patchChatItem(el, c);
+    }
+  }
+
+  async function setArchived(chatId, archived) {
+    const chat = S.chats.get(chatId);
+    if (!chat) return;
+    const before = chat.archived;
+    chat.archived = archived; /* optimistic: the row moves immediately */
+    renderChatList(true);
+    toast(archived ? 'Archived' : 'Moved to chats');
+    try {
+      const res = await api('/api/chats/' + chatId + '/archive', {
+        method: 'POST',
+        body: JSON.stringify({ archived }),
+      });
+      if (res.chat) S.chats.set(chatId, res.chat);
+      renderChatList(true);
+    } catch (err) {
+      chat.archived = before;
+      renderChatList(true);
+      toast(err.message);
+    }
+  }
+
+  /* Swipe left to archive, right to unarchive. Runs alongside the vertical scroll: the
+     horizontal axis only wins after 12 px of intent, so normal scrolling is untouched. */
+  function attachSwipeToArchive(item, chat, unarchive) {
+    if (item._swipeAttached) return;
+    item._swipeAttached = true;
+    let startX = 0;
+    let startY = 0;
+    let dragging = false;
+    let decided = false;
+    item.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse') return;
+      startX = e.clientX; startY = e.clientY; dragging = true; decided = false;
+    });
+    item.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+      if (!decided) {
+        if (Math.abs(dx) < 12 && Math.abs(dy) < 12) return;
+        decided = true;
+        if (Math.abs(dy) > Math.abs(dx)) { dragging = false; return; }
+      }
+      if (!unarchive && dx < 0) {
+        item.style.transform = 'translateX(' + Math.max(dx, -84) + 'px)';
+        item.classList.add('swiping');
+      } else if (unarchive && dx > 0) {
+        item.style.transform = 'translateX(' + Math.min(dx, 84) + 'px)';
+        item.classList.add('swiping');
+      }
+    });
+    const end = (e) => {
+      if (!dragging) return;
+      dragging = false;
+      const dx = (e && e.clientX ? e.clientX : startX) - startX;
+      item.style.transform = '';
+      item.classList.remove('swiping');
+      if (!unarchive && dx < -60) { setArchived(chat.id, true); return; }
+      if (unarchive && dx > 60) { setArchived(chat.id, false); return; }
+    };
+    item.addEventListener('pointerup', end);
+    item.addEventListener('pointercancel', () => {
+      dragging = false;
+      item.style.transform = '';
+      item.classList.remove('swiping');
+    });
+  }
+
+  /* Folder tabs above the list. Derived from chat type, so no schema and no settings. */
+  function updateFolderTabs() {
+    const wrap = $('folderTabs');
+    if (!wrap) return;
+    const all = Array.from(S.chats.values()).filter((c) => !c.archived);
+    const counts = {
+      all: all.length,
+      personal: all.filter((c) => c.type === 'dm').length,
+      groups: all.filter((c) => c.type === 'group').length,
+      channels: all.filter((c) => c.type === 'channel').length,
+    };
+    wrap.querySelectorAll('button').forEach((b) => {
+      b.classList.toggle('active', b.dataset.folder === S.folder);
+      const n = counts[b.dataset.folder] || 0;
+      const label = b.dataset.label || b.textContent;
+      b.dataset.label = label;
+      b.textContent = label + (b.dataset.folder !== 'all' && n ? ' ' + n : '');
+    });
+  }
+
+  function setFolder(folder) {
+    S.folder = folder;
+    S.search = '';
+    const search = $('searchInput');
+    if (search) search.value = '';
+    renderChatList(true);
+  }
+
 
   function renderChatHeader() {
     const chat = S.chats.get(S.activeId);
@@ -956,6 +1409,18 @@
     }
   }
 
+  /* A message that never reached the server exists only on this phone. Reloading history
+     replaces the array, which used to silently drop it — the bubble vanished on reconnect and
+     the text was gone for good. Anything still unsent is folded back in at the bottom. */
+  function mergeUnsent(chatId, serverList) {
+    const local = S.messages.get(chatId) || [];
+    const unsent = local.filter((m) => m.pending || m.failed);
+    if (!unsent.length) return serverList;
+    const seen = new Set(serverList.map((m) => m.clientId).filter(Boolean));
+    const keep = unsent.filter((m) => !m.clientId || !seen.has(m.clientId));
+    return keep.length ? serverList.concat(keep) : serverList;
+  }
+
   async function openChat(id) {
     S.activeId = id;
     S.reply = null;
@@ -993,14 +1458,14 @@
       S.pinned = data.pins || [];
       renderChatHeader();
       renderPinned();
-      S.messages.set(id, hist.messages);
+      S.messages.set(id, mergeUnsent(id, hist.messages));
       S.hasMore.set(id, !!hist.hasMore);
       renderMessages();
       scrollBottom(false);
       const chat = S.chats.get(id);
       if (chat) chat.unread = 0;
       markRead();
-      renderChatList();
+      scheduleChatList();
     } catch (err) {
       /* The skeleton must not stay forever: an offline chat opens to an empty pane with the
          error toast, which is honest, instead of pulsing bars that never resolve. */
@@ -1016,17 +1481,24 @@
     if (!arr.length) return;
     S.loadingOlder = true;
     const el = $('messages');
-    const prevHeight = el.scrollHeight;
-    const prevTop = el.scrollTop;
     try {
-      const hist = await api('/api/chats/' + id + '/messages?limit=50&before=' + arr[0].seq);
-      if (S.activeId !== id) return;
-      const existing = new Set(arr.map((m) => String(m.id)));
-      const older = hist.messages.filter((m) => !existing.has(String(m.id)));
-      S.messages.set(id, older.concat(arr));
-      S.hasMore.set(id, !!hist.hasMore);
-      renderMessages();
-      el.scrollTop = el.scrollHeight - prevHeight + prevTop;
+      /* A phone screen is taller than one page of messages, so fill until the view is full or
+         history runs out. The loop keeps `loadingOlder` true for the whole run. */
+      for (let page = 0; page < 4; page += 1) {
+        const hist = await api('/api/chats/' + id + '/messages?limit=50&before=' + arr[0].seq);
+        if (S.activeId !== id) return;
+        const existing = new Set(arr.map((m) => String(m.id)));
+        const older = hist.messages.filter((m) => !existing.has(String(m.id)));
+        S.messages.set(id, older.concat(arr));
+        S.hasMore.set(id, !!hist.hasMore);
+        /* New rows go above the viewport, so the anchor is the distance from the bottom. */
+        withScrollAnchor(renderMessages);
+        /* Stop once the conversation is taller than the screen: the reader can scroll from
+           there, and further pages are one scroll away. A short chat keeps filling itself
+           instead of leaving a half-empty pane. */
+        if (!older.length || !hist.hasMore || el.scrollHeight > el.clientHeight + 40) break;
+        arr.splice(0, arr.length, ...S.messages.get(id));
+      }
     } catch (err) {
       /* ignore */
     } finally {
@@ -1047,12 +1519,12 @@
       S.pinned = data.pins || [];
       renderChatHeader();
       renderPinned();
-      S.messages.set(id, hist.messages);
+      S.messages.set(id, mergeUnsent(id, hist.messages));
       S.hasMore.set(id, !!hist.hasMore);
       renderMessages();
       scrollBottom(false);
       markRead();
-      renderChatList();
+      scheduleChatList();
     } catch (e) { /* ignore */ }
   }
 
@@ -1063,7 +1535,7 @@
     $('chat').hidden = true;
     $('empty').hidden = false;
     updateComposerState();
-    renderChatList();
+    scheduleChatList();
   }
 
   /* ------------------------------------------------------------------ */
@@ -1140,7 +1612,11 @@
       bubble.appendChild(quote);
     }
 
-    if (m.text) {
+    if (m.type === 'poll' && m.poll) {
+      bubble.appendChild(buildPoll(m));
+    }
+
+    if (m.text && m.type !== 'poll') {
       const txt = document.createElement('div');
       txt.className = 'msg-text';
       renderText(txt, m.text);
@@ -1262,9 +1738,16 @@
     meta.appendChild(time);
     if (out) {
       const ticks = document.createElement('span');
-      ticks.className = 'ticks';
-      ticks.innerHTML = icon(m.pending ? 'clock' : 'check');
-      if (!m.pending) ticks.classList.add('read');
+      ticks.className = 'ticks' + (m.failed ? ' failed' : '');
+      ticks.innerHTML = icon(m.failed ? 'refresh' : m.pending ? 'clock' : 'check');
+      if (!m.pending && !m.failed) ticks.classList.add('read');
+      if (m.failed) {
+        ticks.title = 'Not sent — tap to retry';
+        ticks.addEventListener('click', (e) => {
+          e.stopPropagation();
+          retryMessage(m);
+        });
+      }
       meta.appendChild(ticks);
     }
     bubble.appendChild(meta);
@@ -1282,7 +1765,458 @@
     });
     row.appendChild(menu);
 
+    attachSwipeReply(row, m);
     return row;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* polls                                                               */
+  /* ------------------------------------------------------------------ */
+  /* Bars scale against the leading option, not the total: with five options and three votes
+     a percentage bar would be a sliver. Telegram does the same. */
+  function buildPoll(m) {
+    const poll = m.poll;
+    const box = document.createElement('div');
+    box.className = 'poll';
+    const q = document.createElement('div');
+    q.className = 'poll-q';
+    q.textContent = poll.question;
+    box.appendChild(q);
+
+    const top = Math.max(1, ...poll.options.map((o) => o.votes));
+    for (const opt of poll.options) {
+      /* The server sends `mine` per reader, so an anonymous poll still marks your own choice
+         without telling the client who else voted. Older servers only sent `voters`. */
+      const mine = typeof opt.mine === 'boolean'
+        ? opt.mine
+        : (!!opt.voters && opt.voters.indexOf(S.me.id) >= 0);
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'poll-opt' + (mine ? ' mine' : '');
+      const fill = document.createElement('i');
+      fill.style.width = poll.options.length ? Math.round((opt.votes / top) * 100) + '%' : '0%';
+      const label = document.createElement('span');
+      label.className = 'poll-label';
+      label.textContent = opt.text;
+      const count = document.createElement('span');
+      count.className = 'poll-count';
+      count.textContent = String(opt.votes);
+      row.appendChild(fill);
+      row.appendChild(label);
+      row.appendChild(count);
+      row.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        row.disabled = true;
+        try {
+          const res = await api('/api/messages/' + m.id + '/vote', {
+            method: 'POST',
+            body: JSON.stringify({ optionId: opt.id }),
+          });
+          /* The server returns the whole message; patching the local copy and re-rendering
+             the node keeps the rest of the list untouched. */
+          const arr = S.messages.get(m.chatId) || [];
+          const idx = arr.findIndex((x) => String(x.id) === String(m.id));
+          if (idx >= 0 && res.message) arr[idx] = res.message;
+          if (res.message) replaceNode(res.message);
+        } catch (err) {
+          toast(err.message);
+          row.disabled = false;
+        }
+      });
+      box.appendChild(row);
+    }
+
+    const foot = document.createElement('div');
+    foot.className = 'poll-foot';
+    const bits = [];
+    bits.push(poll.totalVoters + (poll.totalVoters === 1 ? ' vote' : ' votes'));
+    if (poll.multiple) bits.push('multiple choice');
+    if (poll.anonymous) bits.push('anonymous');
+    foot.textContent = bits.join(' · ');
+    box.appendChild(foot);
+    return box;
+  }
+
+  /* Composer for a new poll: question plus 2–10 options. */
+  function openPollComposer(prefillText) {
+    closeModal();
+    const card = document.createElement('div');
+    card.innerHTML = '<h2>New poll</h2>';
+    const q = document.createElement('input');
+    q.placeholder = 'Question';
+    q.maxLength = 200;
+    q.value = prefillText || '';
+    card.appendChild(q);
+
+    const opts = document.createElement('div');
+    opts.className = 'poll-edit';
+    card.appendChild(opts);
+    const inputs = [];
+    const addOption = (value) => {
+      if (inputs.length >= 10) return toast('Ten options is the maximum');
+      const row = document.createElement('div');
+      row.className = 'poll-edit-row';
+      const input = document.createElement('input');
+      input.placeholder = 'Option ' + (inputs.length + 1);
+      input.maxLength = 100;
+      input.value = value || '';
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'btn ghost small';
+      del.innerHTML = icon('x');
+      del.addEventListener('click', () => {
+        if (inputs.length <= 2) return toast('A poll needs at least two options');
+        const i = inputs.indexOf(input);
+        inputs.splice(i, 1);
+        row.remove();
+      });
+      inputs.push(input);
+      row.appendChild(input);
+      row.appendChild(del);
+      opts.appendChild(row);
+      return input;
+    };
+    addOption();
+    addOption();
+
+    const addRow = document.createElement('div');
+    addRow.className = 'actions';
+    addRow.appendChild(button('Add option', 'ghost small', () => addOption().focus()));
+    card.appendChild(addRow);
+
+    const multi = document.createElement('label');
+    multi.className = 'check-row';
+    const multiInput = document.createElement('input');
+    multiInput.type = 'checkbox';
+    multi.appendChild(multiInput);
+    multi.appendChild(document.createTextNode(' Multiple answers'));
+    card.appendChild(multi);
+
+    const anon = document.createElement('label');
+    anon.className = 'check-row';
+    const anonInput = document.createElement('input');
+    anonInput.type = 'checkbox';
+    anonInput.checked = true;
+    anon.appendChild(anonInput);
+    anon.appendChild(document.createTextNode(' Anonymous vote'));
+    card.appendChild(anon);
+
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    actions.appendChild(button('Cancel', 'ghost', closeModal));
+    actions.appendChild(button('Create poll', 'primary', async () => {
+      const question = q.value.trim();
+      const labels = inputs.map((i) => i.value.trim()).filter(Boolean);
+      if (!question) return toast('Add a question');
+      if (labels.length < 2) return toast('Add at least two options');
+      closeModal();
+      const chatId = S.activeId;
+      try {
+        const res = await api('/api/chats/' + chatId + '/messages', {
+          method: 'POST',
+          body: JSON.stringify({
+            type: 'poll',
+            text: question,
+            pollOptions: labels,
+            multiple: multiInput.checked,
+            anonymous: anonInput.checked,
+          }),
+        });
+        if (res.message) onMessageNew({ chatId, message: res.message });
+        toast('Poll created');
+      } catch (err) { toast(err.message); }
+    }));
+    card.appendChild(actions);
+    openModal(card);
+    setTimeout(() => q.focus(), 30);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* theme, accent and wallpaper                                         */
+  /* ------------------------------------------------------------------ */
+  /* Settings live in localStorage, not the database: they are per-device and applying them
+     must not wait for the network on a cold start. */
+  const THEME_KEY = 'nest_theme';
+  const WALL_KEY = 'nest_wallpaper';
+  const ACCENT_KEY = 'nest_accent';
+
+  const ACCENTS = [
+    { id: 'sky', color: '#61a8e8', name: 'Sky' },
+    { id: 'violet', color: '#8b7cf6', name: 'Violet' },
+    { id: 'green', color: '#4fce7a', name: 'Mint' },
+    { id: 'rose', color: '#ef7d9a', name: 'Rose' },
+    { id: 'amber', color: '#e8a33d', name: 'Amber' },
+    { id: 'graphite', color: '#8fa3b8', name: 'Graphite' },
+  ];
+
+  /* Eight procedural wallpapers: no files to ship, no flicker while loading, and they look
+     right in both themes. `dim` is the overlay strength needed for readable bubbles. */
+  const WALLPAPERS = [
+    { id: 'none', name: 'None', css: 'none', dim: 0 },
+    { id: 'aurora', name: 'Aurora', dim: .55,
+      css: 'radial-gradient(1200px 700px at 15% 0%, #1d3f63, transparent 60%), radial-gradient(900px 700px at 90% 100%, #35295a, transparent 60%), linear-gradient(160deg, #0e1a26, #101322)' },
+    { id: 'dusk', name: 'Dusk', dim: .5,
+      css: 'linear-gradient(155deg, #2a1e33 0%, #3c2740 40%, #1b2130 100%)' },
+    { id: 'forest', name: 'Forest', dim: .5,
+      css: 'radial-gradient(900px 600px at 20% 10%, #1c3a2c, transparent 60%), linear-gradient(170deg, #0f1c18, #101820)' },
+    { id: 'sand', name: 'Sand', dim: .45,
+      css: 'linear-gradient(160deg, #3a3020, #241d15 60%, #171410)' },
+    { id: 'ocean', name: 'Ocean', dim: .5,
+      css: 'radial-gradient(1000px 700px at 80% -10%, #174a63, transparent 60%), linear-gradient(180deg, #0b1a24, #0c141c)' },
+    { id: 'berry', name: 'Berry', dim: .5,
+      css: 'radial-gradient(900px 700px at 10% 100%, #4a1f3a, transparent 60%), linear-gradient(150deg, #1a1220, #14101a)' },
+    { id: 'paper', name: 'Paper', dim: .8,
+      css: 'linear-gradient(150deg, #f3f6fa, #e5ebf2 60%, #dde5ee)' },
+    { id: 'linen', name: 'Linen', dim: .85,
+      css: 'linear-gradient(150deg, #f8f3ec, #efe6da 60%, #e6dbcb)' },
+  ];
+
+  function readSetting(key, fallback) {
+    try { return localStorage.getItem(key) || fallback; } catch (e) { return fallback; }
+  }
+  function writeSetting(key, value) {
+    try { localStorage.setItem(key, value); } catch (e) { /* private mode */ }
+  }
+
+  function currentWallpaper() {
+    const id = readSetting(WALL_KEY, 'aurora');
+    return WALLPAPERS.find((w) => w.id === id) || WALLPAPERS[1];
+  }
+
+  /* Called before the first paint where possible, and again when the user changes anything. */
+  function applyTheme(theme, accent, wallId) {
+    theme = theme || readSetting(THEME_KEY, 'dark');
+    accent = accent || readSetting(ACCENT_KEY, 'sky');
+    const accentColor = (ACCENTS.find((a) => a.id === accent) || ACCENTS[0]).color;
+    const root = document.documentElement;
+    document.body.dataset.theme = theme;
+    root.style.setProperty('--accent', accentColor);
+    /* Derive the neighbour colour so the brand dot and gradients follow the accent. */
+    root.style.setProperty('--accent-2', mixHex(accentColor, '#8b7cf6', .55));
+    const wall = wallId
+      ? (WALLPAPERS.find((w) => w.id === wallId) || WALLPAPERS[0])
+      : currentWallpaper();
+    root.style.setProperty('--wall-image', wall.css);
+    root.style.setProperty('--wall-dim', String(wall.dim));
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', theme === 'light' ? '#f4f6f9' : '#0b1118');
+    const scheme = document.querySelector('meta[name="color-scheme"]');
+    if (scheme) scheme.setAttribute('content', theme === 'light' ? 'light' : 'dark');
+    S.theme = theme;
+    S.accent = accent;
+  }
+
+  /* Blend two hex colours; used to derive the second accent from the chosen one. */
+  function mixHex(a, b, t) {
+    const pa = hexToRgb(a);
+    const pb = hexToRgb(b);
+    if (!pa || !pb) return a;
+    const c = (i) => Math.round(pa[i] + (pb[i] - pa[i]) * t);
+    return '#' + [c(0), c(1), c(2)].map((v) => v.toString(16).padStart(2, '0')).join('');
+  }
+  function hexToRgb(hex) {
+    const m = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex || '');
+    if (!m) return null;
+    return [parseInt(m[1], 16), parseInt(m[2], 16), parseInt(m[3], 16)];
+  }
+
+  function openAppearance() {
+    const card = document.createElement('div');
+    card.innerHTML = '<h2>Appearance</h2>';
+
+    const themeLabel = document.createElement('div');
+    themeLabel.className = 'muted';
+    themeLabel.style.margin = '12px 0 6px';
+    themeLabel.textContent = 'Theme';
+    card.appendChild(themeLabel);
+
+    const seg = document.createElement('div');
+    seg.className = 'seg';
+    [['dark', 'Dark'], ['light', 'Light']].forEach(([id, label]) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = label;
+      b.className = readSetting(THEME_KEY, 'dark') === id ? 'active' : '';
+      b.addEventListener('click', () => {
+        writeSetting(THEME_KEY, id);
+        applyTheme(id);
+        seg.querySelectorAll('button').forEach((x) => x.classList.toggle('active', x === b));
+      });
+      seg.appendChild(b);
+    });
+    card.appendChild(seg);
+
+    const accentLabel = document.createElement('div');
+    accentLabel.className = 'muted';
+    accentLabel.style.margin = '16px 0 6px';
+    accentLabel.textContent = 'Accent colour';
+    card.appendChild(accentLabel);
+
+    const swatches = document.createElement('div');
+    swatches.className = 'swatches';
+    const activeAccent = readSetting(ACCENT_KEY, 'sky');
+    for (const a of ACCENTS) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'swatch' + (a.id === activeAccent ? ' active' : '');
+      b.style.background = a.color;
+      b.title = a.name;
+      b.setAttribute('aria-label', a.name);
+      b.addEventListener('click', () => {
+        writeSetting(ACCENT_KEY, a.id);
+        applyTheme(undefined, a.id);
+        swatches.querySelectorAll('.swatch').forEach((x) => x.classList.toggle('active', x === b));
+      });
+      swatches.appendChild(b);
+    }
+    card.appendChild(swatches);
+
+    const wallLabel = document.createElement('div');
+    wallLabel.className = 'muted';
+    wallLabel.style.margin = '16px 0 6px';
+    wallLabel.textContent = 'Chat wallpaper';
+    card.appendChild(wallLabel);
+
+    const walls = document.createElement('div');
+    walls.className = 'wall-grid';
+    const activeWall = currentWallpaper().id;
+    for (const w of WALLPAPERS) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'wall' + (w.id === activeWall ? ' active' : '');
+      b.title = w.name;
+      b.setAttribute('aria-label', w.name);
+      b.style.backgroundImage = w.css === 'none' ? 'none' : w.css;
+      if (w.id === 'none') b.textContent = 'None';
+      b.addEventListener('click', () => {
+        writeSetting(WALL_KEY, w.id);
+        applyTheme();
+        walls.querySelectorAll('.wall').forEach((x) => x.classList.toggle('active', x === b));
+      });
+      walls.appendChild(b);
+    }
+    card.appendChild(walls);
+
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    actions.style.marginTop = '16px';
+    actions.appendChild(button('Done', 'primary', closeModal));
+    card.appendChild(actions);
+    openModal(card);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* gesture layer: swipe-to-reply, edge-swipe back                       */
+  /* ------------------------------------------------------------------ */
+  /* Pointer events with a 12 px intent threshold: a mostly-vertical move is left to the
+     browser's scroll, and only a clearly horizontal drag moves a bubble. */
+  function attachSwipeReply(row, m) {
+    if (row._swipe) return;
+    row._swipe = true;
+    let startX = 0;
+    let startY = 0;
+    let active = false;
+    let axis = 0;
+    let offset = 0;
+    row.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' || e.button !== 0) return;
+      if (e.target.closest('a, button, video, audio, input, .poll, .msg-media')) return;
+      startX = e.clientX;
+      startY = e.clientY;
+      active = true;
+      axis = 0;
+      offset = 0;
+    });
+    row.addEventListener('pointermove', (e) => {
+      if (!active) return;
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+      if (!axis) {
+        if (Math.abs(dx) < 12 && Math.abs(dy) < 12) return;
+        axis = Math.abs(dx) > Math.abs(dy) ? 1 : 2;
+        if (axis === 2) { active = false; return; }
+        /* Capture keeps the gesture alive if the finger leaves the row. It throws when the
+           pointer id is no longer active (or synthetic), and the swipe still works without it. */
+        try { if (row.setPointerCapture) row.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+      }
+      /* Only the incoming direction that means "reply": right on a received bubble, left on
+         your own. The other direction is damped so it feels like a wall. */
+      const toward = m.sender.id === S.me.id ? -1 : 1;
+      const drag = Math.max(-96, Math.min(96, dx * toward));
+      offset = drag;
+      row.style.transform = 'translateX(' + (drag > 0 ? drag : drag * 0.25) * toward + 'px)';
+      row.classList.toggle('swipe-reply', drag > 52);
+    });
+    const finish = () => {
+      if (!active) return;
+      active = false;
+      row.style.transform = '';
+      row.classList.remove('swipe-reply');
+      if (offset > 52) startReply(m);
+      offset = 0;
+    };
+    row.addEventListener('pointerup', finish);
+    row.addEventListener('pointercancel', () => {
+      active = false;
+      row.style.transform = '';
+      row.classList.remove('swipe-reply');
+      offset = 0;
+    });
+  }
+
+  /* Swipe in from the left edge of the chat pane to go back to the list. Only on touch, and
+     only the first 24 px of the screen, so it never fights the message list's own gestures. */
+  function attachEdgeSwipeBack() {
+    const chat = $('chat');
+    if (!chat || chat._edgeSwipe) return;
+    chat._edgeSwipe = true;
+    let startX = 0;
+    let startY = 0;
+    let tracking = false;
+    let engaged = false;
+    chat.addEventListener('touchstart', (e) => {
+      const t = e.touches[0];
+      if (!t || t.clientX > 24) return;
+      tracking = true;
+      engaged = false;
+      startX = t.clientX;
+      startY = t.clientY;
+    }, { passive: true });
+    chat.addEventListener('touchmove', (e) => {
+      if (!tracking) return;
+      const t = e.touches[0];
+      const dx = t.clientX - startX;
+      const dy = t.clientY - startY;
+      if (!engaged) {
+        if (Math.abs(dx) < 14 && Math.abs(dy) < 14) return;
+        if (Math.abs(dy) > Math.abs(dx) || dx < 0) { tracking = false; return; }
+        engaged = true;
+      }
+      chat.style.transform = 'translateX(' + Math.min(dx, 140) + 'px)';
+      chat.style.transition = 'none';
+    }, { passive: true });
+    const end = (e) => {
+      if (!tracking) return;
+      tracking = false;
+      if (!engaged) return;
+      engaged = false;
+      const t = e.changedTouches && e.changedTouches[0];
+      const dx = t ? t.clientX - startX : 0;
+      chat.style.transition = 'transform .18s cubic-bezier(.2,.9,.2,1)';
+      chat.style.transform = '';
+      if (dx > 70) closeChat();
+    };
+    chat.addEventListener('touchend', end, { passive: true });
+    chat.addEventListener('touchcancel', end, { passive: true });
+  }
+
+  /* Save and restore the scroll position around a DOM change that is not a plain append, so
+     loading older history never makes the reading position jump. */
+  function withScrollAnchor(fn) {
+    const el = $('messages');
+    const fromBottom = el.scrollHeight - el.scrollTop;
+    fn();
+    el.scrollTop = el.scrollHeight - fromBottom;
   }
 
   function renderMessages() {
@@ -1388,6 +2322,17 @@
       const m = byId.get(node.dataset.id);
       const ticks = node.querySelector('.ticks');
       if (!m || !ticks) return;
+      ticks.classList.toggle('failed', !!m.failed);
+      if (m.failed) {
+        ticks.innerHTML = icon('refresh');
+        ticks.classList.remove('read');
+        ticks.title = 'Not sent — tap to retry';
+        ticks.onclick = (e) => {
+          e.stopPropagation();
+          retryMessage(m);
+        };
+        return;
+      }
       if (m.pending) {
         ticks.innerHTML = icon('clock');
         ticks.classList.remove('read');
@@ -1423,7 +2368,7 @@
       S.socket.emit('read', { chatId: chat.id, seq: last.seq });
       chat.lastReadSeq = last.seq;
       chat.unread = 0;
-      renderChatList();
+      scheduleChatList();
     }
   }
 
@@ -2597,18 +3542,8 @@
     clearComposerContext();
 
     if (!S.socket || !S.socket.connected) {
-      try {
-        const res = await api('/api/chats/' + chatId + '/messages', {
-          method: 'POST',
-          body: JSON.stringify({ type: 'text', text, replyTo: reply ? reply.id : null, clientId }),
-        });
-        onMessageNew({ chatId, message: res.message });
-      } catch (err) {
-        temp.pending = false;
-        temp.failed = true;
-        replaceNode(temp);
-        toast(err.message);
-      }
+      const payload = { type: 'text', text, replyTo: reply ? reply.id : null, clientId };
+      await deliverText(temp, chatId, payload);
       return;
     }
 
@@ -2622,10 +3557,51 @@
       if (!ack || !ack.ok) {
         temp.pending = false;
         temp.failed = true;
+        temp.sendPayload = { type: 'text', text, replyTo: reply ? reply.id : null, clientId };
         replaceNode(temp);
         toast((ack && ack.error) || 'Send failed');
       }
     });
+  }
+
+  /* One failed send used to leave a clock icon forever, with no way to find out whether the
+     message left the phone. A failed bubble now says so and retrying re-sends the same
+     clientId, so a message that did arrive is deduplicated instead of posted twice. */
+  async function deliverText(temp, chatId, payload) {
+    try {
+      const res = await api('/api/chats/' + chatId + '/messages', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      onMessageNew({ chatId, message: res.message });
+    } catch (err) {
+      temp.pending = false;
+      temp.failed = true;
+      temp.sendPayload = payload;
+      replaceNode(temp);
+      toast(err.message);
+    }
+  }
+
+  function retryMessage(m) {
+    if (!m.failed || !m.sendPayload) return;
+    m.failed = false;
+    m.pending = true;
+    replaceNode(m);
+    const chatId = m.chatId;
+    const payload = m.sendPayload;
+    if (S.socket && S.socket.connected) {
+      S.socket.emit('message:send', Object.assign({ chatId }, payload), (ack) => {
+        if (!ack || !ack.ok) {
+          m.pending = false;
+          m.failed = true;
+          replaceNode(m);
+          toast((ack && ack.error) || 'Send failed');
+        }
+      });
+      return;
+    }
+    deliverText(m, chatId, payload);
   }
 
   /* ------------------------------------------------------------------ */
@@ -2733,33 +3709,6 @@
       ctx.roundRect ? ctx.roundRect(x, mid - bh / 2, barW, bh, r) : ctx.rect(x, mid - bh / 2, barW, bh);
       ctx.fill();
     }
-  }
-
-  function watchRecording() {
-    const analyser = S.recAnalyser;
-    if (!analyser) return;
-    const data = new Uint8Array(analyser.fftSize);
-    let lastSample = 0;
-    const tick = () => {
-      if (!S.recording) return;
-      analyser.getByteTimeDomainData(data);
-      let sum = 0;
-      for (let i = 0; i < data.length; i += 1) {
-        const v = (data[i] - 128) / 128;
-        sum += v * v;
-      }
-      const rms = Math.sqrt(sum / data.length);
-      const level = Math.max(3, Math.min(100, Math.round(rms * 280)));
-      const nowTs = Date.now();
-      if (nowTs - lastSample >= 90) {
-        lastSample = nowTs;
-        S.recWaveform.push(level);
-        if (S.recWaveform.length > 1200) S.recWaveform.shift();
-      }
-      drawRecWave();
-      S.recRAF = requestAnimationFrame(tick);
-    };
-    S.recRAF = requestAnimationFrame(tick);
   }
 
   /* ------------------------------------------------------------------ */
@@ -4644,15 +5593,21 @@
     removeNode(id);
   }
 
+  /* Shared by the reply action and swipe-to-reply. */
+  function startReply(m) {
+    if (!m) return;
+    S.reply = m;
+    S.editing = null;
+    showComposerContext();
+    try { $('input').focus({ preventScroll: true }); } catch (e) { /* ignore */ }
+  }
+
   async function doSheetAction(act) {
     const m = S.sheetMsg;
     if (!m) return;
     closeSheet();
     if (act === 'reply') {
-      S.reply = m;
-      S.editing = null;
-      showComposerContext();
-      $('input').focus();
+      startReply(m);
     } else if (act === 'copy') {
       try { await navigator.clipboard.writeText(m.text || ''); toast('Copied'); }
       catch (e) { toast('Copy failed'); }
@@ -4946,6 +5901,7 @@
     }
     menu.appendChild(item(chat.muted ? 'volume' : 'bell-off', chat.muted ? 'Unmute notifications' : 'Mute notifications', {}, () => toggleChatMute(chat)));
     menu.appendChild(item('search', 'Search in chat', {}, openChatSearch));
+    menu.appendChild(item(chat.archived ? 'archive-out' : 'archive', chat.archived ? 'Unarchive' : 'Archive', {}, () => setArchived(chat.id, !chat.archived)));
     menu.appendChild(document.createElement('hr'));
     menu.appendChild(item('trash', 'Clear history', {}, clearChatHistory));
     menu.appendChild(item('x', chat.type === 'dm' || chat.role === 'owner' ? 'Delete chat' : 'Leave chat', { danger: true }, () => {
@@ -5118,6 +6074,10 @@
       bio.className = 'profile-bio';
       bio.textContent = user.bio;
       card.appendChild(bio);
+    }
+
+    if (user.pinnedTrack) {
+      card.appendChild(buildTrackBar(user.pinnedTrack, user.displayName));
     }
 
     const actions = document.createElement('div');
@@ -5517,6 +6477,11 @@
     bioInput.style.marginTop = '8px';
     card.appendChild(bioInput);
 
+    /* Profile music: a track shown under the bio on the profile, and in the mini-player at the
+       top of the app while it plays. Uploading reuses /api/me/track, which is not tied to a
+       chat, exactly like the avatar route above. */
+    card.appendChild(buildTrackEditor());
+
     const save = button('Save profile', 'primary', async () => {
       try {
         const data = await api('/api/me', {
@@ -5572,10 +6537,190 @@
       requestNotifications
     );
     actions.appendChild(notifyBtn);
+    actions.appendChild(button('Appearance', '', openAppearance));
     actions.appendChild(button('Log out', 'danger', logout));
     actions.appendChild(button('Close', '', closeModal));
     card.appendChild(actions);
     openModal(card);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* profile music + global mini-player                                  */
+  /* ------------------------------------------------------------------ */
+  /* One <audio> element for the whole app, so navigating between chats and profiles never
+     interrupts the song. The bar above the shell reads its state and follows it. */
+
+  function miniAudio() { return $('miniAudio'); }
+
+  function fmtTrackTime(sec) {
+    const s = Math.max(0, Math.round(Number(sec) || 0));
+    return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+  }
+
+  function playTrack(track) {
+    if (!track || !track.url) return;
+    const audio = miniAudio();
+    S.miniTrack = track;
+    if (audio.dataset.src !== track.url) {
+      audio.dataset.src = track.url;
+      audio.src = track.url;
+    }
+    audio.loop = true;
+    S.miniPlaying = true;
+    audio.play().catch(() => {
+      S.miniPlaying = false;
+      updateMiniPlayer();
+      toast('Tap play to start the track');
+    });
+    updateMiniPlayer();
+  }
+
+  function toggleMiniPlay() {
+    const audio = miniAudio();
+    if (!S.miniTrack) return;
+    if (audio.paused) {
+      audio.play().catch(() => toast('Could not play the track'));
+      S.miniPlaying = true;
+    } else {
+      audio.pause();
+      S.miniPlaying = false;
+    }
+    updateMiniPlayer();
+  }
+
+  function stopTrack() {
+    const audio = miniAudio();
+    audio.pause();
+    audio.removeAttribute('src');
+    delete audio.dataset.src;
+    audio.load();
+    S.miniTrack = null;
+    S.miniPlaying = false;
+    updateMiniPlayer();
+  }
+
+  function updateMiniPlayer() {
+    const bar = $('miniPlayer');
+    if (!bar) return;
+    const track = S.miniTrack;
+    bar.hidden = !track;
+    if (!track) return;
+    const title = $('miniTitle');
+    const sub = $('miniSub');
+    if (title && title.textContent !== track.name) title.textContent = track.name || 'Pinned track';
+    const who = track.displayName ? track.displayName + "'s profile" : 'Profile track';
+    const label = track.duration ? who + ' · ' + fmtTrackTime(track.duration) : who;
+    if (sub && sub.textContent !== label) sub.textContent = label;
+    setIcon($('miniPlay'), S.miniPlaying ? 'pause' : 'play');
+    refreshMiniBar();
+  }
+
+  function refreshMiniBar() {
+    const fill = $('miniBar');
+    const audio = miniAudio();
+    if (!fill) return;
+    const d = audio.duration || 0;
+    fill.style.width = d ? Math.min(100, (audio.currentTime / d) * 100) + '%' : '0%';
+  }
+
+  /* The small player inside a profile: title, artist line and a play/pause button. */
+  function buildTrackBar(track, owner) {
+    const wrap = document.createElement('div');
+    wrap.className = 'profile-track';
+    const play = document.createElement('button');
+    play.type = 'button';
+    play.className = 'pt-play';
+    play.innerHTML = icon('play');
+    const meta = document.createElement('div');
+    meta.className = 'pt-meta';
+    const t = document.createElement('div');
+    t.className = 'pt-title';
+    t.textContent = track.name || 'Pinned track';
+    const sub = document.createElement('div');
+    sub.className = 'pt-sub';
+    sub.textContent = owner ? owner + ' · profile music' : 'Profile music';
+    meta.appendChild(t);
+    meta.appendChild(sub);
+    play.addEventListener('click', () => {
+      const same = S.miniTrack && S.miniTrack.id === track.id;
+      if (same) toggleMiniPlay();
+      else playTrack(Object.assign({}, track, { displayName: owner }));
+      setIcon(play, S.miniPlaying && S.miniTrack && S.miniTrack.id === track.id ? 'pause' : 'play');
+    });
+    wrap.appendChild(play);
+    wrap.appendChild(meta);
+    return wrap;
+  }
+
+  /* Own-profile editor: pin a file, or remove the current one. */
+  function buildTrackEditor() {
+    const wrap = document.createElement('div');
+    const label = document.createElement('div');
+    label.className = 'muted';
+    label.style.margin = '16px 0 6px';
+    label.textContent = 'Profile music';
+    wrap.appendChild(label);
+
+    const current = S.me && S.me.pinnedTrack;
+    if (current) wrap.appendChild(buildTrackBar(current, 'You'));
+
+    const row = document.createElement('div');
+    row.className = 'actions';
+    row.style.marginTop = '8px';
+    const pick = button(current ? 'Replace track' : 'Pin a track', '', () => {
+      const fileInput = document.createElement('input');
+      fileInput.type = 'file';
+      fileInput.accept = 'audio/mpeg,audio/mp4,audio/ogg,audio/wav,audio/x-wav,.mp3,.m4a,.ogg,.wav';
+      fileInput.addEventListener('change', async () => {
+        const file = fileInput.files && fileInput.files[0];
+        if (!file) return;
+        if (file.size > 20 * 1024 * 1024) return toast('Track must be under 20 MB');
+        pick.disabled = true;
+        pick.textContent = 'Uploading…';
+        try {
+          const res = await fetch('/api/me/track?name=' + encodeURIComponent(file.name), {
+            method: 'POST',
+            headers: { Authorization: 'Bearer ' + S.token, 'Content-Type': file.type || 'audio/mpeg' },
+            body: file,
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.error || 'Upload failed');
+          const pinned = await api('/api/me/pinned-track', {
+            method: 'PUT',
+            body: JSON.stringify({ mediaId: data.media.id }),
+          });
+          S.me = pinned.user;
+          toast('Profile music updated');
+          closeModal();
+          openProfile();
+        } catch (err) {
+          toast(err.message);
+          pick.disabled = false;
+          pick.textContent = current ? 'Replace track' : 'Pin a track';
+        }
+      });
+      fileInput.click();
+    });
+    row.appendChild(pick);
+
+    if (current) {
+      const clear = button('Remove', 'ghost', async () => {
+        try {
+          const res = await api('/api/me/pinned-track', {
+            method: 'PUT',
+            body: JSON.stringify({ mediaId: null }),
+          });
+          S.me = res.user;
+          if (S.miniTrack && S.miniTrack.id === current.id) stopTrack();
+          toast('Profile music removed');
+          closeModal();
+          openProfile();
+        } catch (err) { toast(err.message); }
+      });
+      row.appendChild(clear);
+    }
+    wrap.appendChild(row);
+    return wrap;
   }
 
   /* ------------------------------------------------------------------ */
@@ -5609,12 +6754,22 @@
     });
   }
 
+  /* Mesh calls are a full mesh: every participant has one RTCPeerConnection to every other.
+     That is why the server caps the roster — n people means n(n−1)/2 connections. */
+  const CALL_CAP = { audio: 6, video: 4 };
+
   function startCall(kind) {
     kind = kind === 'video' ? 'video' : 'audio';
     const chat = S.chats.get(S.activeId);
-    if (!chat || chat.type !== 'dm') return;
+    if (!chat || (chat.type !== 'dm' && chat.type !== 'group')) {
+      return toast('Calls work in direct and group chats');
+    }
     if (S.call) return toast('Already in a call');
     if (!S.socket || !S.socket.connected) return toast('Not connected');
+    const cap = CALL_CAP[kind];
+    if (chat.members && chat.members.length > cap) {
+      return toast('A call here is limited to ' + cap + ' people');
+    }
     S.socket.emit('call:start', { chatId: chat.id, kind }, (ack) => {
       if (!ack || !ack.ok) toast((ack && ack.error) || 'Call failed');
     });
@@ -5624,37 +6779,103 @@
     pauseOtherPlayers(null);
     acquireWakeLock();
     $('call').hidden = false;
+    hidePip();
     renderCall();
+  }
+
+  /* Leaving the call screen without hanging up: the call keeps running in a small card so
+     the user can read chats while still talking. */
+  function showPip() {
+    if (!S.call) return;
+    const call = S.call.call;
+    const box = $('pipCall');
+    if (!box) return;
+    const peer = callPeerName(S.call);
+    applyAvatar($('pipAv'), peer.name, peer.color);
+    $('pipName').textContent = peer.name;
+    box.hidden = false;
+    updatePip();
+  }
+
+  function hidePip() {
+    const box = $('pipCall');
+    if (box) box.hidden = true;
+  }
+
+  function updatePip() {
+    if (!S.call) return hidePip();
+    const box = $('pipCall');
+    if (!box || box.hidden) return;
+    const s = S.call;
+    let status;
+    if (s.phase === 'ringing') status = 'Ringing…';
+    else if (s.phase === 'incoming') status = 'Incoming…';
+    else if (s.phase === 'connecting') status = 'Connecting…';
+    else status = fmtDur((Date.now() - (s.startedAt || Date.now())) / 1000);
+    if (s.call.group) status = s.call.joinedCount + ' on the call · ' + status;
+    const el = $('pipStatus');
+    if (el && el.textContent !== status) el.textContent = status;
+  }
+
+  /* Who the call is "about": the peer in a 1:1, the group in a group call. */
+  function callPeerName(session) {
+    const call = session.call;
+    if (call.group) {
+      const chat = S.chats.get(call.chatId);
+      return { name: (chat && chat.title) || 'Group call', color: (chat && chat.color) || '#3a6f9e' };
+    }
+    const other = (session.role === 'caller' ? call.callee : call.caller) || call.caller;
+    return { name: other ? other.displayName : 'Call', color: other ? other.color : '#3a6f9e' };
   }
 
   function renderCall() {
     if (!S.call) return;
     const session = S.call;
     const call = session.call;
-    const other = session.role === 'caller' ? call.callee : call.caller;
-    applyAvatar($('callAvatar'), other.displayName, other.color);
-    $('callName').textContent = other.displayName;
+    const group = !!call.group;
+    const peer = callPeerName(session);
+    applyAvatar($('callAvatar'), peer.name, peer.color);
+    $('callName').textContent = peer.name;
 
     const isVideo = session.kind === 'video';
     const cameraOff = session.cameraOff && isVideo;
-    $('call').classList.toggle('video', isVideo && session.phase !== 'incoming');
+    $('call').classList.toggle('video', isVideo && session.phase !== 'incoming' && !group);
     $('call').classList.toggle('camera-off', !!cameraOff);
 
     let status = '';
     if (session.phase === 'incoming') {
       status = (isVideo ? 'Incoming video call' : 'Incoming call') + '…';
+      if (group) status = peer.name + ' · ' + status;
     } else if (session.phase === 'ringing') {
-      status = 'Ringing…';
+      status = group ? 'Calling ' + ((call.participants || []).length - 1) + ' people…' : 'Ringing…';
     } else if (session.phase === 'connecting') {
       status = 'Connecting…';
     } else if (session.phase === 'active') {
       status = fmtDur((Date.now() - (session.startedAt || Date.now())) / 1000);
+      if (group) status = call.joinedCount + ' on the call · ' + status;
     } else if (session.phase === 'failed') {
       status = 'Call failed';
     }
     const statusEl = $('callStatus');
-    statusEl.textContent = status;
+    if (statusEl.textContent !== status) statusEl.textContent = status;
     statusEl.classList.toggle('warn', session.phase === 'failed');
+
+    /* Group calls get a tile per participant; 1:1 keeps the original avatar/video stage. */
+    const stage = $('callStage');
+    const grid = $('callGrid');
+    const showGrid = group && session.phase !== 'incoming';
+    const cols = Math.min(6, Math.max(1, call.joinedCount || 1));
+    stage.classList.toggle('grid', showGrid);
+    stage.classList.remove('n1', 'n2', 'n3', 'n4', 'n5', 'n6');
+    if (showGrid) {
+      stage.classList.add('n' + cols);
+      grid.hidden = false;
+      grid.className = 'call-grid n' + cols;
+      renderCallTiles();
+    } else {
+      grid.hidden = true;
+      if (grid.children.length) grid.innerHTML = '';
+    }
 
     const controls = $('callControls');
     controls.innerHTML = '';
@@ -5682,17 +6903,80 @@
 
     if (session.phase === 'ringing' || session.phase === 'connecting' || session.phase === 'active') {
       add(session.muted ? 'mic-off' : 'mic', session.muted ? 'Unmute' : 'Mute', { off: session.muted }, toggleMute);
-      /* Only expose the output toggle where the browser can actually route audio. */
+      /* One button that opens a device picker, instead of a blind earpiece/speaker toggle. */
       if (audioOutputSupported()) {
-        add(session.speaker ? 'speaker' : 'volume', session.speaker ? 'Speaker' : 'Earpiece', { on: session.speaker }, toggleSpeaker);
+        add('volume', 'Audio', {}, openOutputSheet);
       }
       if (isVideo && session.phase !== 'ringing') {
         add(session.cameraOff ? 'video-off' : 'video', session.cameraOff ? 'Camera on' : 'Camera off', { off: session.cameraOff }, toggleCamera);
         add('camera-flip', 'Flip', {}, flipCamera);
       }
-      add('phone-off', 'End', { end: true }, () => endCall(true));
+      add('collapse', 'Minimise', {}, () => { $('call').hidden = true; showPip(); });
+      /* In a group, leaving is per-person; only the starter sees "End for all". */
+      const endAll = group && call.caller.id === S.me.id;
+      add('phone-off', group ? 'Leave' : 'End', { end: true }, () => endCall(true, endAll));
     } else {
       add('phone-off', 'Close', { end: true }, () => endCall(true));
+    }
+  }
+
+  /* One tile per live participant, including me. Keyed by user id so re-renders patch
+     instead of rebuilding, which would restart every <video> element. */
+  function renderCallTiles() {
+    const grid = $('callGrid');
+    if (!grid || !S.call) return;
+    const call = S.call.call;
+    const live = (call.participants || []).filter((p) => p.state === 'joined');
+    const wantIds = live.map((p) => String(p.id));
+    for (const el of Array.from(grid.children)) {
+      if (!wantIds.includes(el.dataset.user)) el.remove();
+    }
+    for (const p of live) {
+      const id = String(p.id);
+      let tile = grid.querySelector('.call-tile[data-user="' + id + '"]');
+      if (!tile) {
+        tile = document.createElement('div');
+        tile.className = 'call-tile';
+        tile.dataset.user = id;
+        const av = document.createElement('div');
+        av.className = 'tile-avatar';
+        tile.appendChild(av);
+        const vid = document.createElement('video');
+        vid.autoplay = true;
+        vid.playsInline = true;
+        vid.hidden = true;
+        tile.appendChild(vid);
+        const name = document.createElement('span');
+        name.className = 'tile-name';
+        tile.appendChild(name);
+        const mute = document.createElement('span');
+        mute.className = 'tile-mute';
+        mute.hidden = true;
+        mute.innerHTML = icon('mic-off');
+        tile.appendChild(mute);
+        tile._parts = { av, vid, name, mute };
+      }
+      const parts = tile._parts;
+      const mine = p.id === S.me.id;
+      applyAvatar(parts.av, p.displayName, p.color);
+      if (parts.name.textContent !== (mine ? 'You' : p.displayName)) {
+        parts.name.textContent = mine ? 'You' : p.displayName;
+      }
+      parts.mute.hidden = !(p.muted || (mine && S.call.muted));
+      const stream = mine ? S.localStream : S.remoteStreams.get(p.id);
+      const hasVideo = stream && stream.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled);
+      if (hasVideo && S.call.kind === 'video') {
+        if (parts.vid.srcObject !== stream) parts.vid.srcObject = stream;
+        parts.vid.hidden = false;
+        parts.av.hidden = true;
+        parts.vid.muted = true;
+      } else {
+        if (parts.vid.srcObject) { parts.vid.srcObject = null; }
+        parts.vid.hidden = true;
+        parts.av.hidden = false;
+      }
+      tile.classList.toggle('speaking', S.call.activeSpeaker === p.id);
+      grid.appendChild(tile);
     }
   }
 
@@ -5781,7 +7065,15 @@
     if (!S.call) return;
     S.call.phase = 'connecting';
     renderCall();
-    S.socket.emit('call:accept', { callId: S.call.call.id });
+    S.socket.emit('call:accept', { callId: S.call.call.id }, (ack) => {
+      if (ack && ack.ok) {
+        if (ack.call) S.call.call = ack.call;
+        syncMesh();
+      } else {
+        toast((ack && ack.error) || 'Could not join the call');
+        cleanupCall(false);
+      }
+    });
   }
 
   function declineCall() {
@@ -5795,7 +7087,10 @@
     if (!S.call) return;
     try {
       await ensureCallMedia(S.call.kind === 'video');
-      await setupPeer(true);
+      /* The roster comes back with the call; dial whoever is already on the line. In a 1:1
+         call the callee has not joined yet, so there is nothing to dial until `call:roster`
+         announces the accept. */
+      await syncMesh();
     } catch (err) {
       toast(err.message);
       endCall(true);
@@ -5825,8 +7120,16 @@
     return S.iceServers;
   }
 
-  async function setupPeer(caller) {
-    if (S.pc) return S.pc;
+  /* ---------------- mesh peer connections ---------------- */
+  /* In a mesh, the caller does not connect to "the call" — it connects to every other person.
+     Each connection is keyed by user id. The server only relays signalling, so all of this
+     logic lives here. */
+  async function peerFor(remoteId) {
+    const key = Number(remoteId);
+    if (!key) return null;
+    let entry = S.peers.get(key);
+    if (entry) return entry.pc;
+
     const iceServers = await loadIceServers();
     const pc = new RTCPeerConnection({
       iceServers,
@@ -5835,32 +7138,61 @@
       rtcpMuxPolicy: 'require',
       iceCandidatePoolSize: 2,
     });
-    S.pc = pc;
+    entry = { pc, pendingIce: [], remoteId: key };
+    S.peers.set(key, entry);
     if (S.localStream) {
       S.localStream.getTracks().forEach((t) => pc.addTrack(t, S.localStream));
     }
+
     pc.onicecandidate = (e) => {
       if (e.candidate && S.call) {
         S.socket.emit('rtc:signal', {
           callId: S.call.call.id,
+          toUserId: key,
           data: { type: 'candidate', candidate: e.candidate },
         });
       }
     };
+
     pc.ontrack = (e) => {
-      const stream = e.streams[0];
-      S.remoteStream = stream;
-      const audio = $('remoteAudio');
-      audio.srcObject = stream;
-      audio.play().catch(() => {});
-      if (S.call && S.call.kind === 'video') {
-        const video = $('remoteVideo');
-        video.srcObject = stream;
-        video.muted = true;
-        video.play().catch(() => {});
+      const stream = e.streams[0] || new MediaStream([e.track]);
+      const group = !!(S.call && S.call.call.group);
+      /* In a 1:1 the call screen already owns one <audio>. In a group every peer needs its own
+         element, because a single media element cannot play several separate streams. */
+      if (group) {
+        let audio = S.peerAudio.get(key);
+        if (!audio) {
+          audio = document.createElement('audio');
+          audio.autoplay = true;
+          audio.playsInline = true;
+          audio.dataset.peer = String(key);
+          document.body.appendChild(audio);
+          S.peerAudio.set(key, audio);
+          if (audioOutputSupported() && S.outputDeviceId) applySinkTo(audio, S.outputDeviceId);
+        }
+        audio.srcObject = stream;
+        audio.play().catch(() => {});
       }
-      startCallViz(stream);
+      S.remoteStreams.set(key, stream);
+      if (!group && S.call) {
+        S.remoteStream = stream;
+        const remote = $('remoteAudio');
+        if (remote) {
+          remote.srcObject = stream;
+          if (audioOutputSupported() && S.outputDeviceId) applySinkTo(remote, S.outputDeviceId);
+          remote.play().catch(() => {});
+        }
+        const video = $('remoteVideo');
+        if (video && S.call.kind === 'video') {
+          video.srcObject = stream;
+          video.muted = true;
+          video.play().catch(() => {});
+        }
+        startCallViz(stream);
+      }
+      renderCallTiles();
     };
+
     pc.onconnectionstatechange = () => {
       if (!S.call) return;
       if (pc.connectionState === 'connected') {
@@ -5868,62 +7200,135 @@
           S.call.phase = 'active';
           S.call.startedAt = Date.now();
           startCallTimer();
+          autoRoute(S.call.kind);
+          startSpeakerWatch();
         }
         renderCall();
       } else if (pc.connectionState === 'failed') {
-        toast('Connection lost');
-        endCall(true);
+        /* Drop just that peer; the rest of the mesh keeps working. */
+        closePeer(key);
+        toast('Lost connection to a participant');
+        renderCallTiles();
       }
     };
-    if (caller) {
+    return pc;
+  }
+
+  /* The signalling initiator is deterministic: the participant with the lower id offers.
+     Without a rule both sides offer and the SDP glare handling gets ugly. */
+  function shouldOffer(remoteId) {
+    return Number(S.me.id) < Number(remoteId);
+  }
+
+  async function offerTo(remoteId) {
+    if (!S.call) return;
+    try {
+      await ensureCallMedia(S.call.kind === 'video');
+      const pc = await peerFor(remoteId);
+      if (!pc || pc.signalingState !== 'stable') return;
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
       S.socket.emit('rtc:signal', {
         callId: S.call.call.id,
+        toUserId: Number(remoteId),
         data: { type: 'offer', sdp: pc.localDescription },
       });
+    } catch (err) {
+      console.warn('[offer]', err);
     }
-    return pc;
   }
 
-  async function flushIce() {
-    if (!S.pc || !S.pc.remoteDescription) return;
-    while (S.pendingIce.length) {
-      const c = S.pendingIce.shift();
-      try { await S.pc.addIceCandidate(c); } catch (e) { /* ignore */ }
+  async function flushIce(entry) {
+    if (!entry || !entry.pc.remoteDescription) return;
+    while (entry.pendingIce.length) {
+      const c = entry.pendingIce.shift();
+      try { await entry.pc.addIceCandidate(c); } catch (e) { /* ignore */ }
     }
   }
 
   async function handleSignal(payload) {
     if (!S.call || !payload || payload.callId !== S.call.call.id || !payload.data) return;
+    const from = Number(payload.fromUserId);
+    if (!from || from === S.me.id) return;
     const data = payload.data;
     try {
       if (data.type === 'offer') {
         await ensureCallMedia(S.call.kind === 'video');
-        const pc = await setupPeer(false);
+        const pc = await peerFor(from);
+        const entry = S.peers.get(from);
         await pc.setRemoteDescription(data.sdp);
-        await flushIce();
+        await flushIce(entry);
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
         S.socket.emit('rtc:signal', {
           callId: S.call.call.id,
+          toUserId: from,
           data: { type: 'answer', sdp: pc.localDescription },
         });
+        /* The answering side may not know the rejoining peer's roster entry yet. */
+        startCallViz(S.localStream);
       } else if (data.type === 'answer') {
-        if (S.pc) {
-          await S.pc.setRemoteDescription(data.sdp);
-          await flushIce();
+        const entry = S.peers.get(from);
+        if (entry && entry.pc.signalingState === 'have-local-offer') {
+          await entry.pc.setRemoteDescription(data.sdp);
+          await flushIce(entry);
         }
       } else if (data.type === 'candidate') {
-        if (S.pc && S.pc.remoteDescription) {
-          await S.pc.addIceCandidate(data.candidate).catch(() => {});
+        const pc = await peerFor(from);
+        const entry = S.peers.get(from);
+        if (!entry) return;
+        if (pc.remoteDescription) {
+          await pc.addIceCandidate(data.candidate).catch(() => {});
         } else {
-          S.pendingIce.push(data.candidate);
+          entry.pendingIce.push(data.candidate);
         }
+      } else if (data.type === 'mute') {
+        /* Remote mute state, so the tile can show the crossed microphone. */
+        const p = (S.call.call.participants || []).find((x) => x.id === from);
+        if (p) { p.muted = !!data.muted; renderCallTiles(); }
       }
     } catch (err) {
       console.warn('[signal]', err);
     }
+  }
+
+  function closePeer(remoteId) {
+    const entry = S.peers.get(Number(remoteId));
+    if (entry) {
+      try {
+        entry.pc.ontrack = null;
+        entry.pc.onicecandidate = null;
+        entry.pc.onconnectionstatechange = null;
+        entry.pc.close();
+      } catch (e) { /* ignore */ }
+      S.peers.delete(Number(remoteId));
+    }
+    const audio = S.peerAudio.get(Number(remoteId));
+    if (audio) {
+      try { audio.pause(); audio.srcObject = null; audio.remove(); } catch (e) { /* ignore */ }
+      S.peerAudio.delete(Number(remoteId));
+    }
+    S.remoteStreams.delete(Number(remoteId));
+    if (S.call && !S.call.call.group && S.remoteStream) {
+      S.remoteStream = null;
+      stopCallViz();
+    }
+  }
+
+  /* Dial everyone currently on the call who is not me and who I do not yet have a link to. */
+  async function syncMesh() {
+    if (!S.call || !S.call.call.participants) return;
+    const live = S.call.call.participants.filter((p) => p.state === 'joined' && p.id !== S.me.id);
+    const wanted = new Set(live.map((p) => Number(p.id)));
+    for (const id of Array.from(S.peers.keys())) {
+      if (!wanted.has(id)) closePeer(id);
+    }
+    for (const p of live) {
+      if (S.peers.has(Number(p.id))) continue;
+      if (shouldOffer(p.id)) await offerTo(p.id);
+      else await peerFor(p.id);
+    }
+    renderCallTiles();
   }
 
   function toggleMute() {
@@ -5932,7 +7337,17 @@
     if (S.localStream) {
       S.localStream.getAudioTracks().forEach((t) => { t.enabled = !S.call.muted; });
     }
+    /* Tell the others so their tile shows the crossed microphone; there is no server-side
+       track to observe in a peer-to-peer mesh. */
+    if (S.socket && S.call.call.group) {
+      S.socket.emit('rtc:signal', {
+        callId: S.call.call.id,
+        data: { type: 'mute', muted: S.call.muted },
+      });
+    }
     renderCall();
+    renderCallTiles();
+    updatePip();
     toast(S.call.muted ? 'Microphone off' : 'Microphone on');
   }
 
@@ -5945,12 +7360,12 @@
     $('localVideo').style.visibility = S.call.cameraOff ? 'hidden' : '';
     $('call').classList.toggle('camera-off', !!S.call.cameraOff);
     renderCall();
+    renderCallTiles();
   }
 
   async function flipCamera() {
-    if (!S.call || S.call.kind !== 'video' || !S.pc) return;
+    if (!S.call || S.call.kind !== 'video' || !S.peers.size) return;
     S.facingMode = S.facingMode === 'environment' ? 'user' : 'environment';
-    const sender = S.pc.getSenders().find((s) => s.track && s.track.kind === 'video');
     try {
       const next = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: S.facingMode, width: { ideal: 1280 }, height: { ideal: 720 } },
@@ -5958,7 +7373,11 @@
       const track = next.getVideoTracks()[0];
       if (!track) throw new Error('No camera');
       const old = S.localStream ? S.localStream.getVideoTracks()[0] : null;
-      if (sender) await sender.replaceTrack(track);
+      /* Replace the track in every peer, not only one: the mesh has a sender per connection. */
+      for (const entry of S.peers.values()) {
+        const sender = entry.pc.getSenders().find((s) => s.track && s.track.kind === 'video');
+        if (sender) await sender.replaceTrack(track);
+      }
       if (S.localStream) {
         if (old) { S.localStream.removeTrack(old); old.stop(); }
         S.localStream.addTrack(track);
@@ -5996,42 +7415,169 @@
     }
   }
 
-  async function applySink(deviceId) {
-    const audio = $('remoteAudio');
-    if (!audio || !audioOutputSupported()) return false;
+  /* A device is "external" when its label or id looks like a headset. Browsers only reveal
+     labels for devices we have permission for, which the live call microphone already gives. */
+  function isExternalOutput(d) {
+    return /headset|headphone|bluetooth|airpods|earbud|buds|beats|jabra|galaxy buds|usb|hdmi|display/i
+      .test((d.label || '') + ' ' + (d.deviceId || ''));
+  }
+
+  async function applySinkTo(el, deviceId) {
+    if (!el || !audioOutputSupported()) return false;
     try {
-      await audio.setSinkId(deviceId || '');
+      await el.setSinkId(deviceId || '');
       return true;
     } catch (e) {
       return false;
     }
   }
 
-  async function toggleSpeaker() {
-    if (!S.call) return;
-    if (!audioOutputSupported()) {
-      toast('Use your phone volume buttons to switch output');
+  /* One place that applies the chosen output to every element that makes sound during a
+     call: the remote mix, each per-peer <audio>, and an incoming ringtone. */
+  async function applyOutput(deviceId) {
+    S.outputDeviceId = deviceId || null;
+    const jobs = [applySinkTo($('remoteAudio'), deviceId)];
+    for (const [, el] of S.peerAudio) jobs.push(applySinkTo(el, deviceId));
+    await Promise.all(jobs);
+    if (S.outputSheetOpen) renderOutputSheet();
+  }
+
+  /* Pick the best device automatically: a wired/Bluetooth headset when one is plugged in,
+     otherwise the speaker. Called on call start and whenever the device list changes, so
+     plugging in earbuds mid-call moves the audio without the user pressing anything.
+     An explicit choice the user made earlier wins while that device is still connected —
+     otherwise the app would undo it on every call. */
+  async function autoRoute(kind) {
+    if (!audioOutputSupported()) return;
+    const outputs = await listAudioOutputs();
+    S.audioOutputs = outputs;
+    if (!outputs.length) return;
+    const saved = savedOutputId();
+    if (saved) {
+      const still = outputs.find((d) => d.deviceId === saved);
+      if (still) {
+        await applyOutput(saved);
+        return;
+      }
+      /* Chosen output is gone (headphones unplugged between calls). The manual preference is
+         spent, so the next call starts from the automatic choice instead of silently
+         switching to something the user did not pick. */
+      localStorage.removeItem('nest_output');
+    }
+    const external = outputs.find(isExternalOutput);
+    if (external) {
+      /* A headset is always the right choice: it is private and it is what the user just
+         plugged in or connected. */
+      await applyOutput(external.deviceId);
+      toast(external.label ? 'Audio: ' + external.label : 'Audio: headset');
       return;
     }
-    S.call.speaker = !S.call.speaker;
-    const on = S.call.speaker;
-    const outputs = await listAudioOutputs();
-    let ok = false;
-    if (on) {
-      const pick = outputs.find((d) => /speaker/i.test(d.label)) ||
-        outputs.find((d) => d.deviceId !== 'default' && d.deviceId !== 'communications') ||
-        outputs[0];
-      ok = pick ? await applySink(pick.deviceId) : false;
-    } else {
-      ok = await applySink('');
-      if (!ok) {
-        const pick = outputs.find((d) => /earpiece|receiver|headset|handset/i.test(d.label));
-        if (pick) ok = await applySink(pick.deviceId);
-      }
+    if (kind === 'video') {
+      const speaker = outputs.find((d) => /speaker/i.test(d.label)) ||
+        outputs.find((d) => d.deviceId === 'default') || outputs[0];
+      if (speaker) await applyOutput(speaker.deviceId);
+      return;
     }
-    if (!ok) S.call.speaker = !on;
-    renderCall();
-    toast(!ok ? 'Use your phone volume buttons to switch output' : on ? 'Speaker on' : 'Earpiece');
+    /* A voice call starts at the earpiece, like a phone. */
+    const earpiece = outputs.find((d) => /earpiece|receiver|handset/i.test(d.label));
+    if (earpiece) await applyOutput(earpiece.deviceId);
+  }
+
+  function savedOutputId() {
+    try { return localStorage.getItem('nest_output') || ''; } catch (e) { return ''; }
+  }
+
+  function rememberOutput(deviceId) {
+    try {
+      if (deviceId) localStorage.setItem('nest_output', deviceId);
+      else localStorage.removeItem('nest_output');
+    } catch (e) { /* private mode */ }
+  }
+
+  /* devicechange is the only reliable signal that Bluetooth connected or unplugged. Chrome
+     fires it with empty labels until permission exists, which an active call guarantees. */
+  function watchAudioDevices() {
+    if (S.deviceWatcher || !navigator.mediaDevices) return;
+    if (typeof navigator.mediaDevices.addEventListener !== 'function') return;
+    S.deviceWatcher = true;
+    navigator.mediaDevices.addEventListener('devicechange', async () => {
+      if (!S.call || S.call.phase === 'incoming') return;
+      const prev = S.audioOutputs.slice();
+      const before = prev.map((d) => d.deviceId).join(',');
+      const outputs = await listAudioOutputs();
+      S.audioOutputs = outputs;
+      if (outputs.map((d) => d.deviceId).join(',') === before) return;
+      const still = outputs.find((d) => d.deviceId === S.outputDeviceId);
+      if (still) {
+        await applyOutput(still.deviceId);
+        if (S.outputSheetOpen) renderOutputSheet();
+        return;
+      }
+      /* The device in use is gone — headphones unplugged, Bluetooth switched off. Say so, then
+         move to the best remaining one rather than leaving the call inaudible. */
+      const lost = (prev.find((d) => d.deviceId === S.outputDeviceId) || {}).label;
+      rememberOutput('');
+      await autoRoute(S.call.kind);
+      toast(lost ? 'Audio: ' + lost + ' disconnected' : 'Audio output changed');
+      if (S.outputSheetOpen) renderOutputSheet();
+    });
+  }
+
+  function outputIcon(d) {
+    if (/bluetooth|headphone|headset|airpods|earbud|buds|beats|jabra/i.test((d.label || '') + ' ' + (d.deviceId || ''))) return 'headphones';
+    if (/earpiece|receiver|handset/i.test(d.label || '')) return 'volume';
+    return 'speaker';
+  }
+
+  function outputLabel(d) {
+    if (d.label) return d.label;
+    if (!d.deviceId || d.deviceId === 'default') return 'System default';
+    return 'Audio device';
+  }
+
+  function renderOutputSheet() {
+    const sheet = $('outputSheet');
+    if (!sheet) return;
+    sheet.innerHTML = '';
+    const outputs = S.audioOutputs.length ? S.audioOutputs : [{ deviceId: '', label: 'System default' }];
+    for (const d of outputs) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      const selected = (S.outputDeviceId || '') === (d.deviceId || '');
+      if (selected) b.className = 'sel';
+      b.innerHTML = icon(outputIcon(d)) + '<span></span>';
+      b.querySelector('span').textContent = outputLabel(d);
+      b.addEventListener('click', async () => {
+        const ok = await applySinkTo($('remoteAudio'), d.deviceId) &&
+          (await Promise.all(Array.from(S.peerAudio.values()).map((el) => applySinkTo(el, d.deviceId)))).every(Boolean);
+        if (!ok) return toast('This device refused the switch');
+        S.outputDeviceId = d.deviceId || null;
+        rememberOutput(d.deviceId);
+        renderOutputSheet();
+        toast(d.label ? 'Audio: ' + outputLabel(d) : 'Audio: system default');
+        closeOutputSheet();
+      });
+      sheet.appendChild(b);
+    }
+    if (!S.audioOutputs.length) {
+      const p = document.createElement('div');
+      p.className = 'os-empty';
+      p.textContent = 'No separate outputs found. Use your phone\'s volume buttons.';
+      sheet.appendChild(p);
+    }
+  }
+
+  async function openOutputSheet() {
+    if (!audioOutputSupported()) return toast('Use your phone volume buttons');
+    S.audioOutputs = await listAudioOutputs();
+    S.outputSheetOpen = true;
+    renderOutputSheet();
+    $('outputWrap').hidden = false;
+  }
+
+  function closeOutputSheet() {
+    S.outputSheetOpen = false;
+    $('outputWrap').hidden = true;
   }
 
   function startCallTimer() {
@@ -6039,7 +7585,60 @@
     S.callTimer = setInterval(() => {
       if (!S.call || S.call.phase !== 'active') return;
       $('callStatus').textContent = fmtDur((Date.now() - S.call.startedAt) / 1000);
+      updatePip();
+      if (S.call.call.group) renderCall();
     }, 1000);
+  }
+
+  /* Active-speaker detection for the group grid. One analyser per remote stream; the loudest
+     participant gets the green ring. Sampling at 5 Hz is plenty and costs almost nothing. */
+  let speakerTimer = 0;
+  let speakerCtx = null;
+
+  function startSpeakerWatch() {
+    stopSpeakerWatch();
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return;
+    try { speakerCtx = new Ctx(); } catch (e) { return; }
+    if (speakerCtx.state === 'suspended') speakerCtx.resume().catch(() => {});
+    const analysers = new Map();
+    const bins = new Uint8Array(128);
+    speakerTimer = setInterval(() => {
+      if (!S.call || !S.call.call.group) return;
+      let best = 0;
+      let bestLevel = 0.045;
+      for (const [id, stream] of S.remoteStreams) {
+        let a = analysers.get(id);
+        if (!a) {
+          const src = speakerCtx.createMediaStreamSource(stream);
+          a = speakerCtx.createAnalyser();
+          a.fftSize = 256;
+          a.smoothingTimeConstant = 0.6;
+          src.connect(a);
+          analysers.set(id, a);
+        }
+        a.getByteFrequencyData(bins);
+        let sum = 0;
+        for (let i = 0; i < bins.length; i += 1) sum += bins[i];
+        const level = sum / bins.length / 255;
+        if (level > bestLevel) { bestLevel = level; best = id; }
+      }
+      if (S.call.activeSpeaker !== best) {
+        S.call.activeSpeaker = best;
+        renderCallTiles();
+      }
+    }, 200);
+    S.speakerAnalysers = analysers;
+  }
+
+  function stopSpeakerWatch() {
+    clearInterval(speakerTimer);
+    speakerTimer = 0;
+    S.speakerAnalysers = null;
+    if (speakerCtx) {
+      try { speakerCtx.close(); } catch (e) { /* ignore */ }
+      speakerCtx = null;
+    }
   }
 
   function startRingtone() {
@@ -6059,34 +7658,41 @@
     S.ringTimer = null;
   }
 
-  function endCall(send) {
+  /* `endAll` is false when leaving a group call while it must continue for the others. */
+  function endCall(send, endAll) {
     if (!S.call) return;
-    if (send && S.socket) S.socket.emit('call:end', { callId: S.call.call.id });
+    if (send && S.socket) {
+      if (S.call.call.group) {
+        S.socket.emit(endAll ? 'call:end' : 'call:leave', { callId: S.call.call.id });
+      } else {
+        S.socket.emit('call:end', { callId: S.call.call.id });
+      }
+    }
     cleanupCall(false);
   }
 
   function cleanupCall() {
     releaseWakeLock();
     stopCallViz();
+    stopSpeakerWatch();
     closeCallNote();
     clearInterval(S.callTimer);
     S.callTimer = null;
     stopRingtone();
-    if (S.pc) {
-      try {
-        S.pc.ontrack = null;
-        S.pc.onicecandidate = null;
-        S.pc.onconnectionstatechange = null;
-        S.pc.close();
-      } catch (e) { /* ignore */ }
-      S.pc = null;
-    }
+    hidePip();
+    closeOutputSheet();
+    for (const id of Array.from(S.peers.keys())) closePeer(id);
+    S.peers.clear();
+    S.peerAudio.forEach((el) => {
+      try { el.pause(); el.srcObject = null; el.remove(); } catch (e) { /* ignore */ }
+    });
+    S.peerAudio.clear();
+    S.remoteStreams.clear();
     if (S.localStream) {
       S.localStream.getTracks().forEach((t) => t.stop());
       S.localStream = null;
     }
     S.remoteStream = null;
-    S.pendingIce = [];
     S.call = null;
     const audio = $('remoteAudio');
     if (audio) { audio.pause(); audio.srcObject = null; }
@@ -6094,6 +7700,8 @@
     if (rv) { rv.pause(); rv.srcObject = null; }
     const lv = $('localVideo');
     if (lv) { lv.pause(); lv.srcObject = null; }
+    const grid = $('callGrid');
+    if (grid) { grid.innerHTML = ''; grid.hidden = true; }
     $('callControls').innerHTML = '';
     $('callIncoming').hidden = true;
     $('call').hidden = true;
@@ -6136,7 +7744,7 @@
       else replaceNode(message);
       if (isNew && (isNearBottom() || (message.sender && message.sender.id === S.me.id))) scrollBottom(false);
     }
-    renderChatList();
+    scheduleChatList();
   }
 
   function onMessageUpdated(payload) {
@@ -6150,7 +7758,7 @@
       chat.lastMessage = message;
     }
     if (chatId === S.activeId) replaceNode(message);
-    renderChatList();
+    scheduleChatList();
   }
 
   function onMessageDeleted(payload) {
@@ -6163,7 +7771,7 @@
       chat.lastMessage = arr.length ? arr[arr.length - 1] : null;
     }
     if (chatId === S.activeId) removeNode(payload.messageId);
-    renderChatList();
+    scheduleChatList();
   }
 
   function onDelivered(payload) {
@@ -6187,7 +7795,7 @@
       if (payload.chatId !== S.activeId) chat.unread = 0;
     }
     if (payload.chatId === S.activeId) updateTicks();
-    renderChatList();
+    scheduleChatList();
   }
 
   function onTyping(payload) {
@@ -6212,12 +7820,12 @@
       }
     }
     if (S.activeId) renderChatHeader();
-    renderChatList();
+    scheduleChatList();
   }
 
   function onChatNew(chat) {
     S.chats.set(chat.id, chat);
-    renderChatList();
+    renderChatList(true);
     if (chat.id !== S.activeId) toast('New chat: ' + chat.title);
   }
 
@@ -6226,7 +7834,10 @@
     if (S.me && user.id === S.me.id) {
       S.me.displayName = user.displayName;
       S.me.color = user.color;
+      /* Keep the pinned track in sync when it is changed from another device. */
+      S.me.pinnedTrack = user.pinnedTrack || null;
       applyAvatar($('profileBtn'), S.me.displayName, S.me.color);
+      if (!S.miniTrack && S.me.pinnedTrack) { /* do not autoplay; just keep the field fresh */ }
     }
     for (const chat of S.chats.values()) {
       const m = chat.members.find((x) => x.id === user.id);
@@ -6242,16 +7853,17 @@
       }
     }
     if (S.activeId) renderChatHeader();
-    renderChatList();
+    scheduleChatList();
   }
 
   function onChatUpdated(chat) {
     S.chats.set(chat.id, chat);
+    if (chat.id === S.activeId) S.archiveOpen = S.archiveOpen && !chat.archived;
     if (chat.id === S.activeId) {
       renderChatHeader();
       renderPinned();
     }
-    renderChatList();
+    scheduleChatList();
   }
 
   function onChatRemoved(payload) {
@@ -6259,7 +7871,7 @@
     S.messages.delete(payload.chatId);
     S.hasMore.delete(payload.chatId);
     if (payload.chatId === S.activeId) closeChat();
-    renderChatList();
+    scheduleChatList();
   }
 
   function onPinsUpdated(payload) {
@@ -6294,12 +7906,42 @@
 
     $('searchInput').addEventListener('input', (e) => {
       S.search = e.target.value;
-      renderChatList();
+      renderChatList(true);
     });
+
+    $('folderTabs').addEventListener('click', (e) => {
+      const b = e.target.closest('button[data-folder]');
+      if (b) setFolder(b.dataset.folder);
+    });
+
+    $('miniPlay').addEventListener('click', toggleMiniPlay);
+    $('miniClose').addEventListener('click', stopTrack);
+    const ma = miniAudio();
+    ma.addEventListener('timeupdate', refreshMiniBar);
+    ma.addEventListener('play', () => { S.miniPlaying = true; updateMiniPlayer(); });
+    ma.addEventListener('pause', () => { S.miniPlaying = false; updateMiniPlayer(); });
+    ma.addEventListener('ended', () => { S.miniPlaying = false; updateMiniPlayer(); });
+
+    $('pipCall').addEventListener('click', (e) => {
+      if (e.target.closest('#pipEnd')) return;
+      if (!S.call) return hidePip();
+      $('call').hidden = false;
+      hidePip();
+      renderCall();
+    });
+    $('pipEnd').addEventListener('click', (e) => {
+      e.stopPropagation();
+      endCall(true, false);
+    });
+    $('outputWrap').addEventListener('click', (e) => {
+      if (e.target === $('outputWrap')) closeOutputSheet();
+    });
+    watchAudioDevices();
 
     $('messages').addEventListener('scroll', () => {
       if ($('messages').scrollTop < 90) loadOlder();
     });
+    attachEdgeSwipeBack();
 
     $('composer').addEventListener('submit', (e) => {
       e.preventDefault();
@@ -6377,6 +8019,8 @@
           S.recMode = 'video';
           setRecMode('video');
           beginRecord('video');
+        } else if (act === 'poll') {
+          openPollComposer($('input').value.trim());
         }
       });
     });

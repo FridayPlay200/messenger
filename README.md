@@ -8,10 +8,19 @@ Built for a Tecno Spark 20 running Termux 24/7, reachable from any phone through
 
 - Accounts with username + password (scrypt hashes), **Remember me** on trusted devices
 - Direct messages, groups and broadcast channels
+- **Saved Messages** — a self-chat every account gets, created on register and backfilled at
+  startup for accounts that predate it
+- **Archive** — swipe a chat left (or use its menu) to hide it under a collapsed archive row
+  at the top of the list; swipe right there to bring it back. Archived chats stay archived
+  across restarts
+- **Folder tabs** — All / Personal / Groups / Channels, derived from the chat type, no schema
+  and no per-chat sorting to maintain
 - Owner/admin/member roles, add/remove members, leave chats
 - Text messages, replies, edits, delete for me / for everyone
 - **Any emoji and any sticker as a reaction**, with counters, highlighted own reactions and pop animations
 - Pinned messages, forwarding
+- **Polls** — 2–10 options, single or multiple choice, anonymous or named, live result bars;
+  tapping your own choice again withdraws the vote
 - Photos (auto-compressed), video, files, GIFs, voice messages, stickers
 - **One smart record button**: tap to switch voice ↔ video, hold to record, swipe up to lock, slide away to cancel
 - **Voice messages with a real Telegram-style waveform** (recorded from the microphone) — sent on release
@@ -23,6 +32,8 @@ Built for a Tecno Spark 20 running Termux 24/7, reachable from any phone through
   Animated GIF / WebP / APNG are uploaded untouched so the animation survives
 - **Profiles and directory**: avatar, @username, bio, online / last seen, shared media tabs;
   New Chat shows everyone A–Z (and А–Я in Russian) with letter headers and a live filter
+- **Profile music** — pin an audio file to your profile; it plays for anyone who opens it, with
+  a mini-player bar that keeps playing while you move between chats
 - **Chat menu**: view profile, mute for 8 h / 1 week / forever, search inside the chat,
   clear history for yourself, delete or leave
 - **Background playback**: Media Session metadata with lock-screen controls, plus a Screen Wake Lock
@@ -35,11 +46,19 @@ Built for a Tecno Spark 20 running Termux 24/7, reachable from any phone through
 - **File previews** for text/code, images, audio, video, and download for everything else
 - Attachment sheet: photo/video, camera, any file, video message (same engine as the record button)
 - **Preview before sending**, captions, paste screenshots with Ctrl+V, drag & drop
-- **1:1 audio and video calls** with mute, camera, flip camera, speaker/earpiece and end controls
+- **1:1 and small group audio / video calls** — a mesh, no SFU: up to 6 people on audio and 4
+  on video (each pair is one connection). Participant grid, per-tile mute state, active-speaker
+  highlight, a minimisable picture-in-picture card, and leaving a group call does not end it for
+  the others
+- **Audio output switcher** — earpiece, speaker, wired headset and Bluetooth (A2DP/HFP) with
+  `enumerateDevices` + `devicechange`; a removed device falls back automatically
 - Call system messages in the chat (ended, declined, missed, cancelled, duration)
 - Typing indicators, online status, read receipts in DMs
 - Browser notifications with a proper permission prompt, plus full background Web Push
-- Mobile-first Telegram-style dark UI, inline SVG icons and smooth animations
+- **Light and dark themes, six accent colours and nine procedural wallpapers**, applied before
+  the first paint from `localStorage`; honours `prefers-reduced-motion`
+- **Swipe right on a bubble to reply**, edge-swipe from the left to go back
+- Mobile-first Telegram-style UI, inline SVG icons and smooth animations
 - All data stays on your phone: `data/nest.db` + `data/media/`
 - Media picker as a bottom sheet on phones and a floating popover on desktop
 
@@ -154,6 +173,33 @@ Also:
 - Disable battery optimization for Termux in Android settings.
 - Keep the phone charging.
 - If Android still kills it, open Termux occasionally and check `tmux attach -t nest`.
+
+### Hosting it on a phone without wearing it out
+
+The database runs in WAL mode with `synchronous = NORMAL`: commits are not `fsync`ed on every
+message, only checkpoints are, which is the difference between a warm phone and a hot one.
+Two settings in `server.js` are tuned for flash rather than for a server:
+
+- `wal_autocheckpoint = 200` pages (the SQLite default is 1000). The `-wal` file stays a few
+  hundred KB instead of growing to megabytes between checkpoints — less to write, less to
+  recover after Android kills the process.
+- `PRAGMA optimize` runs at startup and then every 30 minutes, so the planner keeps good
+  statistics on the `messages`/`chat_members` indexes as the database grows.
+
+Startup also does a little housekeeping off the request path: expired sessions and calls that
+ended more than a week ago are deleted, and every account gets its Saved Messages chat if it
+does not have one yet.
+
+Practical notes:
+
+- `termux-wake-lock` is not optional. Without it Android suspends the CPU when the screen goes
+  off and both the server and the tunnel stop answering.
+- Settings → Apps → Termux → Battery → **Unrestricted**. On MIUI/EMUI/ColorOS also enable
+  "Autostart" and lock the app in the recents screen.
+- A 5 V/2 A charger keeps up with a phone that is serving a handful of chats; wireless charging
+  does not.
+- `data/nest.db-wal` is normal and is not a leak. If it is ever larger than a few MB, the
+  process was killed mid-checkpoint; SQLite repairs it on the next start.
 
 ### Tuna alternatives (Russia-friendly)
 
@@ -408,6 +454,8 @@ The **+** button at the end of the quick row opens the full picker in reaction m
 | Voice recording | 5 minutes |
 | Video message | 90 seconds |
 | Photo resize | longest side 1600 px, JPEG |
+| Audio / video call | 6 people on audio, 4 on video |
+| Poll | 10 options, 4000-character question |
 | Uploads | 120 per user per 10 minutes |
 
 Photos are compressed in the browser before upload. Videos, voice notes and animated stickers are
@@ -421,12 +469,13 @@ limits live in one place — `LIMITS` in `server.js` — and are published to th
 The app is one HTML shell, one script and one socket library; everything else is fetched on
 demand. Four things keep the first paint cheap over a phone connection:
 
-- **The shell is gzipped.** `index.html` is 81 KB on disk and 18 KB on the wire. The
+- **The shell is gzipped.** `index.html` is 98 KB on disk and 21 KB on the wire. The
   compression step tests the resolved file, not the request path, so `/` is covered — it used
   to be the one file served uncompressed, and it is the one every visit waits on.
 - **`app.js` is versioned by content.** The shell is rendered with `/app.js?v=<hash>`, so the
-  browser caches the script for a year and a returning visit transfers **0 bytes** of it.
-  A deploy changes the hash and the URL with it, so there is no stale-code trade-off.
+  browser caches the script (79 KB gzipped) for a year and a returning visit transfers
+  **0 bytes** of it. A deploy changes the hash and the URL with it, so there is no
+  stale-code trade-off.
 - **socket.io loads after login.** 37 KB gzipped, needed only by a signed-in user; the login
   screen no longer downloads it. If the download fails it is retried, with the connection bar
   visible instead of a silent dead app.
@@ -434,9 +483,23 @@ demand. Four things keep the first paint cheap over a phone connection:
   before falling back, which on a weak signal looked like a frozen page; an offline reload now
   paints in well under a second.
 
-Measured through a 120 ms / 400 KB/s link: cold load 512 → 372 ms, shell 82 → 18 KB, second
+Measured through a 120 ms / 400 KB/s link: cold load 512 → 372 ms, shell 98 → 21 KB, second
 visit 0 bytes for the script. `/api/config` is `max-age=60` so a phone does not refetch the
-limits on every visit.
+limits on every visit. The chat list now patches rows in place instead of re-rendering, so an
+incoming message costs one text node per field rather than a rebuild of the list.
+
+### Signed out is not the same as out of range
+
+A phone in a lift and a phone whose session was revoked look identical from inside the app, and
+the old build treated both as "log in again" — which threw away the token and the cached chat
+list the moment the tunnel hiccuped. They are now handled apart. `boot()` clears the session
+only on a real `401`/`403` from `/api/me`; any network failure keeps the token, shows the cached
+shell with the chats already rendered, and puts **No connection — showing saved chats** in the
+bar that socket reconnects already uses. A 5-second timer retries `/api/me`; the first
+successful answer drops the bar and reconnects, and a genuine `401` at that point still signs
+out. A message that cannot leave the phone keeps its bubble with a red **retry** marker instead
+of a clock that never stops; tapping it re-sends under the same `clientId`, so a message that
+did arrive is deduplicated rather than posted twice.
 
 ### When the tunnel, not the app, is what hangs
 
@@ -550,8 +613,12 @@ npm install --omit=dev
 
 The schema migrates itself on start: sticker packs and stickers gain the v4 columns, old
 packs get a title and a creator, every user is attached to the builtin pack, and media files
-stay where they are (`/media/:id` reads both the old flat layout and `media/<kind>/`). Nothing
-is deleted, but take the backup above anyway.
+stay where they are (`/media/:id` reads both the old flat layout and `media/<kind>/`). This
+version adds `chat_members.archived`, `users.pinned_track_media_id` and `calls.group_mode`, plus
+the `call_participants`, `polls`, `poll_options` and `poll_votes` tables. Every change is
+additive and wrapped in `try { db.exec('ALTER TABLE …') } catch {}`, so an existing `data/`
+folder opens unchanged and old rows simply read as "not archived, no pinned track, 1:1 call".
+Nothing is deleted, but take the backup above anyway.
 
 After the restart, **close the app completely once** (swipe it out of recents) and reopen it.
 The v4 service worker is network-first for `app.js` and `index.html`, so from this version on a
@@ -577,7 +644,15 @@ deploy takes effect on the next open instead of after a cache clear.
 - **Push needs permission and HTTPS.** Background delivery works with the tab and browser closed on Chrome/Edge/Firefox for Android and desktop. iOS Safari requires the site to be added to the Home Screen (16.4+); older iOS only notifies while the tab is open.
 - **Push subscriptions are per origin.** Changing from the Tuna address to your own domain means re-enabling notifications once on the new origin.
 - **Calls still need a usable network path.** With `TURN_URLS` configured, relayed calls work behind strict carrier NAT. Without TURN, two symmetric-NAT peers may fail; chat, media and groups are unaffected.
-- **Earpiece/speaker switching is best-effort.** The control is hidden when `setSinkId` is missing (notably iOS). On Android, Chrome honours it; other browsers may ignore the request, in which case the phone's own output routing applies.
+- **Group calls are a mesh, not an SFU.** Every participant connects to every other one, so the
+  cap is 6 people on audio and 4 on video (`6·5/2 = 15` and `4·3/2 = 6` connections). The limit
+  is enforced in the UI and in `call:start` rather than silently degrading; a bigger call needs
+  a media server, which this project deliberately does not ship.
+- **Earpiece/speaker/Bluetooth switching is best-effort.** The output sheet is built from
+  `enumerateDevices()` and `setSinkId`, so it is hidden when `setSinkId` is missing (notably
+  iOS). On Android, Chrome honours it for A2DP output; HFP (headset microphone) depends on the
+  OS mixing the route, and other browsers may ignore the request, in which case the phone's own
+  output routing applies.
 - **Video note camera flip** is offered on mobile only. On some browsers (Firefox) swapping tracks on a live `MediaRecorder` stops it, which is why the recorder consumes a canvas instead.
 - **Video stickers work but are not created in the app.** A `.webm` sticker uploaded through the
   API is stored, flagged animated, rendered as a looping muted video in the picker and in the
@@ -664,6 +739,8 @@ public/icon.svg, icon-192.png, icon-512.png
 mobile/                   Capacitor Android shell + manifest template (see mobile/README.md)
 desktop/                  Electron app + electron-builder config (see desktop/README.md)
 TODO-V4.md                the v4 checklist, every line verified against a running server
+PLAN.md                   the "Telegram-grade" upgrade checklist and how each claim was tested
+tests/                    runnable checks (API, browser, mesh calls, upgrade-in-place); see tests/README.md
 data/                     created on first run (ignored by git)
   nest.db                 SQLite database
   media/<kind>/           uploaded files, one directory per kind:

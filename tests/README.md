@@ -1,0 +1,53 @@
+# Tests
+
+Run against a throwaway data folder, never the phone's `data/`.
+
+```bash
+# 1. a server on a scratch database
+rm -rf /tmp/nest-test
+DATA_DIR=/tmp/nest-test PORT=4010 node server.js &
+
+# 2. the browser tests need Playwright and a Firefox build
+cd tests
+npm i playwright   # once, in this folder
+npx playwright install firefox
+
+# 3. run them
+node apitest.mjs      # server API: Saved Messages, archive, polls, pinned track
+node pollanon.mjs     # anonymous polls really are anonymous
+node ui.mjs           # chat-list patching, folders, archive, theme, poll, profile music
+node saved.mjs        # Saved Messages, history paging, swipe-to-reply
+node mobile.mjs       # 393 px phone layout, composer, edge-swipe back, light theme
+node audio.mjs        # output sheet, Bluetooth, devicechange fallback
+node call.mjs         # three-way mesh call, leave, PiP, 1:1 still works
+node captest.mjs      # call ceilings: 6 audio / 4 video, refused above
+node offline.mjs      # offline reload keeps the session; 401 signs out
+node retry.mjs        # a failed send stays as a retry marker, one copy after retrying
+node pollui.mjs       # anonymous poll in the UI, vote and withdraw
+```
+
+Each script prints `ok` / `FAIL` lines and exits non-zero on failure. They create
+their own accounts, so the registration rate limit (10 per hour per IP) is the one
+thing that will bite if you run the whole set repeatedly — restart the server with a
+fresh `DATA_DIR`, which resets the in-memory limiter.
+
+## Upgrading an existing database
+
+`migtest.mjs` is different: it checks that a database written by the previous release
+opens unchanged. It needs a server seeded by the *old* code first.
+
+```bash
+# 1. run the previous release against a scratch folder and create some data
+git stash && DATA_DIR=/tmp/nest-old PORT=4021 node server.js &
+node tests/seed-old.mjs                       # prints TOKEN=…
+git stash pop
+
+# 2. restart the same folder with the new code
+DATA_DIR=/tmp/nest-old PORT=4021 node server.js &
+node tests/migtest.mjs <TOKEN>
+```
+
+It asserts that the old session still works, chats and history are intact, a Saved
+Messages chat was backfilled, and the new columns and tables accept writes.
+
+`R=http://host:port node <script>` points any of them at a different server.

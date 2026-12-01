@@ -21,3 +21,6 @@ desktop/node_modules/
 key.properties
 *.apk
 *.aab
+
+# test dependencies fetched by tests/README.md
+tests/node_modules/
