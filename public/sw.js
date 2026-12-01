@@ -1,13 +1,45 @@
 /* Nest service worker: Web Push delivery, notification clicks, offline shell. */
-const VERSION = 'nest-v4.1';
+const VERSION = 'nest-v4.3';
 /* Only the offline fallback shell is precached. app.js and index.html are fetched
    network-first: a cache-first app.js is how a deploy keeps running old code on a phone
    for days, which is exactly the bug this version fixes. */
 const SHELL = ['/', '/icon.svg', '/manifest.webmanifest', '/emoji-index.json'];
 
+/* The tunnel in front of the server sometimes answers a browser with its own HTML page — an
+   "are you sure you want to visit" interstitial, a rate-limit page, a maintenance notice —
+   and it does so with status 200. Caching that as the app shell is worse than any slow load:
+   the next visit is served the tunnel's page from the cache and the app can never start,
+   even after the tunnel recovers. So a response is only stored when it really is our app. */
+function isOurShell(res) {
+  if (!res || !res.ok) return false;
+  const type = res.headers.get('content-type') || '';
+  return type.includes('text/html');
+}
+async function looksLikeOurPage(res) {
+  if (!isOurShell(res)) return false;
+  try {
+    /* A copy, so the body is still available to the caller. The app's own shell always
+       contains its script tag and the Nest title; the tunnel's page contains neither. */
+    const html = await res.clone().text();
+    return html.indexOf('/app.js') !== -1;
+  } catch (err) {
+    return false;
+  }
+}
+
 self.addEventListener('install', (event) => {
   self.skipWaiting();
-  event.waitUntil(caches.open(VERSION).then((cache) => cache.addAll(SHELL).catch(() => undefined)));
+  /* Precache the shell only if the tunnel actually handed over the app; see looksLikeOurPage. */
+  event.waitUntil((async () => {
+    const cache = await caches.open(VERSION);
+    try {
+      const res = await tunnelFetch(new Request('/'));
+      if (await looksLikeOurPage(res)) await cache.put('/', res.clone());
+    } catch (err) { /* offline install: the next successful visit fills the cache */ }
+    for (const path of SHELL.filter((p) => p !== '/')) {
+      try { await cache.add(path); } catch (err) { /* a missing asset is not fatal */ }
+    }
+  })());
 });
 
 self.addEventListener('activate', (event) => {
@@ -25,11 +57,31 @@ self.addEventListener('activate', (event) => {
    cache for next time. Fast network wins, slow network falls back — no 8 s blank screen. */
 const NET_GRACE = 2200;
 
+/* Tuna (the tunnel in front of the server) puts an "are you sure?" page in front of free
+   accounts, and documents one way past it: the request header `tuna-skip-browser-warning`.
+   A page cannot set a header, but a service worker can, so every navigation this worker
+   forwards carries it. From the second visit on — i.e. as soon as the worker is installed —
+   the interstitial is never shown again, even after Tuna's own one-week cookie expires.
+   The very first visit cannot benefit, because no worker exists until a page has loaded. */
+const TUNNEL_SKIP = { 'tuna-skip-browser-warning': '1' };
+
+function tunnelFetch(req) {
+  try {
+    const headers = new Headers(req.headers);
+    for (const name of Object.keys(TUNNEL_SKIP)) headers.set(name, TUNNEL_SKIP[name]);
+    return fetch(new Request(req, { headers }));
+  } catch (err) {
+    return fetch(req);
+  }
+}
+
 function networkOrCache(req, grace, fallbackKey) {
-  const network = fetch(req).then((res) => {
-    if (res && res.ok) {
+  const network = tunnelFetch(req).then(async (res) => {
+    const key = fallbackKey || req;
+    let cacheable = res && res.ok;
+    if (cacheable && req.mode === 'navigate') cacheable = await looksLikeOurPage(res);
+    if (cacheable) {
       const copy = res.clone();
-      const key = fallbackKey || req;
       caches.open(VERSION).then((c) => c.put(key, copy)).catch(() => undefined);
     }
     return res;

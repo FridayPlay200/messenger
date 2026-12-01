@@ -1034,8 +1034,12 @@ app.get('/healthz', (_req, res) => {
   });
 });
 
-/* Public runtime config: never exposes secrets, only what the browser needs. */
+/* Public runtime config: never exposes secrets, only what the browser needs.
+   It changes only on restart, so it is cacheable for a minute at the edge: a phone pays for
+   this round trip once instead of on every visit, and a changed limit reaches it within a
+   minute anyway. */
 app.get('/api/config', (_req, res) => {
+  res.setHeader('Cache-Control', 'public, max-age=60');
   res.json({
     push: !!webpush,
     vapidPublicKey,

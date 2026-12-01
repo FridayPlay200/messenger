@@ -355,6 +355,10 @@
   /* ------------------------------------------------------------------ */
   /* api                                                                 */
   /* ------------------------------------------------------------------ */
+  /* Every request gets a deadline. Without one a stalled request — a cold tunnel, a phone
+     radio that slept mid-request — leaves the spinner (or the disabled Sign in button)
+     forever, which is what "it never finishes loading" actually looks like. The timeout is
+     generous for uploads, short for ordinary calls. */
   async function api(path, opts) {
     opts = opts || {};
     const hadToken = !!S.token;
@@ -363,7 +367,10 @@
     if (opts.body && !(opts.body instanceof Blob) && !headers['Content-Type']) {
       headers['Content-Type'] = 'application/json';
     }
-    const res = await fetch(path, Object.assign({}, opts, { headers }));
+    const deadline = opts.timeout || 12000;
+    const init = Object.assign({}, opts, { headers });
+    delete init.timeout;   // our own option, not a fetch one
+    const res = await fetchWithTimeout(path, init, deadline);
     const type = res.headers.get('content-type') || '';
     const data = type.includes('application/json') ? await res.json() : await res.text();
     if (!res.ok) {
@@ -401,6 +408,11 @@
     if (!username || !password) return;
     $('authSubmit').disabled = true;
     $('authError').textContent = '';
+    /* If the request dies (tunnel asleep, radio dropped) the button must come back rather
+       than stay disabled forever, which reads as "it does not let me in". */
+    const slow = setTimeout(() => {
+      if ($('authSubmit').disabled) $('authError').textContent = 'Still connecting…';
+    }, 4000);
     try {
       const body = S.authMode === 'register'
         ? { username, password, displayName: displayName || username, inviteCode, remember }
@@ -414,8 +426,11 @@
       $('authPassword').value = '';
       enterApp();
     } catch (err) {
-      $('authError').textContent = err.message || 'Failed';
+      $('authError').textContent = err && err.name === 'AbortError'
+        ? 'The server is not answering. Check your connection and try again.'
+        : (err.message || 'Failed');
     } finally {
+      clearTimeout(slow);
       $('authSubmit').disabled = false;
     }
   }
@@ -498,6 +513,8 @@
     } catch (e) { /* offline or old server */ }
   }
 
+  let bootRetries = 0;
+
   async function boot() {
     S.token = getStoredToken();
     const params = new URLSearchParams(location.search);
@@ -516,7 +533,7 @@
     try {
       const res = await fetchWithTimeout('/api/me', {
         headers: { Authorization: 'Bearer ' + S.token },
-      }, 6000);
+      }, 5000);
       if (!res.ok) throw new Error('unauthorized');
       const data = await res.json();
       S.me = data.user;
@@ -535,12 +552,25 @@
         }, 2500);
       }
     } catch (err) {
+      /* A slow tunnel is not a reason to loop forever with no feedback: the retry is capped
+         and counted, and after that the login screen appears with an explanation. Endless
+         silent retries were indistinguishable from a frozen page. Three tries at 5 s each
+         and short gaps put a definite answer on screen in about 20 s, which is long enough
+         for a genuinely slow link and short enough not to look hung. */
       if (err && err.name === 'AbortError') {
-        /* slow network: keep the cached shell, retry quietly in the background */
-        toast('Slow connection — retrying');
-        setTimeout(boot, 2500);
+        bootRetries += 1;
+        if (bootRetries <= 2) {
+          toast('Slow connection — retrying (' + bootRetries + '/2)');
+          setTimeout(boot, 1500 * bootRetries);
+          return;
+        }
+        bootRetries = 0;
+        clearStoredToken();
+        showAuth();
+        $('authError').textContent = 'The server is not answering. Check your connection and try again.';
         return;
       }
+      bootRetries = 0;
       clearStoredToken();
       showAuth();
     }

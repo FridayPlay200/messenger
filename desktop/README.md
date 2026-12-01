@@ -11,22 +11,25 @@ A window around the same web app. The point of the native build is:
 ```bash
 cd desktop
 npm install
-npm start                 # first run asks for a server address
-NEST_URL=http://127.0.0.1:4020 npm start   # or point it directly at a local server
+npm start                 # opens DEFAULT_SERVER
+NEST_URL=http://127.0.0.1:4020 npm start   # or point it at a local server
 ```
 
-The address is **not compiled in**. On first start the app shows a setup screen, saves what
-you type to `server.json` in its own data directory (`~/.config/nest-desktop/server.json` on
-Linux), and loads it on every later start. One installed package therefore works with any
-tunnel, and moving to a new tunnel is a field edit rather than a rebuild. If the saved address
-stops answering, the same screen returns with the error code and a "Forget address" button
-instead of an empty grey window.
+`DEFAULT_SERVER` in `main.js` is the address the app opens. **First start goes straight there**
+— there is no form to fill in. A setup screen appears only when that address does not answer;
+it arrives pre-filled, explains the failure with the error code, and can save a different
+address to `server.json` (`~/.config/nest-desktop/server.json` on Linux) or forget it. So a
+moved tunnel is a field edit rather than a rebuild, and a dead one is a message rather than an
+empty grey window. `NEST_URL` overrides both.
 
-`NEST_URL` overrides the saved address, which is how the dev server is tested. `127.0.0.1` is a
-secure context, so `getUserMedia` works there without TLS.
+`127.0.0.1` is a secure context, so `getUserMedia` works there without TLS.
 
 A stale single-instance lock left by a killed process is detected and cleared at startup;
 before that, one killed instance made every later launch exit silently.
+
+The window sends a non-browser User-Agent and the `tuna-skip-browser-warning` header, because
+Tuna otherwise puts an «are you sure?» page in front of free tunnels — see "When the tunnel,
+not the app, is what hangs" in the top-level README.
 
 ## Build
 

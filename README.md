@@ -429,7 +429,39 @@ demand. Four things keep the first paint cheap over a phone connection:
   paints in well under a second.
 
 Measured through a 120 ms / 400 KB/s link: cold load 512 → 372 ms, shell 82 → 18 KB, second
-visit 0 bytes for the script.
+visit 0 bytes for the script. `/api/config` is `max-age=60` so a phone does not refetch the
+limits on every visit.
+
+### When the tunnel, not the app, is what hangs
+
+Tuna answers a **browser-looking** request with its own page on free accounts — «Требуется
+подтверждение», a «Посетить» button that stays disabled for five seconds, and a stylesheet
+loaded from `fonts.cdnfonts.com`. That stylesheet can hang, so the button never enables and
+the site looks like it loads forever without ever reaching the login form. Tuna documents the
+way past it: the request header **`tuna-skip-browser-warning`**.
+
+Four defences are in place:
+
+- **The apps never see it.** The APK (`overrideUserAgent`) and the desktop window send a
+  non-browser User-Agent *and* the `tuna-skip-browser-warning` header on every request to the
+  app's origin (`webRequest.onBeforeSendHeaders` in `desktop/main.js`). Verified on the
+  packaged AppImage: `https://merry-squid-2022.a.tuna.free` opens straight to the login screen
+  with zero external requests and no interstitial.
+- **A browser pays for it once, at most.** The first visit has no service worker yet, so it
+  gets Tuna's page — one press of «Посетить». From then on the worker forwards every
+  navigation with the skip header, so the page does not come back even after Tuna's own
+  one-week cookie expires. Verified in a simulated tunnel (`swskip.mjs`): exactly one
+  interstitial, then the app on every later visit and on deep links, with cookies cleared.
+- **The worker cannot poison itself.** A navigation response is cached only if the HTML really
+  contains `/app.js`. A tunnel interstitial is also `200 text/html`, and caching it as the app
+  shell used to make the app unable to start ever again, even after the tunnel recovered.
+- **Nothing waits forever.** `api()` had no deadline at all, so a stalled login left the button
+  disabled indefinitely; `boot()` retried silently in a loop. Now a stalled request is
+  abandoned after 12 s (5 s for the boot check), `boot()` tries twice more and then shows the
+  login screen with "The server is not answering…" — about 20 s end to end, measured.
+
+With the interstitial out of the way the app itself is quick: 309 ms cold, 91 ms warm and a
+32 ms login round trip through the tunnel.
 
 ## Configuration
 

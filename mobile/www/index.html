@@ -49,7 +49,7 @@
     <form id="form" novalidate>
       <label for="url">Адрес</label>
       <input id="url" type="url" inputmode="url" autocomplete="off" autocapitalize="off"
-             autocorrect="off" spellcheck="false" placeholder="abcdef.tuna.am">
+             autocorrect="off" spellcheck="false" placeholder="merry-squid-2022.a.tuna.free">
       <div class="err" id="err"></div>
       <button id="go" type="submit">Подключиться</button>
       <button class="ghost" id="retry" type="button" hidden>Попробовать снова</button>
@@ -100,11 +100,15 @@
 
   if (params.get('reset') === '1') localStorage.removeItem(KEY);
 
+  /* The one address this build ships with. It is only a default for the field: the value
+     actually used is whatever the person confirms, so a moved server costs one edit. */
+  var DEFAULT_SERVER = 'https://merry-squid-2022.a.tuna.free';
+
   var fromLink = normalise(params.get('server'));
   if (fromLink) localStorage.setItem(KEY, fromLink);
 
   var saved = normalise(localStorage.getItem(KEY));
-  input.value = saved || '';
+  input.value = saved || DEFAULT_SERVER;
   input.focus();
 
   if (saved && params.get('error')) {

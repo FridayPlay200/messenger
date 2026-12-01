@@ -13,20 +13,26 @@ const { app, BrowserWindow, Menu, Tray, shell, ipcMain, nativeImage, session } =
 const path = require('path');
 const fs = require('fs');
 
-/* The server address is not compiled in. It is written to `server.json` in the app's own
-   data directory the first time the setup screen runs, so one installed package works with
-   any tunnel and moving to a new tunnel is a field edit, not a rebuild.
+/* The one address this build opens. It is not a placeholder: first start goes straight here,
+   with no setup screen in between. server.json exists only so the address can be changed
+   without rebuilding, and NEST_URL overrides both, which is how the dev server is tested. */
+const DEFAULT_SERVER = 'https://merry-squid-2022.a.tuna.free';
 
-   NEST_URL still wins, which is how the dev server is tested. */
 const CONFIG_FILE = () => path.join(app.getPath('userData'), 'server.json');
 
-function readServer() {
-  if (process.env.NEST_URL) return String(process.env.NEST_URL).replace(/\/+$/, '');
+/* What the user chose, if they chose anything. Kept apart from readServer() so the setup
+   screen can tell "the built-in address" from "an address you set yourself". */
+function readSaved() {
   try {
     const raw = JSON.parse(fs.readFileSync(CONFIG_FILE(), 'utf8'));
     if (raw && typeof raw.url === 'string' && raw.url) return raw.url.replace(/\/+$/, '');
-  } catch (err) { /* first run, or a corrupt file: the setup screen handles both */ }
+  } catch (err) { /* first run, or a corrupt file: fall through to the built-in address */ }
   return '';
+}
+
+function readServer() {
+  if (process.env.NEST_URL) return String(process.env.NEST_URL).replace(/\/+$/, '');
+  return readSaved() || DEFAULT_SERVER;
 }
 
 function writeServer(url) {
@@ -39,19 +45,15 @@ function writeServer(url) {
   return url;
 }
 
-/* Only a placeholder for the setup screen's empty field. Pre-filling it with a value would
-   present an address that may not answer yet as if it had been configured. */
-const FALLBACK_URL = 'https://newvisual.ru';
+const APP_USER_AGENT = 'Nest/4.1.0 (Linux; Electron)';
 
 function originOf(url) {
   try { return new URL(url).origin; } catch (err) { return ''; }
 }
 
-/* The page may legitimately live on more than one origin: `newvisual.ru` is an HTTP
-   redirect to the tunnel (`*.tuna.am`), and the WebView follows it. Permissions are tied to
-   the origin the page finally runs on, so the allow-list starts with the configured address
-   and grows only when the app itself navigates onwards. `NEST_ALLOW` can pin extra hosts
-   (comma separated) for a setup whose redirect lands somewhere unexpected. */
+/* Permissions are tied to the origin the page actually runs on: here that is the configured
+   address, plus any https origin reached by a redirect (a tunnel that forwards to another
+   host). `NEST_ALLOW` can pin extra hosts (comma separated) for an unusual setup. */
 const ALLOWED_ORIGINS = new Set();
 const initialOrigin = originOf(readServer());
 if (initialOrigin) ALLOWED_ORIGINS.add(initialOrigin);
@@ -145,6 +147,23 @@ function showSetup(errorCode) {
   win.loadFile(path.join(__dirname, 'setup.html'), { search: q });
 }
 
+/* One handler for the session, registered once however many windows are opened. The header
+   goes only to the app's own origin: sending it to a third-party host would be meaningless
+   and would leak that this is the desktop shell. */
+let tunnelHeaderInstalled = false;
+function addTunnelHeader() {
+  if (tunnelHeaderInstalled) return;
+  tunnelHeaderInstalled = true;
+  session.defaultSession.webRequest.onBeforeSendHeaders((details, callback) => {
+    let origin = '';
+    try { origin = new URL(details.url).origin; } catch (err) { origin = ''; }
+    if (!origin || !ALLOWED_ORIGINS.has(origin)) return callback({ requestHeaders: details.requestHeaders });
+    callback({ requestHeaders: Object.assign({}, details.requestHeaders, {
+      'tuna-skip-browser-warning': '1',
+    }) });
+  });
+}
+
 function createWindow() {
   win = new BrowserWindow({
     width: 1180,
@@ -164,9 +183,17 @@ function createWindow() {
     },
   });
 
-  const server = readServer();
-  if (!server) showSetup();
-  else win.loadURL(server);
+  /* Tuna puts an "are you sure?" page in front of free tunnels when the request looks like a
+     browser. Its button stays disabled for five seconds and its stylesheet comes from
+     fonts.cdnfonts.com, which can hang — that is what made the site look like it loaded
+     forever. Tuna documents two ways past it: the header `tuna-skip-browser-warning`, or a
+     User-Agent that is not a browser. This shell sends both, on every request. */
+  win.webContents.setUserAgent(APP_USER_AGENT);
+  addTunnelHeader();
+
+  /* First start opens the built-in address directly. The setup screen is a fallback for a
+     server that does not answer, not a form to fill in before using the app. */
+  win.loadURL(readServer());
 
   /* A server that is down, still booting, or on a tunnel that has not been started must not
      leave an empty grey window: that is what "the app does not work" looks like. Showing the
@@ -274,10 +301,13 @@ ipcMain.handle('nest:version', () => app.getVersion());
 
 /* Setup screen: read, write, forget the server address. Writing reloads the window into the
    new address straight away, so the button does what it says.
-   `suggestion` is only a placeholder for an empty field: pre-filling it would put a value
-   that does not answer yet (the domain, until its redirect exists) in front of the user as
-   if it had been configured. */
-ipcMain.handle('nest:server:get', () => ({ saved: readServer(), suggestion: FALLBACK_URL }));
+   `saved` is what the field starts with (the built-in address on a fresh install), and
+   `canForget` hides the forget button when there is nothing of the user's own to forget. */
+ipcMain.handle('nest:server:get', () => ({
+  saved: readServer(),
+  canForget: !!readSaved(),
+  suggestion: DEFAULT_SERVER,
+}));
 ipcMain.handle('nest:server:set', (_event, url) => {
   const value = String(url || '').replace(/\/+$/, '');
   if (!/^https?:\/\//i.test(value)) return { ok: false, error: 'bad url' };
@@ -287,7 +317,8 @@ ipcMain.handle('nest:server:set', (_event, url) => {
 });
 ipcMain.handle('nest:server:clear', () => {
   try { fs.unlinkSync(CONFIG_FILE()); } catch (err) { /* already gone */ }
-  if (win) showSetup();
+  /* Back to the built-in address, not back to a blank form. */
+  if (win) win.loadURL(readServer());
   return { ok: true };
 });
 ipcMain.handle('nest:platform', () => process.platform);

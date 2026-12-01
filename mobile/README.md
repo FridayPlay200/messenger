@@ -1,17 +1,29 @@
 # Nest on Android (Capacitor)
 
-The APK is a thin shell: it loads `https://newvisual.ru` in a WebView, so a deploy updates
-every installed copy without shipping a new binary. Only a change to the manifest, the icon
-or the permissions needs a rebuild.
+The APK is a thin shell: it loads `https://merry-squid-2022.a.tuna.free` in a WebView, so a
+deploy updates every installed copy without shipping a new binary. Only a change to the
+manifest, the icon or the permissions needs a rebuild.
 
 ## The server address
 
-`server.url` in `capacitor.config.json` is the address the app opens. `newvisual.ru` is an
-HTTP redirect to the tunnel, so the WebView follows the 308 hop — that is why `*.tuna.am` is
-listed in `allowNavigation` as well. If the address ever stops answering, Capacitor shows
-`server.errorPath`, which is `mobile/www/index.html`: a small page that asks for the server
-address, remembers it in `localStorage`, and opens it on the next launch. So a changed tunnel
-host costs one field edit on the phone, not a rebuild. `?reset=1` forgets it.
+`server.url` in `capacitor.config.json` is the address the app opens; the deep-link host in
+`AndroidManifest.template.xml` matches it. **Nothing is asked on first launch** — the WebView
+opens that address directly (see `overrideUserAgent` below, which is what keeps Tuna's
+warning page out of the way). If the address ever stops answering,
+Capacitor shows `server.errorPath`, which is `mobile/www/index.html`: a small page that asks
+for the server address (pre-filled with the same URL), remembers it in `localStorage`, and
+opens it on the next launch. So a changed tunnel host costs one field edit on the phone, not a
+rebuild — no new APK. `?reset=1` forgets it.
+
+`overrideUserAgent` matters: Tuna answers a browser-looking request with its «Требуется
+подтверждение» page, whose button stays disabled for five seconds while it loads a stylesheet
+from `fonts.cdnfonts.com` — that can hang, and the app then never starts. Tuna skips that page
+for a non-browser User-Agent, so the WebView reports one. It only ever opens the configured
+server, so identifying itself is honest.
+
+Capacitor 6 cannot attach custom request headers to `server.url`, so the header route is only
+used by the desktop shell and by the service worker (which is what covers the plain browser).
+The UA is what covers the APK.
 
 ## One-time setup on a computer (not on the phone)
 

@@ -55,13 +55,13 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- Deep links: nest://chat/12 and https://newvisual.ru/?chat=12 -->
+            <!-- Deep links: nest://chat/12 and https://merry-squid-2022.a.tuna.free/?chat=12 -->
             <intent-filter android:autoVerify="true">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="nest" android:host="chat" />
-                <data android:scheme="https" android:host="newvisual.ru" />
+                <data android:scheme="https" android:host="merry-squid-2022.a.tuna.free" />
             </intent-filter>
         </activity>
 

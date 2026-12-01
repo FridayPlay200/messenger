@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Nest 4.0.0 — установка</title>
+<title>Nest 4.1.0 — установка</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -26,13 +26,25 @@
   pre { background: #0d151d; border: 1px solid #1e2a37; border-radius: 10px; padding: 12px;
         overflow-x: auto; font-size: 13px; margin: 0; }
   .note { font-size: 12px; color: #6b7d92; }
+  .url { background: #0d151d; border: 1px solid #1e2a37; border-radius: 10px; padding: 12px;
+         font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13.5px;
+         word-break: break-all; color: #9fe0b0; margin: 0 0 14px; }
+  .warn { border-left: 3px solid #e0a33e; padding-left: 12px; }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <h1><span>●</span> Nest 4.0.0</h1>
+  <h1><span>●</span> Nest 4.1.0</h1>
   <p class="sub">Собранные приложения. Приложение — тонкая оболочка: оно открывает ваш сервер,
      поэтому обновление сервера подхватывают все уже установленные копии.</p>
+
+  <div class="card">
+    <h2>Адрес сервера</h2>
+    <p>Один адрес, зашитый в обе сборки:</p>
+    <div class="url">https://merry-squid-2022.a.tuna.free</div>
+    <p class="note">Менять ничего не нужно — приложение открывает его при запуске.</p>
+  </div>
+
   <img src="shots/app-desktop.png" alt="Nest — переписка" width="640" style="width:100%;height:auto;border-radius:14px;border:1px solid #1e2a37;margin:0 0 8px">
   <p class="note" style="margin:0 0 20px">Так выглядит приложение: тот же веб-интерфейс, что открывается
      по адресу сервера, — в окне приложения и на телефоне.</p>
@@ -40,43 +52,52 @@
 
   <div class="card">
     <h2>Android</h2>
-    <p>APK для телефона. Если сервер не ответит, приложение откроет экран с адресом —
-       впишите его один раз, и оно запомнит.</p>
-    <a class="dl" href="Nest-4.0.0-android.apk">Скачать APK · 4.8 МБ</a>
-    <div class="meta"><span>ru.newvisual.nest · 4.0.0 (40000) · minSdk 22 · targetSdk 34</span><span>debug-подпись</span></div>
+    <p>APK для телефона. Открывает адрес выше сразу; если сервер не ответит — покажет экран,
+       где адрес можно вписать или поправить.</p>
+    <a class="dl" href="Nest-4.1.0-android.apk">Скачать APK · 4.9 МБ</a>
+    <div class="meta"><span>ru.newvisual.nest · 4.1.0 (40100) · minSdk 22 · targetSdk 34</span><span>debug-подпись</span></div>
   </div>
 
   <div class="card">
     <h2>Linux — AppImage</h2>
-    <p>Один файл, ничего ставить не нужно: <code>chmod +x</code> и запустить.
-       При первом запуске спросит адрес сервера (например <code>https://abcdef.tuna.am</code>)
-       и сохранит его — домен в сборку не зашит.</p>
-    <a class="dl" href="Nest-4.0.0-linux-x86_64.AppImage">Скачать AppImage · 104 МБ</a>
+    <p>Один файл, ничего ставить не нужно. Адрес уже внутри.</p>
+    <a class="dl" href="Nest-4.1.0-linux-x86_64.AppImage">Скачать AppImage · 104 МБ</a>
     <div class="meta"><span>x86_64 · Electron 31.7.7</span><span>микрофон и камера разрешены</span></div>
-    <pre>chmod +x Nest-4.0.0-linux-x86_64.AppImage
-./Nest-4.0.0-linux-x86_64.AppImage</pre>
-  </div>
-
-  <div class="card">
-    <h2>Первый запуск</h2>
-    <p>Адрес сервера в сборку не зашит. Приложение спрашивает его один раз и хранит у себя;
-       если сервер перестал отвечать — показывает этот же экран с причиной, а не пустое окно.</p>
-    <img src="shots/desktop-setup.png" alt="Экран адреса сервера" style="width:100%;max-width:420px;height:auto;border-radius:12px;border:1px solid #1e2a37;display:block;margin:0 auto">
-    <p class="note" style="margin:12px 0 0">Это адрес туннеля (Tuna или CloudPub) либо ваш домен.
-       Сменить его можно там же — кнопкой «Забыть адрес».</p>
+    <pre>chmod +x Nest-4.1.0-linux-x86_64.AppImage
+./Nest-4.1.0-linux-x86_64.AppImage</pre>
   </div>
 
   <div class="card">
     <h2>Linux — .deb</h2>
-    <p>Для Debian / Ubuntu / Mint, ставится в меню приложений и в трей. Адрес сервера
-       спрашивает при первом запуске, как и AppImage.</p>
-    <a class="dl" href="Nest-4.0.0-linux-amd64.deb">Скачать .deb · 72 МБ</a>
-    <pre>sudo apt install ./Nest-4.0.0-linux-amd64.deb</pre>
+    <p>Для Debian / Ubuntu / Mint, ставится в меню приложений и в трей.</p>
+    <a class="dl" href="Nest-4.1.0-linux-amd64.deb">Скачать .deb · 72 МБ</a>
+    <pre>sudo apt install ./Nest-4.1.0-linux-amd64.deb</pre>
+  </div>
+
+  <div class="card">
+    <h2>Первый запуск</h2>
+    <p>Ничего вводить не нужно: приложение сразу открывает адрес выше. Экран настройки
+       появляется только если сервер не ответил — с причиной и кнопкой «Забыть адрес»,
+       вместо пустого окна.</p>
+    <img src="shots/desktop-setup.png" alt="Экран адреса сервера" style="width:100%;max-width:420px;height:auto;border-radius:12px;border:1px solid #1e2a37;display:block;margin:0 auto">
+    <p class="note" style="margin:12px 0 0">Адрес хранится в файле приложения, поэтому смена
+       туннеля — это правка поля, а не пересборка. Поле уже заполнено текущим адресом.</p>
+  </div>
+
+  <div class="card">
+    <h2>Если открываете в браузере</h2>
+    <p class="warn">Tuna показывает страницу «Требуется подтверждение» с кнопкой «Посетить».
+       Нажмите её <b>один раз</b>: страница запомнит выбор на неделю. Со второго захода
+       сайт открывается сразу — Nest сам обходит эту страницу, и даже когда неделя
+       пройдёт, она больше не появится.</p>
+    <p class="note">Кнопка «Посетить» пять секунд неактивна, а шрифт страница грузит с
+       внешнего сайта — на медленной связи это выглядит как «висит навсегда». В приложениях
+       (APK, AppImage, .deb) этой страницы нет вовсе: они сразу открывают сервер.</p>
   </div>
 
   <div class="card">
     <h2>Android через adb</h2>
-    <pre>adb install -r Nest-4.0.0-android.apk</pre>
+    <pre>adb install -r Nest-4.1.0-android.apk</pre>
     <p class="note">Если ставите вручную: разрешите файловому менеджеру установку из неизвестных
       источников. Debug-подпись годится для личного использования; при переходе на release
       нужен свой keystore.</p>
