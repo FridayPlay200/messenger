@@ -123,6 +123,12 @@ tuna http 3000
 
 Tuna prints the public URL. Open it on any phone. The tunnel stays up until you stop it, and the address survives restarts because it belongs to the account, not to one process.
 
+This project's own address is `merry-squid-2022.a.tuna.free`. Take the exact flag from
+`tuna domain list` (it prints a ready-made command per name) and use it every time: started
+without a name, the tunnel gets a random one, and the apps — which open this address — would
+show their setup screen instead of the messenger. Nothing in `server.js` depends on the
+hostname; only the two shells know it.
+
 If your plan or account does allow a chosen name, pass it explicitly:
 
 ```bash
