@@ -127,7 +127,9 @@ built, and building them again would be the fastest way to break what works.
 - [x] Client: `S.peers: Map<userId, RTCPeerConnection>` replaces `S.pc`
 - [x] Deterministic offer role (lower user id offers) so two peers never offer at once
 - [x] Participant grid, `ResizeObserver`-free CSS grid, active-speaker ring via `AnalyserNode`
-- [x] Controls: mute, camera, flip, screen share (`getDisplayMedia`, guarded), output sheet, add member
+- [x] Controls: mute, camera, flip, output sheet, add member
+- [x] Screen share (`getDisplayMedia`, guarded, `replaceTrack` on every peer) — actually
+      implemented in round 5; it had been ticked here before it existed
 - [x] PiP mini-call card when the user goes back to the chat list mid-call
 - [x] Enforce voice ≤ 6 / video ≤ 4 with a clear message
 

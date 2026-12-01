@@ -24,12 +24,25 @@ node captest.mjs      # call ceilings: 6 audio / 4 video, refused above
 node offline.mjs      # offline reload keeps the session; 401 signs out
 node retry.mjs        # a failed send stays as a retry marker, one copy after retrying
 node pollui.mjs       # anonymous poll in the UI, vote and withdraw
+node avatars.mjs      # photo upload, media permissions, rendering at every size
+node groupcall.mjs    # button visible in a group, mesh forms, screen share reaches peers
+node clearall.mjs     # both clear scopes, admin rule, the other window updates live
+node update.mjs       # /api/version and the "new version" bar
+node polish.mjs       # Telegram-like row and bubble geometry, jump-to-latest pill
+```
+
+Or all of them, with a fresh server per script:
+
+```bash
+./run-all.sh              # every suite
+./run-all.sh call captest # only these
 ```
 
 Each script prints `ok` / `FAIL` lines and exits non-zero on failure. They create
 their own accounts, so the registration rate limit (10 per hour per IP) is the one
-thing that will bite if you run the whole set repeatedly — restart the server with a
-fresh `DATA_DIR`, which resets the in-memory limiter.
+thing that will bite if you run the whole set repeatedly against the same server.
+`run-all.sh` restarts a server with a fresh `DATA_DIR` before each script, which
+resets the in-memory limiter; doing it by hand means remembering to restart.
 
 ## Upgrading an existing database
 

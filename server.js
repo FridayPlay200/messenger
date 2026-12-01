@@ -373,6 +373,8 @@ try { db.exec('ALTER TABLE stickers ADD COLUMN order_index INTEGER NOT NULL DEFA
 try { db.exec('ALTER TABLE chat_members ADD COLUMN archived INTEGER NOT NULL DEFAULT 0'); } catch (err) { /* already present */ }
 /* v4.2: a track pinned to a profile, like Telegram's profile music. */
 try { db.exec('ALTER TABLE users ADD COLUMN pinned_track_media_id TEXT'); } catch (err) { /* already present */ }
+/* v5: a photo for a group or channel. DMs take theirs from the other person. */
+try { db.exec('ALTER TABLE chats ADD COLUMN avatar_media_id TEXT'); } catch (err) { /* already present */ }
 /* v4.2: a call can now have more than two sides; callee_id keeps its old meaning (the peer of
    a 1:1 call) and becomes 0 for a group call. */
 try { db.exec("ALTER TABLE calls ADD COLUMN group_mode INTEGER NOT NULL DEFAULT 0"); } catch (err) { /* already present */ }
@@ -763,7 +765,7 @@ function pushNewMessage(chatId, message) {
 function chatMembers(chatId) {
   return db
     .prepare(
-      `SELECT cm.*, u.username, u.display_name, u.color, u.last_seen
+      `SELECT cm.*, u.username, u.display_name, u.color, u.last_seen, u.avatar_media_id
        FROM chat_members cm JOIN users u ON u.id = cm.user_id
        WHERE cm.chat_id = ?`
     )
@@ -773,6 +775,7 @@ function chatMembers(chatId) {
       username: m.username,
       displayName: m.display_name,
       color: m.color,
+      avatarUrl: m.avatar_media_id ? '/media/' + m.avatar_media_id : null,
       role: m.role,
       lastReadSeq: m.last_read_seq,
       lastDeliveredSeq: m.last_delivered_seq,
@@ -818,6 +821,7 @@ function chatPayload(chatId, viewerId) {
     unread,
     mutedUntil: mem.muted_until || null,
     muted: !!(mem.muted_until && mem.muted_until > now()),
+    avatarUrl: chat.avatar_media_id ? '/media/' + chat.avatar_media_id : (other ? (other.avatarUrl || null) : null),
     lastMessage: last ? serializeMessage(last, viewerId) : null,
     pinnedCount: db.prepare('SELECT COUNT(*) AS c FROM pins WHERE chat_id = ?').get(chatId).c,
     color: self ? '#7f91a3' : other ? other.color : chat.type === 'channel' ? '#6c8ebf' : '#5aa9e6',
@@ -907,6 +911,7 @@ function serializeMessage(row, viewerId) {
           username: sender.username,
           displayName: sender.display_name,
           color: sender.color,
+          avatarUrl: sender.avatar_media_id ? '/media/' + sender.avatar_media_id : null,
         }
       : { id: 0, username: 'deleted', displayName: 'Deleted', color: '#555' },
     type: row.type,
@@ -1201,6 +1206,22 @@ app.get('/healthz', (_req, res) => {
   });
 });
 
+/* What the client compares its own build against. The build id is the app.js content hash,
+   so it changes exactly when the frontend does — a server-only deploy does not nag every
+   phone to reload. Served `no-store` because the whole point is to notice a change. */
+function currentBuild() {
+  let version = '0';
+  try { version = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version || '0'; } catch (err) { /* ignore */ }
+  let hash = '';
+  try { hash = hashFor(path.join(PUBLIC_DIR, 'app.js')); } catch (err) { /* first run before public/ exists */ }
+  return { build: hash || 'dev', version };
+}
+
+app.get('/api/version', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json(currentBuild());
+});
+
 /* Public runtime config: never exposes secrets, only what the browser needs.
    It changes only on restart, so it is cacheable for a minute at the edge: a phone pays for
    this round trip once instead of on every visit, and a changed limit reaches it within a
@@ -1310,7 +1331,12 @@ app.get('/media/:id', (req, res) => {
   if (!media) return res.status(404).send('Not found');
   /* Sticker images are shared by design: a pack installed from another account (or a
      sticker someone sent) has to render for the recipient, and the same file backs every
-     copy of it. IDs are 128-bit random, so this is not a listing surface. */
+     copy of it. IDs are 128-bit random, so this is not a listing surface.
+
+     An avatar is neither an attachment nor owned by the viewer, so it needs its own rule:
+     you may see a photo if it belongs to a chat you are in, or to a person you share a chat
+     with. Without this every avatar except your own answered 403 and the app fell back to
+     initials — which is exactly how "my photo does not show up" looked. */
   const allowed =
     media.owner_id === user.id ||
     media.kind === 'sticker' ||
@@ -1320,7 +1346,22 @@ app.get('/media/:id', (req, res) => {
          JOIN chat_members cm ON cm.chat_id = m.chat_id AND cm.user_id = ?
          WHERE m.media_id = ? AND m.deleted_at IS NULL LIMIT 1`
       )
-      .get(user.id, media.id);
+      .get(user.id, media.id) ||
+    !!db
+      .prepare('SELECT 1 FROM chats WHERE avatar_media_id = ? AND id IN (SELECT chat_id FROM chat_members WHERE user_id = ?) LIMIT 1')
+      .get(media.id, user.id) ||
+    !!db
+      .prepare(
+        `SELECT 1 FROM users u
+          WHERE u.avatar_media_id = ?
+            AND (u.id = ? OR EXISTS (
+              SELECT 1 FROM chat_members mine
+                JOIN chat_members theirs ON theirs.chat_id = mine.chat_id
+               WHERE mine.user_id = ? AND theirs.user_id = u.id
+            ))
+          LIMIT 1`
+      )
+      .get(media.id, user.id, user.id);
   if (!allowed) return res.status(403).send('Forbidden');
   const file = mediaPath(media);
   if (!file) return res.status(404).send('Not found');
@@ -1895,11 +1936,54 @@ app.patch('/api/chats/:id', requireAuth, (req, res) => {
   const mem = membership(chatId, req.user.id);
   if (!chat || !mem) return res.status(404).json({ error: 'Chat not found' });
   if (!canModerate(chat, mem)) return res.status(403).json({ error: 'Admins only' });
-  const title = cleanText(req.body.title, 64);
-  if (!title) return res.status(400).json({ error: 'Title is required' });
-  db.prepare('UPDATE chats SET title = ? WHERE id = ?').run(title, chatId);
+  /* Title and photo are independent: sending one must not blank the other. */
+  if (req.body.title !== undefined) {
+    const title = cleanText(req.body.title, 64);
+    if (!title) return res.status(400).json({ error: 'Title is required' });
+    db.prepare('UPDATE chats SET title = ? WHERE id = ?').run(title, chatId);
+  }
+  if (req.body.avatarMediaId !== undefined) {
+    const mediaId = req.body.avatarMediaId ? cleanText(req.body.avatarMediaId, 64) : null;
+    if (mediaId) {
+      const media = db.prepare('SELECT * FROM media WHERE id = ?').get(mediaId);
+      if (!media || media.owner_id !== req.user.id || !/^image\//.test(media.mime)) {
+        return res.status(400).json({ error: 'Photo must be an image you uploaded' });
+      }
+    }
+    db.prepare('UPDATE chats SET avatar_media_id = ? WHERE id = ?').run(mediaId, chatId);
+  }
   emitChatUpdated(chatId);
   res.json({ chat: chatPayload(chatId, req.user.id) });
+});
+
+/* A group or channel photo. Same shape as the personal avatar route and same reason: a
+   group picture is not attached to any message. */
+app.post('/api/chats/:id/avatar', requireAuth, express.raw({ type: () => true, limit: '10mb' }), (req, res) => {
+  const chatId = Number(req.params.id);
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
+  const mem = membership(chatId, req.user.id);
+  if (!chat || !mem) return res.status(404).json({ error: 'Chat not found' });
+  if (chat.type === 'dm') return res.status(400).json({ error: 'A direct chat takes the person\'s photo' });
+  if (!canModerate(chat, mem)) return res.status(403).json({ error: 'Admins only' });
+  if (!uploadGate(req, res)) return;
+  try {
+    const buf = req.body;
+    if (!Buffer.isBuffer(buf) || buf.length < 32) return res.status(400).json({ error: 'Empty upload' });
+    const mime = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+    if (!/^image\/(png|jpeg|webp)$/.test(mime)) return res.status(415).json({ error: 'Photo must be PNG, JPEG or WebP' });
+    if (buf.length > LIMITS.image) return res.status(413).json({ error: 'Photo too large' });
+    const id = crypto.randomBytes(16).toString('hex');
+    storeMedia(id, 'image', buf);
+    db.prepare(
+      'INSERT INTO media(id,owner_id,kind,mime,size,name,created_at) VALUES(?,?,?,?,?,?,?)'
+    ).run(id, req.user.id, 'image', mime, buf.length, 'group-avatar', now());
+    db.prepare('UPDATE chats SET avatar_media_id = ? WHERE id = ?').run(id, chatId);
+    emitChatUpdated(chatId);
+    res.json({ chat: chatPayload(chatId, req.user.id) });
+  } catch (err) {
+    console.error('[chat avatar]', err);
+    res.status(500).json({ error: 'Upload failed' });
+  }
 });
 
 app.delete('/api/chats/:id', requireAuth, (req, res) => {
@@ -2272,14 +2356,53 @@ app.post('/api/chats/:id/archive', requireAuth, (req, res) => {
   res.json({ ok: true, archived, chat });
 });
 
-/* Clear history for me only: messages are hidden from my list, untouched for everyone else. */
+/* Clear history. Two scopes, because they are different actions with different risk:
+
+   - `scope=me` (default) hides the messages from my list only, which is what the old
+     endpoint did and what a member can always do for themselves.
+   - `scope=all` deletes for every member. In a DM either participant may do it; in a group
+     or channel it takes an admin, since erasing the history other people wrote is not
+     something a random member should be able to do.
+
+   The delete is soft (`deleted_at`), so a sequence number is never reused and a client that
+   was offline can still reconcile. Everyone gets `chat:cleared` so a second device does not
+   keep showing messages the server no longer has. */
 app.delete('/api/chats/:id/messages', requireAuth, (req, res) => {
   const chatId = Number(req.params.id);
-  if (!membership(chatId, req.user.id)) return res.status(404).json({ error: 'Chat not found' });
-  const rows = db.prepare('SELECT id FROM messages WHERE chat_id = ?').all(chatId);
-  const stmt = db.prepare('INSERT OR IGNORE INTO hidden_messages(user_id, message_id) VALUES(?,?)');
-  tx(() => { for (const row of rows) stmt.run(req.user.id, row.id); });
-  res.json({ ok: true, hidden: rows.length });
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
+  const mem = membership(chatId, req.user.id);
+  if (!chat || !mem) return res.status(404).json({ error: 'Chat not found' });
+  const scope = req.query.scope === 'all' ? 'all' : 'me';
+
+  if (scope === 'me') {
+    const rows = db.prepare('SELECT id FROM messages WHERE chat_id = ? AND deleted_at IS NULL').all(chatId);
+    const stmt = db.prepare('INSERT OR IGNORE INTO hidden_messages(user_id, message_id) VALUES(?,?)');
+    tx(() => { for (const row of rows) stmt.run(req.user.id, row.id); });
+    return res.json({ ok: true, scope, hidden: rows.length });
+  }
+
+  if (chat.type !== 'dm' && !canModerate(chat, mem)) {
+    return res.status(403).json({ error: 'Only admins can clear history for everyone' });
+  }
+  const rows = db.prepare(
+    'SELECT id FROM messages WHERE chat_id = ? AND deleted_at IS NULL'
+  ).all(chatId);
+  if (rows.length) {
+    const t = now();
+    const stmt = db.prepare('UPDATE messages SET deleted_at = ?, text = NULL WHERE id = ?');
+    tx(() => { for (const row of rows) stmt.run(t, row.id); });
+  }
+  /* Clear the per-user hide list too: otherwise a member who had hidden the chat would keep
+     an empty list forever, which is fine, but the counts stay consistent this way. */
+  db.prepare(
+    'DELETE FROM hidden_messages WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)'
+  ).run(chatId);
+  for (const m of chatMembers(chatId)) {
+    io.to('user:' + m.id).emit('chat:cleared', { chatId });
+  }
+  systemMessage(chatId, (userById(req.user.id).display_name || 'Someone') + ' cleared the history');
+  emitChatUpdated(chatId);
+  return res.json({ ok: true, scope, cleared: rows.length });
 });
 
 /* Search inside one chat. Results carry the sequence so the client can scroll to them. */
@@ -3012,10 +3135,15 @@ function gzipFor(filePath) {
    `?v=` suffixes are added on the way out. Nothing else about the file changes. */
 const shellCache = new Map();
 function shellWithHashes(filePath, stat) {
-  const key = filePath + ':' + stat.mtimeMs + ':' + stat.size;
+  /* The key includes app.js, not just the shell: the `?v=` on /app.js must always equal what
+     /api/version reports, or every open tab insists a new version is waiting. app.js changing
+     without index.html changing is the normal case for a deploy. */
+  const appPath = path.join(PUBLIC_DIR, 'app.js');
+  let appStat = { mtimeMs: 0, size: 0 };
+  try { appStat = fs.statSync(appPath); } catch (err) { /* first run */ }
+  const key = filePath + ':' + stat.mtimeMs + ':' + stat.size + ':' + appStat.mtimeMs + ':' + appStat.size;
   const hit = shellCache.get(key);
   if (hit) return hit;
-  const appPath = path.join(PUBLIC_DIR, 'app.js');
   let html = fs.readFileSync(filePath, 'utf8');
   try {
     const v = hashFor(appPath);

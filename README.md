@@ -32,10 +32,14 @@ Built for a Tecno Spark 20 running Termux 24/7, reachable from any phone through
   Animated GIF / WebP / APNG are uploaded untouched so the animation survives
 - **Profiles and directory**: avatar, @username, bio, online / last seen, shared media tabs;
   New Chat shows everyone A–Z (and А–Я in Russian) with letter headers and a live filter
+- **Avatars everywhere**: a photo replaces initials in the chat list, header, message rows,
+  member lists, call tiles and the profile itself — with a circular crop editor (drag to pan,
+  wheel or pinch to zoom, 512 px JPEG before upload) and a reset that goes back to initials.
+  Groups and channels have their own photo, admin-only
 - **Profile music** — pin an audio file to your profile; it plays for anyone who opens it, with
   a mini-player bar that keeps playing while you move between chats
 - **Chat menu**: view profile, mute for 8 h / 1 week / forever, search inside the chat,
-  clear history for yourself, delete or leave
+  **clear history for yourself or for everyone**, delete or leave
 - **Background playback**: Media Session metadata with lock-screen controls, plus a Screen Wake Lock
   during calls
 - **Packaging**: Capacitor Android shell in `mobile/`, Electron app in `desktop/`
@@ -49,7 +53,8 @@ Built for a Tecno Spark 20 running Termux 24/7, reachable from any phone through
 - **1:1 and small group audio / video calls** — a mesh, no SFU: up to 6 people on audio and 4
   on video (each pair is one connection). Participant grid, per-tile mute state, active-speaker
   highlight, a minimisable picture-in-picture card, and leaving a group call does not end it for
-  the others
+  the others. **Screen sharing** in group calls: the display replaces the camera track on every
+  peer connection, and stopping it puts the camera back
 - **Audio output switcher** — earpiece, speaker, wired headset and Bluetooth (A2DP/HFP) with
   `enumerateDevices` + `devicechange`; a removed device falls back automatically
 - Call system messages in the chat (ended, declined, missed, cancelled, duration)
@@ -614,10 +619,11 @@ npm install --omit=dev
 The schema migrates itself on start: sticker packs and stickers gain the v4 columns, old
 packs get a title and a creator, every user is attached to the builtin pack, and media files
 stay where they are (`/media/:id` reads both the old flat layout and `media/<kind>/`). This
-version adds `chat_members.archived`, `users.pinned_track_media_id` and `calls.group_mode`, plus
-the `call_participants`, `polls`, `poll_options` and `poll_votes` tables. Every change is
-additive and wrapped in `try { db.exec('ALTER TABLE …') } catch {}`, so an existing `data/`
-folder opens unchanged and old rows simply read as "not archived, no pinned track, 1:1 call".
+version adds `chat_members.archived`, `users.pinned_track_media_id`, `calls.group_mode` and
+`chats.avatar_media_id`, plus the `call_participants`, `polls`, `poll_options` and `poll_votes`
+tables. Every change is additive and wrapped in `try { db.exec('ALTER TABLE …') } catch {}`, so
+an existing `data/` folder opens unchanged and old rows simply read as "not archived, no pinned
+track, no group photo, 1:1 call".
 Nothing is deleted, but take the backup above anyway.
 
 After the restart, **close the app completely once** (swipe it out of recents) and reopen it.
@@ -628,9 +634,10 @@ deploy takes effect on the next open instead of after a cache clear.
 
 - Passwords are hashed with scrypt and a random salt; session tokens are random 256-bit values.
 - Sessions live in an HttpOnly `SameSite=Lax` cookie and a Bearer token. **Remember me** uses `localStorage` + a 90-day cookie; without it the token is kept in `sessionStorage` and the cookie expires when the browser closes.
-- Media files require a valid session **and** membership in a chat that contains the file.
-  Sticker files are the one exception: a pack is shared, so a sticker image is readable by any
-  signed-in account. The id is 128 random bits and there is no endpoint that lists them.
+- Media files require a valid session **and** a reason to see that file: ownership, being an
+  attachment in a chat you are in, a sticker (packs are shared), a chat photo of a chat you are
+  in, or the avatar of somebody you share a chat with. The id is 128 random bits and there is no
+  endpoint that lists them.
 - CSP, `no-referrer`, `nosniff` and `SAMEORIGIN` headers are enabled. `img-src`/`media-src` stay `'self'`, so even the GIF picker is served through this server rather than a third-party CDN.
 - Socket upgrades are origin-checked when `ALLOWED_ORIGINS` is set, which stops another site from opening your socket through a tunnel.
 - Push payloads are encrypted end-to-end between this server and the browser's push service. Message text never goes to Tenor, Google or any other third party.
@@ -648,6 +655,9 @@ deploy takes effect on the next open instead of after a cache clear.
   cap is 6 people on audio and 4 on video (`6·5/2 = 15` and `4·3/2 = 6` connections). The limit
   is enforced in the UI and in `call:start` rather than silently degrading; a bigger call needs
   a media server, which this project deliberately does not ship.
+- **Screen sharing is a group-call feature.** It swaps the display track into a video m-line
+  that is pre-negotiated on every mesh link, so a 1:1 call does not offer it. Shared tab audio is
+  not captured: one microphone plus a tab's sound in the same call is mostly feedback.
 - **Earpiece/speaker/Bluetooth switching is best-effort.** The output sheet is built from
   `enumerateDevices()` and `setSinkId`, so it is hidden when `setSinkId` is missing (notably
   iOS). On Android, Chrome honours it for A2DP output; HFP (headset microphone) depends on the
@@ -694,6 +704,21 @@ accepted the message.
 
 **Calls connect but have no audio** — a firewall may be blocking UDP. Set `TURN_URLS` with
 `?transport=tcp` as one of the URLs so calls can fall back to TCP 443.
+
+**The call button is missing in a group** — it should not be; group calls are supported. Make
+sure you are on the current build: the header shows the call buttons in direct **and** group
+chats, and an older cached `app.js` hid them in groups. Reload once, or wait for the
+"New version — reload" bar.
+
+**A new deploy does not reach the phone** — open tabs poll `/api/version` once a minute while
+visible and show a green "New version — reload" bar when the served `app.js` changes. Tapping
+it clears the cache and reloads. Nothing needs downloading: the app is served by the phone, not
+shipped inside the APK.
+
+**My new avatar still shows initials** — the photo is only readable by people who share a chat
+with you, and the client falls back to initials when the image fails. If the upload succeeded
+but nothing changed, check that `/media/<id>` returns 200 in a private window while signed in.
+A group photo has to be set by an owner or admin.
 
 **The speaker button is missing in a call** — the browser cannot switch audio outputs
 (`setSinkId` unsupported, common on iOS). Use the phone's own output control.

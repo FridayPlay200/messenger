@@ -31,6 +31,7 @@
     editing: null,
     sheetMsg: null,
     lastDay: null,
+    unreadBelow: 0,
     typingUntil: 0,
     typingTimer: null,
     typingSentAt: 0,
@@ -87,7 +88,7 @@
     miniPlaying: false,
     /* theme */
     theme: 'dark',
-    accent: '#61a8e8',
+    accent: '#3390ec',
   };
 
   /* ------------------------------------------------------------------ */
@@ -122,12 +123,48 @@
     if (!parts.length) return '?';
     return ((parts[0][0] || '') + (parts[1] ? parts[1][0] : '')).toUpperCase();
   }
-  function applyAvatar(el, name, color) {
+  /* One avatar renderer for the whole app. It used to be initials-only: every caller passed
+     a name and a colour, so an uploaded photo was never drawn anywhere — the chat list, the
+     header, message rows and member lists all showed the letter after the upload "succeeded",
+     and the two profile sheets that did append an <img> lost it on the next repaint.
+
+     `paintAvatar(el, { name, color, avatarUrl })` works for a chat, a user or a call tile:
+     a photo when there is one, initials otherwise, and it is idempotent so it can be called
+     on every patch pass. */
+  function paintAvatar(el, source) {
     if (!el) return;
-    el.textContent = initials(name);
-    el.style.background = color || 'hsl(210, 40%, 45%)';
+    const src = source || {};
+    const name = src.displayName || src.title || src.name || '';
+    const color = src.color || 'hsl(210, 40%, 45%)';
+    const url = src.avatarUrl || null;
+    if (el._avatarUrl === url && el._avatarName === name && el._avatarColor === color) return;
+    el._avatarUrl = url;
+    el._avatarName = name;
+    el._avatarColor = color;
+    el.style.background = color;
     el.style.color = '#fff';
+    if (url) {
+      el.textContent = '';
+      const img = document.createElement('img');
+      img.src = url;
+      img.alt = '';
+      img.draggable = false;
+      /* A photo that fails to load must fall back to initials, not leave a blank circle. */
+      img.addEventListener('error', () => {
+        el._avatarUrl = null;
+        el.textContent = initials(name);
+      }, { once: true });
+      el.appendChild(img);
+      return;
+    }
+    el.textContent = initials(name);
   }
+
+  /* Kept for the places that only have name + colour. */
+  function applyAvatar(el, name, color) {
+    paintAvatar(el, { displayName: name, color });
+  }
+
   function fmtTime(ts) {
     return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   }
@@ -175,6 +212,33 @@
   function scrollBottom(smooth) {
     const el = $('messages');
     el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+    setUnreadBelow(0);
+  }
+
+  /* The counter is not "unread in the chat": it is how many messages have arrived while the
+     user was scrolled up reading older ones. That is the number Telegram shows on the pill. */
+  function setUnreadBelow(n) {
+    S.unreadBelow = Math.max(0, n);
+    const btn = $('jumpDown');
+    if (!btn) return;
+    const label = $('jumpCount');
+    if (label) label.textContent = S.unreadBelow ? String(S.unreadBelow > 99 ? '99+' : S.unreadBelow) : '';
+    btn.hidden = S.unreadBelow === 0;
+  }
+  function updateJumpPill() {
+    const el = $('messages');
+    if (!el) return;
+    const btn = $('jumpDown');
+    if (!btn) return;
+    /* Show it while reading history even with no new arrivals, so there is always a way back. */
+    if (isNearBottom()) {
+      setUnreadBelow(0);
+      return;
+    }
+    if (!S.activeId) { btn.hidden = true; return; }
+    btn.hidden = false;
+    const label = $('jumpCount');
+    if (label) label.textContent = S.unreadBelow ? String(S.unreadBelow > 99 ? '99+' : S.unreadBelow) : '';
   }
   function toast(msg) {
     const el = $('toast');
@@ -246,6 +310,78 @@
   function notifySupported() {
     return typeof window.Notification !== 'undefined' && window.isSecureContext !== false;
   }
+  /* ------------------------------------------------------------------ */
+  /* update prompt                                                       */
+  /* ------------------------------------------------------------------ */
+  /* The phone serves this app, so "pushing to GitHub" reaches a user the moment the phone
+     pulls and restarts — there is nothing to download per device. What is left is telling the
+     open tabs that the bytes changed and letting them reload into the new build.
+
+     The check compares the build id the page was rendered with (the `?v=` hash on /app.js)
+     against `/api/version`. That stays honest across a phone that sleeps for a week, and it
+     is one small request a minute, only while the tab is visible. */
+  let updateBuild = null;
+  let updateTimer = 0;
+
+  function ownBuild() {
+    const script = document.querySelector('script[src*="/app.js"]');
+    if (!script) return null;
+    const m = /[?&]v=([a-z0-9]+)/i.exec(script.getAttribute('src') || '');
+    return m ? m[1] : null;
+  }
+
+  function showUpdateBar(version) {
+    const el = $('updateBanner');
+    if (!el) return;
+    el.hidden = false;
+    const span = el.querySelector('span');
+    if (span) span.textContent = version ? 'New version ' + version + ' — reload' : 'New version — reload';
+  }
+
+  async function checkForUpdate() {
+    if (!S.me || document.visibilityState !== 'visible') return;
+    const mine = ownBuild();
+    if (!mine) return;
+    try {
+      const res = await fetch('/api/version', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data || !data.build) return;
+      if (data.build !== mine) {
+        updateBuild = data;
+        showUpdateBar(data.version && data.version !== '0' ? data.version : '');
+      }
+    } catch (err) { /* offline: nothing to announce */ }
+  }
+
+  /* Reloading is not enough on its own: the service worker would serve the shell it cached
+     a moment ago. Ask it to skip waiting, then reload once it has handed over. */
+  async function applyUpdate() {
+    const bar = $('updateBanner');
+    if (bar) {
+      bar.disabled = true;
+      bar.querySelector('span').textContent = 'Updating…';
+    }
+    try {
+      if (S.swReg && S.swReg.waiting) S.swReg.waiting.postMessage({ type: 'skip-waiting' });
+      if (S.swReg) await S.swReg.update().catch(() => {});
+      const keys = await caches.keys();
+      /* Keep nothing: /app.js and the shell are re-fetched with the new hash anyway. */
+      await Promise.all(keys.map((k) => caches.delete(k)));
+    } catch (err) { /* private mode, or no SW support */ }
+    location.reload();
+  }
+
+  function startUpdateWatch() {
+    clearInterval(updateTimer);
+    updateTimer = setInterval(checkForUpdate, 60000);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') checkForUpdate();
+    });
+    /* A first check shortly after load catches a tab that was left open across a deploy. */
+    setTimeout(checkForUpdate, 8000);
+  }
+
   function updateNotifyBanner() {
     const el = $('notifyBanner');
     if (!el) return;
@@ -369,7 +505,7 @@
     for (const [id, list] of Object.entries(data.messages || {})) S.messages.set(Number(id), list);
     $('auth').hidden = true;
     $('app').hidden = false;
-    applyAvatar($('profileBtn'), S.me.displayName, S.me.color);
+    paintAvatar($('profileBtn'), S.me);
     renderChatList(true);
     return true;
   }
@@ -460,8 +596,9 @@
   function enterApp() {
     $('auth').hidden = true;
     $('app').hidden = false;
-    applyAvatar($('profileBtn'), S.me.displayName, S.me.color);
+    paintAvatar($('profileBtn'), S.me);
     updateNotifyBanner();
+    startUpdateWatch();
     connectSocket();
     /* Service worker + push + stickers are all non-critical. Deferring them keeps the
        first desktop paint independent of SW installs, VAPID keys and media permissions. */
@@ -823,6 +960,7 @@
     socket.on('presence', onPresence);
     socket.on('chat:new', onChatNew);
     socket.on('chat:updated', onChatUpdated);
+    socket.on('chat:cleared', onChatCleared);
     socket.on('chat:removed', onChatRemoved);
     socket.on('user:updated', onUserUpdated);
     socket.on('pins:updated', onPinsUpdated);
@@ -984,9 +1122,18 @@
     item.dataset.chat = String(c.id);
     item.className = 'chat-item' + (opts.archive ? ' archive-row' : '');
 
+    /* The avatar sits in a wrapper so the online dot can be drawn on its corner without
+       being clipped by the circle's overflow. */
+    const avWrap = document.createElement('div');
+    avWrap.className = 'ci-av';
     const av = document.createElement('div');
     av.className = 'avatar';
-    item.appendChild(av);
+    avWrap.appendChild(av);
+    const avDot = document.createElement('span');
+    avDot.className = 'online-dot';
+    avDot.hidden = true;
+    avWrap.appendChild(avDot);
+    item.appendChild(avWrap);
 
     const body = document.createElement('div');
     body.className = 'ci-body';
@@ -1002,9 +1149,6 @@
 
     const prev = document.createElement('div');
     prev.className = 'ci-preview';
-    const dot = document.createElement('span');
-    dot.className = 'online-dot';
-    prev.appendChild(dot);
     const icSlot = document.createElement('span');
     icSlot.className = 'ci-icon';
     prev.appendChild(icSlot);
@@ -1049,10 +1193,11 @@
     item.classList.toggle('active', !opts.archive && c.id === S.activeId);
     item.classList.toggle('archived', !!c.archived);
 
-    const avName = c.isSelf ? 'Saved' : c.title;
-    const wasText = p.av.textContent;
-    if (wasText !== initials(avName)) applyAvatar(p.av, avName, c.color);
-    else p.av.style.background = c.color || 'hsl(210, 40%, 45%)';
+    paintAvatar(p.av, {
+      displayName: c.isSelf ? 'Saved' : c.title,
+      color: c.color,
+      avatarUrl: c.avatarUrl,
+    });
 
     if (p.title.textContent !== (c.title || '')) p.title.textContent = c.title || '';
 
@@ -1365,11 +1510,14 @@
   function renderChatHeader() {
     const chat = S.chats.get(S.activeId);
     if (!chat) return;
-    applyAvatar($('chatAvatar'), chat.title, chat.color);
+    paintAvatar($('chatAvatar'), chat);
     $('chatTitle').textContent = chat.title;
     $('chatSub').textContent = chatSubtitle(chat);
-    $('callBtn').hidden = chat.type !== 'dm';
-    $('videoCallBtn').hidden = chat.type !== 'dm';
+    /* Group calls were built on the server and then hidden here: `!== 'dm'` meant the button
+       was display:none in every group, so no user could start one. */
+    const callable = chat.type === 'dm' || chat.type === 'group';
+    $('callBtn').hidden = !callable;
+    $('videoCallBtn').hidden = !callable;
     updateComposerState();
   }
 
@@ -1564,10 +1712,13 @@
     }
   }
 
-  function buildMessage(m, grouped) {
+  /* `tail` is what gives a bubble its pointed corner, so a run of messages from one person
+     reads as one block instead of a stack of isolated quotes. */
+  function buildMessage(m, grouped, tail) {
     const out = m.sender.id === S.me.id;
     const row = document.createElement('div');
-    row.className = 'msg' + (out ? ' out' : '') + (grouped ? ' cont' : '');
+    row.className = 'msg' + (out ? ' out' : '') + (grouped ? ' cont' : '') +
+      (tail === false ? ' no-tail' : ' tail');
     row.dataset.id = String(m.id);
     if (m.clientId) row.dataset.cid = m.clientId;
     if (m.pending) row.dataset.pending = '1';
@@ -1575,7 +1726,7 @@
     if (!out) {
       const av = document.createElement('div');
       av.className = 'avatar';
-      applyAvatar(av, m.sender.displayName, m.sender.color);
+      paintAvatar(av, m.sender);
       row.appendChild(av);
     }
 
@@ -1941,7 +2092,7 @@
   const ACCENT_KEY = 'nest_accent';
 
   const ACCENTS = [
-    { id: 'sky', color: '#61a8e8', name: 'Sky' },
+    { id: 'sky', color: '#3390ec', name: 'Blue' },
     { id: 'violet', color: '#8b7cf6', name: 'Violet' },
     { id: 'green', color: '#4fce7a', name: 'Mint' },
     { id: 'rose', color: '#ef7d9a', name: 'Rose' },
@@ -2220,6 +2371,7 @@
   }
 
   function renderMessages() {
+    setUnreadBelow(0);
     for (const player of activePlayers) {
       try { player.pause(); } catch (e) { /* ignore */ }
     }
@@ -2229,7 +2381,8 @@
     S.lastDay = null;
     const list = S.messages.get(S.activeId) || [];
     let prev = null;
-    for (const m of list) {
+    for (let i = 0; i < list.length; i += 1) {
+      const m = list[i];
       if (m.type === 'system') {
         const sys = document.createElement('div');
         sys.className = 'sys';
@@ -2246,7 +2399,7 @@
         d.textContent = dayLabel(m.createdAt);
         inner.appendChild(d);
       }
-      inner.appendChild(buildMessage(m, isGrouped(prev, m)));
+      inner.appendChild(buildMessage(m, isGrouped(prev, m), tailAt(list, i)));
       prev = m;
     }
     updateTicks();
@@ -2273,8 +2426,24 @@
       d.textContent = dayLabel(m.createdAt);
       inner.appendChild(d);
     }
-    inner.appendChild(buildMessage(m, isGrouped(prev, m)));
+    /* The message before this one has just stopped being the end of its run. */
+    const before = inner.lastElementChild;
+    if (prev && before && before.classList.contains('msg') && isGrouped(prev, m)) {
+      before.classList.remove('tail');
+      before.classList.add('no-tail');
+    }
+    inner.appendChild(buildMessage(m, isGrouped(prev, m), true));
     updateTicks();
+    /* If the user is reading history, the new row lands below the fold and the pill is what
+       tells them so. Following the bottom here would fight the scroll position — except for
+       the reader's own message, which is always worth jumping to. */
+    if (isNearBottom() || m.sender.id === S.me.id) scrollBottom(false);
+    else updateJumpPill();
+  }
+
+  /* Tail = last of a run from the same sender; that is the only bubble with a pointed corner. */
+  function tailAt(arr, idx) {
+    return !isGrouped(arr[idx], arr[idx + 1]);
   }
 
   function findNode(m) {
@@ -2292,7 +2461,7 @@
     const idx = arr.findIndex((x) => String(x.id) === String(m.id) ||
       (m.clientId && x.clientId === m.clientId));
     const prev = idx > 0 ? arr[idx - 1] : null;
-    if (old) old.replaceWith(buildMessage(m, isGrouped(prev, m)));
+    if (old) old.replaceWith(buildMessage(m, isGrouped(prev, m), tailAt(arr, idx)));
     else appendMessage(m);
     updateTicks();
   }
@@ -5727,7 +5896,7 @@
           row.className = 'list-item';
           const av = document.createElement('div');
           av.className = 'avatar sm';
-          applyAvatar(av, u.displayName, u.color);
+          paintAvatar(av, u);
           if (u.online) av.classList.add('online');
           const txt = document.createElement('div');
           txt.className = 'grow';
@@ -5872,6 +6041,17 @@
     if (e.key === 'Escape') { e.stopPropagation(); closeChatMenu(); }
   }
 
+  /* What the header avatar and the menu's first item both do: a direct chat opens the other
+     person's profile, a group opens its info card. They used to disagree — the avatar always
+     led to the group-style card, even in a DM, where there is no group to show. */
+  function openChatProfile() {
+    const chat = S.chats.get(S.activeId);
+    if (!chat) return;
+    if (chat.type === 'dm' && chat.other) return openProfileSheet(chat.other.id);
+    if (chat.isSelf) return openProfile();
+    return openChatInfo();
+  }
+
   function openChatMenu() {
     if (!S.activeId) return;
     if (chatMenuEl) return closeChatMenu();
@@ -5894,16 +6074,22 @@
       return b;
     };
 
-    if (chat.type === 'dm' && chat.other) {
-      menu.appendChild(item('user', 'View profile', {}, () => openProfileSheet(chat.other.id)));
-    } else {
-      menu.appendChild(item('users', chat.type === 'channel' ? 'Channel info' : 'Group info', {}, openChatInfo));
-    }
+    menu.appendChild(item(
+      chat.type === 'dm' ? 'user' : 'users',
+      chat.type === 'dm' ? 'View profile' : (chat.type === 'channel' ? 'Channel info' : 'Group info'),
+      {},
+      openChatProfile
+    ));
     menu.appendChild(item(chat.muted ? 'volume' : 'bell-off', chat.muted ? 'Unmute notifications' : 'Mute notifications', {}, () => toggleChatMute(chat)));
     menu.appendChild(item('search', 'Search in chat', {}, openChatSearch));
     menu.appendChild(item(chat.archived ? 'archive-out' : 'archive', chat.archived ? 'Unarchive' : 'Archive', {}, () => setArchived(chat.id, !chat.archived)));
     menu.appendChild(document.createElement('hr'));
-    menu.appendChild(item('trash', 'Clear history', {}, clearChatHistory));
+    menu.appendChild(item('trash', 'Clear for me', {}, () => clearChatHistory('me')));
+    /* Only offer "for everyone" where the server would allow it: a DM participant, or an
+       admin of a group. Offering it and then failing with 403 is worse than not showing it. */
+    if (chat.type === 'dm' || chat.role === 'owner' || chat.role === 'admin') {
+      menu.appendChild(item('eraser', 'Clear for everyone', { danger: true }, () => clearChatHistory('all')));
+    }
     menu.appendChild(item('x', chat.type === 'dm' || chat.role === 'owner' ? 'Delete chat' : 'Leave chat', { danger: true }, () => {
       const label = chat.type === 'dm' || chat.role === 'owner' ? 'Delete this chat for everyone?' : 'Leave this chat?';
       if (!confirm(label)) return;
@@ -5955,16 +6141,24 @@
     } catch (err) { toast(err.message); }
   }
 
-  async function clearChatHistory() {
+  /* Two separate actions, because "clear for me" and "clear for everyone" are not the same
+     thing and the old single button silently did the former while reading like the latter. */
+  async function clearChatHistory(scope) {
     if (!S.activeId) return;
-    if (!confirm('Clear this history for you? Other members keep their copy.')) return;
+    const id = S.activeId;
+    const everyone = scope === 'all';
+    const question = everyone
+      ? 'Delete this history for everyone in the chat? This cannot be undone.'
+      : 'Clear this history on this device? Other members keep their copy.';
+    if (!confirm(question)) return;
     try {
-      await api('/api/chats/' + S.activeId + '/messages', { method: 'DELETE' });
-      S.messages.set(S.activeId, []);
-      S.hasMore.set(S.activeId, false);
+      await api('/api/chats/' + id + '/messages' + (everyone ? '?scope=all' : ''), { method: 'DELETE' });
+      S.messages.set(id, []);
+      S.hasMore.set(id, false);
       S.lastDay = null;
       renderMessages();
-      toast('History cleared');
+      scheduleChatList();
+      toast(everyone ? 'History cleared for everyone' : 'History cleared');
     } catch (err) { toast(err.message); }
   }
 
@@ -6051,14 +6245,7 @@
     head.className = 'profile-head';
     const av = document.createElement('div');
     av.className = 'avatar xl';
-    applyAvatar(av, user.displayName, user.color);
-    if (user.avatarUrl) {
-      const img = document.createElement('img');
-      img.src = user.avatarUrl;
-      img.alt = '';
-      av.textContent = '';
-      av.appendChild(img);
-    }
+    paintAvatar(av, user);
     const meta = document.createElement('div');
     meta.className = 'profile-meta';
     meta.innerHTML = '<div class="profile-name">' + esc(user.displayName) + '</div>' +
@@ -6204,7 +6391,7 @@
     head.className = 'row';
     const av = document.createElement('div');
     av.className = 'avatar';
-    applyAvatar(av, chat.title, chat.color);
+    paintAvatar(av, chat);
     const info = document.createElement('div');
     info.className = 'grow';
     info.innerHTML = '<div style="font-weight:650">' + esc(chat.title) + '</div>' +
@@ -6232,6 +6419,42 @@
       card.appendChild(rename);
     }
 
+    /* Group photo: only admins can change it, and only groups/channels have one. */
+    if (chat.type !== 'dm' && isAdmin) {
+      const photoRow = document.createElement('div');
+      photoRow.className = 'row';
+      const photoPick = button(chat.avatarUrl ? 'Change photo' : 'Set photo', 'small ghost', () => {
+        const fileInput = document.createElement('input');
+        fileInput.type = 'file';
+        fileInput.accept = 'image/png,image/jpeg,image/webp';
+        fileInput.addEventListener('change', async () => {
+          const file = fileInput.files && fileInput.files[0];
+          if (!file) return;
+          if (file.size > 8 * 1024 * 1024) return toast('Photo must be under 8 MB');
+          const prepared = await openAvatarEditor(file);
+          if (!prepared) return;
+          try {
+            const data = await uploadAvatarBlob(prepared, chat.id);
+            S.chats.set(chat.id, data.chat);
+            toast('Photo updated');
+            openChatInfo();
+          } catch (err) { toast(err.message); }
+        });
+        fileInput.click();
+      });
+      photoRow.appendChild(photoPick);
+      if (chat.avatarUrl) {
+        photoRow.appendChild(button('Remove', 'small danger', async () => {
+          try {
+            const res = await api('/api/chats/' + chat.id, { method: 'PATCH', body: JSON.stringify({ avatarMediaId: null }) });
+            S.chats.set(chat.id, res.chat);
+            openChatInfo();
+          } catch (err) { toast(err.message); }
+        }));
+      }
+      card.appendChild(photoRow);
+    }
+
     if (chat.type !== 'dm') {
       const membersTitle = document.createElement('div');
       membersTitle.className = 'muted';
@@ -6244,7 +6467,7 @@
         row.className = 'member-row';
         const a = document.createElement('div');
         a.className = 'avatar sm';
-        applyAvatar(a, m.displayName, m.color);
+        paintAvatar(a, m);
         const name = document.createElement('div');
         name.className = 'grow';
         name.innerHTML = '<div>' + esc(m.displayName) + (m.id === S.me.id ? ' (you)' : '') + '</div>' +
@@ -6336,7 +6559,7 @@
       row.className = 'list-item';
       const av = document.createElement('div');
       av.className = 'avatar sm';
-      applyAvatar(av, c.title, c.color);
+      paintAvatar(av, c);
       const txt = document.createElement('div');
       txt.className = 'grow';
       txt.textContent = c.title;
@@ -6392,6 +6615,213 @@
     openModal(card);
   }
 
+  /* ------------------------------------------------------------------ */
+  /* avatar editor                                                       */
+  /* ------------------------------------------------------------------ */
+  /* A circular crop frame with drag-to-pan and a zoom slider, like every messaging app.
+     The maths: the source image is drawn into a square canvas of AVATAR_PX, offset by the
+     pan and scaled by the zoom, while CSS clips the preview to a circle. What the user sees
+     in the frame is exactly what is uploaded, so "it looked right in the editor" cannot
+     disagree with the result. */
+  const AVATAR_PX = 512;
+  const AVATAR_MAX_ZOOM = 3;
+
+  function openAvatarEditor(file, onDone) {
+    return new Promise((resolve) => {
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => buildAvatarEditor(img, url, (result) => {
+        URL.revokeObjectURL(url);
+        resolve(result);
+        if (onDone) onDone(result);
+      }, () => {
+        URL.revokeObjectURL(url);
+        resolve(null);
+      });
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+        toast('That file is not an image');
+        resolve(null);
+      };
+      img.src = url;
+    });
+  }
+
+  function buildAvatarEditor(img, url, finish, cancel) {
+    const card = document.createElement('div');
+    card.className = 'avatar-editor';
+
+    const title = document.createElement('h2');
+    title.textContent = 'Profile photo';
+    card.appendChild(title);
+
+    const frame = document.createElement('div');
+    frame.className = 'avatar-frame';
+    const canvas = document.createElement('canvas');
+    canvas.width = AVATAR_PX;
+    canvas.height = AVATAR_PX;
+    canvas.className = 'avatar-canvas';
+    frame.appendChild(canvas);
+    card.appendChild(frame);
+
+    const state = { zoom: 1, x: 0, y: 0, minZoom: 1 };
+
+    /* Draw the source so it always covers the square: the base scale is "cover", and the
+       user's zoom multiplies it. Panning is clamped so no empty corner can be shown. */
+    const draw = () => {
+      const ctx = canvas.getContext('2d');
+      ctx.clearRect(0, 0, AVATAR_PX, AVATAR_PX);
+      const cover = Math.max(AVATAR_PX / img.naturalWidth, AVATAR_PX / img.naturalHeight);
+      const scale = cover * state.zoom;
+      const w = img.naturalWidth * scale;
+      const h = img.naturalHeight * scale;
+      const maxX = Math.max(0, (w - AVATAR_PX) / 2);
+      const maxY = Math.max(0, (h - AVATAR_PX) / 2);
+      state.x = Math.max(-maxX, Math.min(maxX, state.x));
+      state.y = Math.max(-maxY, Math.min(maxY, state.y));
+      ctx.drawImage(img, AVATAR_PX / 2 - w / 2 + state.x, AVATAR_PX / 2 - h / 2 + state.y, w, h);
+    };
+    draw();
+
+    /* Pointer drag. Pointer capture is guarded: a synthetic event has no pointerId and
+       setPointerCapture throws on it, which used to break the whole gesture. */
+    let drag = null;
+    const onDown = (e) => {
+      drag = { x: e.clientX, y: e.clientY, ox: state.x, oy: state.y };
+      if (canvas.setPointerCapture && e.pointerId !== undefined) {
+        try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+      }
+      frame.classList.add('dragging');
+      e.preventDefault();
+    };
+    const onMove = (e) => {
+      if (!drag) return;
+      const rect = frame.getBoundingClientRect();
+      const ratio = AVATAR_PX / Math.max(1, rect.width);
+      state.x = drag.ox + (e.clientX - drag.x) * ratio;
+      state.y = drag.oy + (e.clientY - drag.y) * ratio;
+      draw();
+    };
+    const onUp = () => {
+      drag = null;
+      frame.classList.remove('dragging');
+    };
+    frame.addEventListener('pointerdown', onDown);
+    frame.addEventListener('pointermove', onMove);
+    frame.addEventListener('pointerup', onUp);
+    frame.addEventListener('pointercancel', onUp);
+    frame.addEventListener('pointerleave', onUp);
+
+    /* Wheel zoom on desktop, pinch on phones. Pinch distance is tracked per pointer so a
+       two-finger gesture does not fight the pan handler. */
+    frame.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      state.zoom = Math.max(state.minZoom, Math.min(AVATAR_MAX_ZOOM, state.zoom - e.deltaY * 0.0015));
+      zoom.value = String(state.zoom);
+      draw();
+    }, { passive: false });
+
+    const pointers = new Map();
+    let pinchStart = 0;
+    let pinchZoom = 1;
+    frame.addEventListener('pointerdown', (e) => {
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pointers.size === 2) {
+        const [a, b] = Array.from(pointers.values());
+        pinchStart = Math.hypot(a.x - b.x, a.y - b.y);
+        pinchZoom = state.zoom;
+      }
+    });
+    frame.addEventListener('pointermove', (e) => {
+      if (!pointers.has(e.pointerId)) return;
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pointers.size === 2 && pinchStart > 0) {
+        const [a, b] = Array.from(pointers.values());
+        const dist = Math.hypot(a.x - b.x, a.y - b.y);
+        state.zoom = Math.max(state.minZoom, Math.min(AVATAR_MAX_ZOOM, pinchZoom * (dist / pinchStart)));
+        zoom.value = String(state.zoom);
+        drag = null;
+        draw();
+      }
+    });
+    const forget = (e) => {
+      pointers.delete(e.pointerId);
+      if (pointers.size < 2) pinchStart = 0;
+    };
+    frame.addEventListener('pointerup', forget);
+    frame.addEventListener('pointercancel', forget);
+
+    const zoomRow = document.createElement('div');
+    zoomRow.className = 'zoom-row';
+    zoomRow.innerHTML = '<svg class="ic sm"><use href="#i-image"></use></svg>';
+    const zoom = document.createElement('input');
+    zoom.type = 'range';
+    zoom.min = String(state.minZoom);
+    zoom.max = String(AVATAR_MAX_ZOOM);
+    zoom.step = '0.01';
+    zoom.value = '1';
+    zoom.addEventListener('input', () => {
+      state.zoom = Number(zoom.value) || 1;
+      draw();
+    });
+    zoomRow.appendChild(zoom);
+    zoomRow.innerHTML += '<svg class="ic sm lg"><use href="#i-zoom"></use></svg>';
+    card.appendChild(zoomRow);
+
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    const reset = button('Reset', 'ghost', () => {
+      state.zoom = 1;
+      state.minZoom = 1;
+      state.x = 0;
+      state.y = 0;
+      zoom.value = '1';
+      draw();
+    });
+    const cancelBtn = button('Cancel', '', () => {
+      closeModal();
+      cancel();
+    });
+    const save = button('Save', 'primary', () => {
+      save.disabled = true;
+      save.textContent = 'Saving…';
+      canvas.toBlob((blob) => {
+        if (!blob) {
+          save.disabled = false;
+          save.textContent = 'Save';
+          return toast('Could not prepare the photo');
+        }
+        const out = new File([blob], 'avatar.jpg', { type: 'image/jpeg' });
+        closeModal();
+        finish(out);
+      }, 'image/jpeg', 0.9);
+    });
+    actions.appendChild(reset);
+    actions.appendChild(cancelBtn);
+    actions.appendChild(save);
+    card.appendChild(actions);
+
+    card.appendChild(Object.assign(document.createElement('p'), {
+      className: 'muted avatar-hint small',
+      textContent: 'Drag to move, pinch or scroll to zoom.',
+    }));
+
+    openModal(card);
+  }
+
+  /* Upload a prepared square blob to either the personal or the group avatar route. */
+  async function uploadAvatarBlob(blob, chatId) {
+    const path = chatId ? '/api/chats/' + chatId + '/avatar' : '/api/me/avatar';
+    const res = await fetch(path, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + S.token, 'Content-Type': blob.type || 'image/jpeg' },
+      body: blob,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Upload failed');
+    return data;
+  }
+
   function openProfile() {
     const card = document.createElement('div');
     card.innerHTML = '<h2>My profile</h2>';
@@ -6401,14 +6831,7 @@
     head.className = 'profile-head';
     const av = document.createElement('div');
     av.className = 'avatar xl';
-    applyAvatar(av, S.me.displayName, S.me.color);
-    if (S.me.avatarUrl) {
-      const img = document.createElement('img');
-      img.src = S.me.avatarUrl;
-      img.alt = '';
-      av.textContent = '';
-      av.appendChild(img);
-    }
+    paintAvatar(av, S.me);
     const avatarPick = document.createElement('button');
     avatarPick.type = 'button';
     avatarPick.className = 'btn ghost small';
@@ -6421,30 +6844,21 @@
         const file = fileInput.files && fileInput.files[0];
         if (!file) return;
         if (file.size > 8 * 1024 * 1024) return toast('Photo must be under 8 MB');
+        /* Crop first, upload second: the editor hands back a 512 px square, so the server
+           never has to guess which part of a tall photo the user meant. */
+        const prepared = await openAvatarEditor(file);
+        if (!prepared) return;
         avatarPick.disabled = true;
         avatarPick.textContent = 'Uploading…';
         try {
-          const out = await compressImage(file);
-          /* Standalone endpoint: a profile photo is not tied to a chat, so it must not need
-             an open conversation the way uploadMedia does. */
-          const res = await fetch('/api/me/avatar', {
-            method: 'POST',
-            headers: { Authorization: 'Bearer ' + S.token, 'Content-Type': out.blob.type || 'image/jpeg' },
-            body: out.blob,
-          });
-          const data = await res.json().catch(() => ({}));
-          if (!res.ok) throw new Error(data.error || 'Upload failed');
+          const data = await uploadAvatarBlob(prepared);
           S.me = data.user;
-          applyAvatar($('profileBtn'), S.me.displayName, S.me.color);
-          if (S.me.avatarUrl) {
-            const img = document.createElement('img');
-            img.src = S.me.avatarUrl;
-            img.alt = '';
-            av.textContent = '';
-            av.appendChild(img);
-          }
+          paintAvatar($('profileBtn'), S.me);
+          paintAvatar(av, S.me);
+          renderChatList(true);
           avatarPick.textContent = 'Change photo';
           avatarPick.disabled = false;
+          if (resetAvatar) resetAvatar.hidden = !S.me.avatarUrl;
           toast('Photo updated');
         } catch (err) {
           toast(err.message);
@@ -6456,6 +6870,26 @@
     });
     head.appendChild(av);
     head.appendChild(avatarPick);
+
+    /* Remove the photo entirely: back to initials, for every device. */
+    const resetAvatar = button('Reset avatar', 'ghost small', async () => {
+      if (!S.me.avatarUrl) return;
+      try {
+        const data = await api('/api/me', { method: 'PATCH', body: JSON.stringify({ avatarMediaId: null }) });
+        S.me = data.user;
+        paintAvatar($('profileBtn'), S.me);
+        paintAvatar(av, S.me);
+        renderChatList(true);
+        resetAvatar.hidden = true;
+        toast('Photo removed');
+      } catch (err) { toast(err.message); }
+    });
+    resetAvatar.hidden = !S.me.avatarUrl;
+    const avatarCol = document.createElement('div');
+    avatarCol.className = 'avatar-col';
+    avatarCol.appendChild(avatarPick);
+    avatarCol.appendChild(resetAvatar);
+    head.appendChild(avatarCol);
     card.appendChild(head);
 
     const handle = document.createElement('p');
@@ -6489,7 +6923,7 @@
           body: JSON.stringify({ displayName: nameInput.value.trim(), bio: bioInput.value }),
         });
         S.me = data.user;
-        applyAvatar($('profileBtn'), S.me.displayName, S.me.color);
+        paintAvatar($('profileBtn'), S.me);
         toast('Saved');
       } catch (err) { toast(err.message); }
     });
@@ -6747,6 +7181,9 @@
     return navigator.mediaDevices.getUserMedia(constraints).then((stream) => {
       if (S.localStream) S.localStream.getTracks().forEach((t) => t.stop());
       S.localStream = stream;
+      /* Remembered separately from the stream so stopping a screen share can put the camera
+         back without asking the user for permission a second time. */
+      if (S.call) S.call.cameraTrack = stream.getVideoTracks()[0] || null;
       const local = $('localVideo');
       local.srcObject = stream;
       local.play().catch(() => {});
@@ -6791,7 +7228,7 @@
     const box = $('pipCall');
     if (!box) return;
     const peer = callPeerName(S.call);
-    applyAvatar($('pipAv'), peer.name, peer.color);
+    paintAvatar($('pipAv'), peer);
     $('pipName').textContent = peer.name;
     box.hidden = false;
     updatePip();
@@ -6834,7 +7271,7 @@
     const call = session.call;
     const group = !!call.group;
     const peer = callPeerName(session);
-    applyAvatar($('callAvatar'), peer.name, peer.color);
+    paintAvatar($('callAvatar'), peer);
     $('callName').textContent = peer.name;
 
     const isVideo = session.kind === 'video';
@@ -6911,6 +7348,11 @@
         add(session.cameraOff ? 'video-off' : 'video', session.cameraOff ? 'Camera on' : 'Camera off', { off: session.cameraOff }, toggleCamera);
         add('camera-flip', 'Flip', {}, flipCamera);
       }
+      if (group && canShareScreen()) {
+        add('screen', session.sharing ? 'Stop share' : 'Share screen', { on: session.sharing }, () => {
+          toggleScreenShare();
+        });
+      }
       add('collapse', 'Minimise', {}, () => { $('call').hidden = true; showPip(); });
       /* In a group, leaving is per-person; only the starter sees "End for all". */
       const endAll = group && call.caller.id === S.me.id;
@@ -6918,6 +7360,24 @@
     } else {
       add('phone-off', 'Close', { end: true }, () => endCall(true));
     }
+  }
+
+  /* Tracks reach a peer one by one (audio first, video later when a screen is shared) and
+     `ontrack` can fire before the other kind arrives. Merge whatever the connection currently
+     carries into the peer's stream so the tile and the audio element always see everything. */
+  function peerStreamFor(remoteId) {
+    const key = Number(remoteId);
+    let stream = S.remoteStreams.get(key) || null;
+    const entry = S.peers.get(key);
+    if (!entry) return stream;
+    for (const receiver of entry.pc.getReceivers()) {
+      const track = receiver.track;
+      if (!track || track.readyState === 'ended') continue;
+      if (!stream) stream = new MediaStream();
+      if (!stream.getTracks().includes(track)) stream.addTrack(track);
+    }
+    if (stream) S.remoteStreams.set(key, stream);
+    return stream;
   }
 
   /* One tile per live participant, including me. Keyed by user id so re-renders patch
@@ -6958,14 +7418,18 @@
       }
       const parts = tile._parts;
       const mine = p.id === S.me.id;
-      applyAvatar(parts.av, p.displayName, p.color);
+      paintAvatar(parts.av, p);
       if (parts.name.textContent !== (mine ? 'You' : p.displayName)) {
         parts.name.textContent = mine ? 'You' : p.displayName;
       }
       parts.mute.hidden = !(p.muted || (mine && S.call.muted));
-      const stream = mine ? S.localStream : S.remoteStreams.get(p.id);
+      tile.classList.toggle('sharing', !!(p.sharing || (mine && S.call.sharing)));
+      const stream = mine ? S.localStream : peerStreamFor(p.id);
       const hasVideo = stream && stream.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled);
-      if (hasVideo && S.call.kind === 'video') {
+      /* A shared screen is video too, and it must show in a voice call — that is the whole
+         point of sharing into one. */
+      const wantVideo = hasVideo && (S.call.kind === 'video' || p.sharing || (mine && S.call.sharing));
+      if (wantVideo) {
         if (parts.vid.srcObject !== stream) parts.vid.srcObject = stream;
         parts.vid.hidden = false;
         parts.av.hidden = true;
@@ -6989,6 +7453,9 @@
     stopCallViz();
     const canvas = $('callViz');
     if (!canvas || !stream) return;
+    /* createMediaStreamSource throws on a stream with no audio tracks, which happens when a
+       video-only stream arrives first. The meter is cosmetic; skip it instead of throwing. */
+    if (!stream.getAudioTracks().length) return;
     const Ctx = window.AudioContext || window.webkitAudioContext;
     if (!Ctx) return;
     let ctx;
@@ -7143,6 +7610,19 @@
     if (S.localStream) {
       S.localStream.getTracks().forEach((t) => pc.addTrack(t, S.localStream));
     }
+    /* Reserve a video m-line before the first offer, even in a voice call. Screen sharing then
+       only swaps a track into a slot both sides already negotiated, which is deterministic.
+
+       Adding the track mid-call instead needs a fresh offer over a link that is already busy;
+       Firefox drops some of those and a share then appears on the sharer's screen only. */
+    const wantsVideoSlot = S.call && S.call.call.group;
+    const hasVideoSender = pc.getSenders().some((sd) => sd.track && sd.track.kind === 'video');
+    if (wantsVideoSlot && !hasVideoSender) {
+      try { pc.addTransceiver('video', { direction: 'sendrecv' }); } catch (e) { /* old browser */ }
+    }
+
+    /* Kept as a fallback for the rare case where a track really has to be added later. */
+    pc.onnegotiationneeded = () => { entry.renegotiate = true; renegotiate(key); };
 
     pc.onicecandidate = (e) => {
       if (e.candidate && S.call) {
@@ -7155,7 +7635,13 @@
     };
 
     pc.ontrack = (e) => {
-      const stream = e.streams[0] || new MediaStream([e.track]);
+      /* A peer sends audio and video as separate tracks. `e.streams[0]` is present when the
+         sender bundled them, but a track added by replaceTrack arrives without one — so
+         accumulate into one stream per peer instead of overwriting it. Overwriting was losing
+         the audio as soon as a screen share started. */
+      let stream = S.remoteStreams.get(key) || (e.streams && e.streams[0]) || null;
+      if (!stream) stream = new MediaStream();
+      if (!stream.getTracks().includes(e.track)) stream.addTrack(e.track);
       const group = !!(S.call && S.call.call.group);
       /* In a 1:1 the call screen already owns one <audio>. In a group every peer needs its own
          element, because a single media element cannot play several separate streams. */
@@ -7220,6 +7706,28 @@
     return Number(S.me.id) < Number(remoteId);
   }
 
+  /* Push a pending renegotiation down one link, if that link is ready for one. Called from
+     `negotiationneeded` and again after every exchange completes. */
+  async function renegotiate(remoteId) {
+    const key = Number(remoteId);
+    const entry = S.peers.get(key);
+    if (!entry || !entry.renegotiate || !S.call) return;
+    const pc = entry.pc;
+    if (pc.signalingState !== 'stable' || !pc.remoteDescription) return;
+    entry.renegotiate = false;
+    try {
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      S.socket.emit('rtc:signal', {
+        callId: S.call.call.id,
+        toUserId: key,
+        data: { type: 'offer', sdp: pc.localDescription },
+      });
+    } catch (err) {
+      entry.renegotiate = true;
+    }
+  }
+
   async function offerTo(remoteId) {
     if (!S.call) return;
     try {
@@ -7228,6 +7736,7 @@
       if (!pc || pc.signalingState !== 'stable') return;
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
+      S.peers.get(Number(remoteId)).renegotiate = false;
       S.socket.emit('rtc:signal', {
         callId: S.call.call.id,
         toUserId: Number(remoteId),
@@ -7256,6 +7765,11 @@
         await ensureCallMedia(S.call.kind === 'video');
         const pc = await peerFor(from);
         const entry = S.peers.get(from);
+        /* Renegotiation can collide with an offer of our own; settle it by giving theirs way
+           and answering, which is what a polite peer does. */
+        if (pc.signalingState === 'have-local-offer') {
+          try { await pc.setLocalDescription({ type: 'rollback' }); } catch (e) { /* older browser */ }
+        }
         await pc.setRemoteDescription(data.sdp);
         await flushIce(entry);
         const answer = await pc.createAnswer();
@@ -7267,12 +7781,14 @@
         });
         /* The answering side may not know the rejoining peer's roster entry yet. */
         startCallViz(S.localStream);
+        renegotiate(from);
       } else if (data.type === 'answer') {
         const entry = S.peers.get(from);
         if (entry && entry.pc.signalingState === 'have-local-offer') {
           await entry.pc.setRemoteDescription(data.sdp);
           await flushIce(entry);
         }
+        renegotiate(from);
       } else if (data.type === 'candidate') {
         const pc = await peerFor(from);
         const entry = S.peers.get(from);
@@ -7286,6 +7802,27 @@
         /* Remote mute state, so the tile can show the crossed microphone. */
         const p = (S.call.call.participants || []).find((x) => x.id === from);
         if (p) { p.muted = !!data.muted; renderCallTiles(); }
+      } else if (data.type === 'sharing') {
+        const p = (S.call.call.participants || []).find((x) => x.id === from);
+        if (p) { p.sharing = !!data.sharing; }
+        renderCallTiles();
+        if (!data.sharing) return;
+        /* The track arrives a moment after the announcement. If it is still missing a few
+           seconds later, the offer that carried it was lost — ask for another one instead of
+           leaving a green tile with no picture in it. Mobile links drop those regularly. */
+        setTimeout(() => {
+          if (!S.call) return;
+          const stream = peerStreamFor(from);
+          const hasVideo = stream && stream.getVideoTracks().some((t) => t.readyState === 'live');
+          if (!hasVideo) {
+            S.socket.emit('rtc:signal', { callId: S.call.call.id, toUserId: from, data: { type: 'renegotiate' } });
+          } else {
+            renderCallTiles();
+          }
+        }, 2500);
+      } else if (data.type === 'renegotiate') {
+        const entry = S.peers.get(from);
+        if (entry) { entry.renegotiate = true; renegotiate(from); }
       }
     } catch (err) {
       console.warn('[signal]', err);
@@ -7387,6 +7924,90 @@
     } catch (err) {
       toast('Could not switch camera');
     }
+  }
+
+  /* Screen share rides the same mesh as the camera: the display track replaces the camera
+     track on every peer connection and the local stream, so a second call to toggleScreenShare
+     restores whatever the camera was sending. Screen audio is deliberately not captured —
+     a shared tab's sound plus the microphone in one call is mostly feedback. */
+  function canShareScreen() {
+    return !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
+  }
+
+  async function toggleScreenShare() {
+    if (!S.call || !S.call.call.group) return toast('Screen sharing needs a group call');
+    if (S.call.sharing) return stopScreenShare();
+    try {
+      const display = await navigator.mediaDevices.getDisplayMedia({
+        video: { frameRate: { ideal: 15, max: 30 } },
+        audio: false,
+      });
+      const track = display.getVideoTracks()[0];
+      if (!track) throw new Error('No screen');
+      if (!S.localStream) S.localStream = new MediaStream();
+      const previous = S.localStream.getVideoTracks()[0] || null;
+      S.call.shareTrack = track;
+      S.call.sharePrevious = previous && previous !== S.call.cameraTrack ? previous : null;
+      if (previous && previous !== track) { S.localStream.removeTrack(previous); previous.stop(); }
+      S.localStream.addTrack(track);
+      for (const [key, entry] of S.peers) {
+        /* Prefer the pre-negotiated transceiver, whose sender is empty until now; fall back to
+           any video sender, then to adding a track if this link was built without a slot. */
+        const slot = entry.pc.getTransceivers()
+          .find((t) => t.receiver && t.receiver.track && t.receiver.track.kind === 'video');
+        const sender = (slot && slot.sender) ||
+          entry.pc.getSenders().find((sd) => sd.track && sd.track.kind === 'video');
+        if (sender) await sender.replaceTrack(track).catch(() => {});
+        else {
+          try { entry.pc.addTrack(track, S.localStream); } catch (e) { entry.renegotiate = true; renegotiate(key); }
+        }
+      }
+      S.call.sharing = true;
+      /* The browser's own "Stop sharing" bar must end the share, not leave it running. */
+      track.addEventListener('ended', () => { stopScreenShare().catch(() => {}); });
+      if (S.socket) S.socket.emit('rtc:signal', { callId: S.call.call.id, data: { type: 'sharing', sharing: true } });
+      const lv = $('localVideo');
+      if (lv) { lv.srcObject = S.localStream; lv.play().catch(() => {}); }
+      $('call').classList.add('sharing');
+      renderCall();
+      renderCallTiles();
+      toast('Screen shared');
+    } catch (err) {
+      if (err && err.name === 'NotAllowedError') return;
+      toast('Could not share the screen');
+    }
+  }
+
+  async function stopScreenShare() {
+    if (!S.call || !S.call.sharing) return;
+    const track = S.call.shareTrack;
+    if (track) track.stop();
+    S.call.shareTrack = null;
+    S.call.sharing = false;
+    const camera = S.call.cameraTrack ||
+      (S.localStream ? S.localStream.getVideoTracks().find((t) => t.readyState === 'live') : null);
+    if (S.localStream && track) S.localStream.removeTrack(track);
+    if (camera && S.localStream) {
+      S.localStream.addTrack(camera);
+      camera.enabled = !S.call.cameraOff;
+    }
+    const replacement = camera || null;
+    for (const entry of S.peers.values()) {
+      /* Keep the m-line even with no replacement: swapping the track back to null leaves the
+         slot in place, so a second share needs no negotiation at all. */
+      const slot = entry.pc.getTransceivers()
+        .find((t) => t.receiver && t.receiver.track && t.receiver.track.kind === 'video');
+      const sender = (slot && slot.sender) ||
+        entry.pc.getSenders().find((sd) => sd.track === track || (sd.track && sd.track.kind === 'video'));
+      if (sender) await sender.replaceTrack(replacement).catch(() => {});
+    }
+    if (S.socket) S.socket.emit('rtc:signal', { callId: S.call.call.id, data: { type: 'sharing', sharing: false } });
+    const lv = $('localVideo');
+    if (lv) { lv.srcObject = S.localStream; lv.play().catch(() => {}); }
+    $('call').classList.remove('sharing');
+    renderCall();
+    renderCallTiles();
+    toast('Screen sharing stopped');
   }
 
   /* Feature detection for audio output selection. iOS Safari and some desktops do not
@@ -7608,9 +8229,12 @@
       let best = 0;
       let bestLevel = 0.045;
       for (const [id, stream] of S.remoteStreams) {
+        /* A screen share arrives as video only; there is nothing for an analyser to hear. */
+        if (!stream.getAudioTracks().length) continue;
         let a = analysers.get(id);
         if (!a) {
-          const src = speakerCtx.createMediaStreamSource(stream);
+          let src;
+          try { src = speakerCtx.createMediaStreamSource(stream); } catch (e) { continue; }
           a = speakerCtx.createAnalyser();
           a.fftSize = 256;
           a.smoothingTimeConstant = 0.6;
@@ -7688,6 +8312,9 @@
     });
     S.peerAudio.clear();
     S.remoteStreams.clear();
+    if (S.call && S.call.shareTrack) {
+      try { S.call.shareTrack.stop(); } catch (e) { /* already ended */ }
+    }
     if (S.localStream) {
       S.localStream.getTracks().forEach((t) => t.stop());
       S.localStream = null;
@@ -7705,7 +8332,7 @@
     $('callControls').innerHTML = '';
     $('callIncoming').hidden = true;
     $('call').hidden = true;
-    $('call').classList.remove('video', 'camera-off');
+    $('call').classList.remove('video', 'camera-off', 'sharing');
   }
 
   /* ------------------------------------------------------------------ */
@@ -7729,6 +8356,10 @@
       chat.lastMessage = message;
       chat.lastSeq = Math.max(chat.lastSeq || 0, message.seq);
       const hidden = document.visibilityState !== 'visible';
+      /* Reading history when a message lands: bump the pill instead of yanking the view down. */
+      if (chatId === S.activeId && isNew && !isNearBottom() && message.sender.id !== S.me.id) {
+        setUnreadBelow(S.unreadBelow + 1);
+      }
       if (chatId === S.activeId && !hidden) {
         chat.unread = 0;
         markRead();
@@ -7742,7 +8373,6 @@
     if (chatId === S.activeId) {
       if (isNew) appendMessage(message);
       else replaceNode(message);
-      if (isNew && (isNearBottom() || (message.sender && message.sender.id === S.me.id))) scrollBottom(false);
     }
     scheduleChatList();
   }
@@ -7834,9 +8464,10 @@
     if (S.me && user.id === S.me.id) {
       S.me.displayName = user.displayName;
       S.me.color = user.color;
+      S.me.avatarUrl = user.avatarUrl || null;
       /* Keep the pinned track in sync when it is changed from another device. */
       S.me.pinnedTrack = user.pinnedTrack || null;
-      applyAvatar($('profileBtn'), S.me.displayName, S.me.color);
+      paintAvatar($('profileBtn'), S.me);
       if (!S.miniTrack && S.me.pinnedTrack) { /* do not autoplay; just keep the field fresh */ }
     }
     for (const chat of S.chats.values()) {
@@ -7844,15 +8475,34 @@
       if (m) {
         m.displayName = user.displayName;
         m.color = user.color;
+        m.avatarUrl = user.avatarUrl || null;
       }
       if (chat.other && chat.other.id === user.id) {
         chat.other.displayName = user.displayName;
         chat.other.color = user.color;
+        chat.other.avatarUrl = user.avatarUrl || null;
         if (chat.type === 'dm') chat.title = user.displayName;
         chat.color = user.color;
+        if (chat.type === 'dm') chat.avatarUrl = user.avatarUrl || null;
       }
     }
     if (S.activeId) renderChatHeader();
+    scheduleChatList();
+  }
+
+  /* Someone cleared the history for everyone. Drop the local copy immediately instead of
+     waiting for a reload, so the phone in the pocket is not showing text the server deleted. */
+  function onChatCleared(payload) {
+    const chatId = Number(payload && payload.chatId);
+    if (!chatId) return;
+    S.messages.set(chatId, []);
+    S.hasMore.set(chatId, false);
+    const chat = S.chats.get(chatId);
+    if (chat) chat.lastMessage = null;
+    if (chatId === S.activeId) {
+      S.lastDay = null;
+      renderMessages();
+    }
     scheduleChatList();
   }
 
@@ -7899,10 +8549,11 @@
     $('profileBtn').addEventListener('click', openProfile);
     $('backBtn').addEventListener('click', closeChat);
     $('chatMenuBtn').addEventListener('click', openChatMenu);
-    $('chatAvatar').addEventListener('click', openChatInfo);
+    $('chatAvatar').addEventListener('click', openChatProfile);
     $('callBtn').addEventListener('click', () => startCall('audio'));
     $('videoCallBtn').addEventListener('click', () => startCall('video'));
     $('notifyBanner').addEventListener('click', requestNotifications);
+    $('updateBanner').addEventListener('click', applyUpdate);
 
     $('searchInput').addEventListener('input', (e) => {
       S.search = e.target.value;
@@ -7940,7 +8591,9 @@
 
     $('messages').addEventListener('scroll', () => {
       if ($('messages').scrollTop < 90) loadOlder();
-    });
+      updateJumpPill();
+    }, { passive: true });
+    $('jumpDown').addEventListener('click', () => scrollBottom(true));
     attachEdgeSwipeBack();
 
     $('composer').addEventListener('submit', (e) => {
