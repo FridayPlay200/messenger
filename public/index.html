@@ -1814,7 +1814,8 @@
 
   /* ---------------- call ---------------- */
   .call-wrap {
-    position: fixed; inset: 0; z-index: 90;
+    /* Above the story viewer: a call is the one thing that outranks anything you are watching. */
+    position: fixed; inset: 0; z-index: 9600;
     display: flex; flex-direction: column;
     padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
     background:
@@ -1915,7 +1916,9 @@
   .lightbox img { max-width: 100%; max-height: 100%; border-radius: 9px; animation: modalIn .2s ease; }
   .lightbox .lb-close { position: fixed; top: 16px; right: 16px; z-index: 2; color: #fff; background: rgba(255,255,255,.12); }
   .toast {
-    position: fixed; left: 50%; bottom: calc(88px + env(safe-area-inset-bottom)); z-index: 100;
+    /* Above the call screen and the story viewer: a message about the action the user just
+       took has to be readable even when a full-screen layer owns the screen. */
+    position: fixed; left: 50%; bottom: calc(88px + env(safe-area-inset-bottom)); z-index: 9700;
     max-width: 86vw; padding: 10px 17px;
     background: rgba(36,53,69,.96); border: 1px solid var(--line-2); border-radius: 22px;
     font-size: 13px; text-align: center; box-shadow: 0 12px 34px rgba(0,0,0,.4);
@@ -2033,6 +2036,9 @@
   .story-viewer {
     position: fixed;
     inset: 0;
+    /* Below the call screen and the toast: a ringing call must interrupt a story, and a toast
+       ("sent", "no connection") must stay readable over it. Before this the viewer sat at 9500
+       and an incoming call at 90 was painted *behind* it — the phone rang invisibly. */
     z-index: 9500;
     background: #05080c;
     display: flex;

@@ -10691,6 +10691,10 @@
   function showCall() {
     pauseOtherPlayers(null);
     acquireWakeLock();
+    /* A ringing call interrupts a story, the same way it interrupts everything else. The call
+       screen now outranks the viewer in z-order; closing the viewer too stops its timer from
+       advancing behind the call and leaves the story where it was. */
+    if (!$('storyViewer').hidden) closeStoryViewer();
     $('call').hidden = false;
     hidePip();
     renderCall();

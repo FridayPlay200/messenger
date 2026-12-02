@@ -411,6 +411,101 @@ console.log('\n== a recorded note is transcribed as it is spoken ==');
   await ctx.close();
 }
 
+/* ------------------------------------------------------------------ */
+/* 6. a ringing call outranks a story, and a toast outranks both        */
+/* ------------------------------------------------------------------ */
+console.log('\n== a call interrupts a story instead of hiding behind it ==');
+{
+  /* The story viewer is a full-screen fixed layer. It used to sit at z-index 9500 while the
+     call screen sat at 90, so a phone whose owner was watching a story rang invisibly: the
+     call screen was painted underneath. This measures the stacking directly and then drives a
+     real incoming call at a viewer that is open. */
+  const stack = await browser.newPage({ viewport: { width: 420, height: 860 } });
+  await stack.goto(R + '/', { waitUntil: 'domcontentloaded' });
+  await stack.evaluate((t) => localStorage.setItem('nest_token', t), A.token);
+  await stack.reload({ waitUntil: 'domcontentloaded' });
+  await stack.waitForSelector('.chat-item', { timeout: 20000 });
+  await stack.waitForTimeout(600);
+  const order = await stack.evaluate(() => {
+    const sv = document.getElementById('storyViewer');
+    const cw = document.getElementById('call');
+    sv.hidden = false;
+    cw.hidden = false;
+    const cx = Math.round(window.innerWidth / 2);
+    const cy = Math.round(window.innerHeight / 2);
+    const top = document.elementFromPoint(cx, cy);
+    const r = {
+      storyZ: Number(getComputedStyle(sv).zIndex),
+      callZ: Number(getComputedStyle(cw).zIndex),
+      callOnTop: !!top && (top === cw || cw.contains(top)),
+    };
+    sv.hidden = true;
+    cw.hidden = true;
+    return r;
+  });
+  ok('the call screen is above the story viewer', order.callZ > order.storyZ && order.callOnTop,
+    JSON.stringify(order));
+
+  /* A real call needs a story to be open. The story is a photo posted by A and opened by B. */
+  const storyPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==', 'base64');
+  const storyUp = await (await fetch(R + '/api/chats/' + dm.id + '/upload?kind=image&name=story.png', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + A.token, 'Content-Type': 'image/png' },
+    body: storyPng,
+  })).json();
+  const posted = await call('POST', '/api/stories', { mediaId: storyUp.media.id, kind: 'photo', ttl: 24 }, A.token);
+  ok('a story can be posted for the check', posted.s === 200, 'status ' + posted.s);
+
+  const ctxB2 = await browser.newContext({ viewport: { width: 420, height: 860 } });
+  const pageB2 = await ctxB2.newPage();
+  await pageB2.goto(R + '/', { waitUntil: 'domcontentloaded' });
+  await pageB2.evaluate((t) => localStorage.setItem('nest_token', t), B.token);
+  await pageB2.reload({ waitUntil: 'domcontentloaded' });
+  await pageB2.waitForSelector('.chat-item', { timeout: 20000 });
+  await pageB2.waitForTimeout(1200);
+
+  /* Open the story from the rail. The rail is built from the story groups; a tile is matched by
+     the poster's display name, which is what the tile shows. */
+  const opened = await pageB2.evaluate((name) => {
+    const tile = Array.from(document.querySelectorAll('.story-item'))
+      .find((el) => {
+        const label = el.querySelector('.story-label');
+        return label && label.textContent.trim() === name;
+      });
+    if (!tile) return { opened: false, tiles: Array.from(document.querySelectorAll('.story-item')).length };
+    tile.click();
+    return { opened: true };
+  }, A.user.displayName);
+  await pageB2.waitForTimeout(900);
+  const viewerOpen = await pageB2.evaluate(() => !document.getElementById('storyViewer').hidden);
+  ok('the story viewer opens', opened.opened && viewerOpen, JSON.stringify({ opened, viewerOpen }));
+
+  /* A dials B. B is the callee, so B's app shows the incoming screen — over the story. */
+  const pageA2 = await ctxB2.newPage();
+  await pageA2.goto(R + '/', { waitUntil: 'domcontentloaded' });
+  await pageA2.evaluate((t) => localStorage.setItem('nest_token', t), A.token);
+  await pageA2.reload({ waitUntil: 'domcontentloaded' });
+  await pageA2.waitForSelector('.chat-item', { timeout: 20000 });
+  await pageA2.evaluate((id) => {
+    const item = Array.from(document.querySelectorAll('.chat-item')).find((x) => x.dataset.chat === String(id));
+    if (item) item.click();
+  }, dm.id);
+  await pageA2.waitForTimeout(900);
+  await pageA2.evaluate(() => document.getElementById('callBtn').click());
+  await pageB2.waitForTimeout(1800);
+
+  const afterRing = await pageB2.evaluate(() => ({
+    viewerOpen: !document.getElementById('storyViewer').hidden,
+    callVisible: !document.getElementById('call').hidden,
+    incoming: !document.getElementById('callIncoming').hidden,
+  }));
+  ok('the ringing call closes the story viewer', afterRing.viewerOpen === false, JSON.stringify(afterRing));
+  ok('and the incoming screen is actually visible', afterRing.callVisible && afterRing.incoming,
+    JSON.stringify(afterRing));
+  await ctxB2.close();
+  await stack.close();
+}
+
 await browser.close();
 console.log('\n' + pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);
