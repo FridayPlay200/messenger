@@ -14,11 +14,30 @@ Built for a Tecno Spark 20 running Termux 24/7, reachable from any phone through
   at the top of the list; swipe right there to bring it back. Archived chats stay archived
   across restarts
 - **Folder tabs** — All / Personal / Groups / Channels, derived from the chat type, no schema
-  and no per-chat sorting to maintain
+  and no per-chat sorting to maintain; plus **up to 20 custom folders** with their own rules
+  (direct / groups / channels, only-unread, exclude muted), a tab each, and editing by
+  right-click or long-press on the tab
+- **Rich text** — `**bold**`, `*italic*`, `++underline++`, `~~strike~~`, `` `code` ``,
+  ```` ```lang ```` code blocks with a copy button, `||spoiler||` you tap to reveal,
+  `> quotes` that collapse, masked links and a formatting toolbar (Ctrl+B/I/U/S/K)
+- **Reply to a selected phrase** — long-press a message with text selected and the reply bar
+  quotes those words instead of the whole message
+- **Forward with two switches** — hide the original author, or drop the caption and keep the photo
+- **Scheduled messages** — park a message for a preset time or a picked date; it lives in the
+  database, survives a restart, and is sent by the server ticker even if no client is open.
+  The outbox lists and cancels them
+- **Silent messages** — delivered without a sound, banner or push, marked with a bell-off in
+  the bubble so both sides can see why it was quiet
+- **Send with effect** — long-press Send for confetti, hearts, fire, fireworks, thumbs or party
+  drawn on a canvas over the chat; skipped for `prefers-reduced-motion`
+- **Three reactions per user per message** — a fourth tap replaces the oldest, like Telegram
+- **View-once photos and videos** — a blurred tile that asks the server for the bytes on tap and
+  is burned for that reader after one open; the sender's own upload is not burned
+- **Cloud drafts** — a half-written message is saved server-side and comes back on any device
 - Owner/admin/member roles, add/remove members, leave chats
 - Text messages, replies, edits, delete for me / for everyone
-- **Any emoji and any sticker as a reaction**, with counters, highlighted own reactions and pop animations
-- Pinned messages, forwarding
+- **Any emoji and any sticker as a reaction**, with counters, highlighted own reactions and pop animations, up to three at once
+- Pinned messages (up to ten per chat), forwarding
 - **Polls** — 2–10 options, single or multiple choice, anonymous or named, live result bars;
   tapping your own choice again withdraws the vote
 - Photos (auto-compressed), video, files, GIFs, voice messages, stickers
@@ -619,11 +638,13 @@ npm install --omit=dev
 The schema migrates itself on start: sticker packs and stickers gain the v4 columns, old
 packs get a title and a creator, every user is attached to the builtin pack, and media files
 stay where they are (`/media/:id` reads both the old flat layout and `media/<kind>/`). This
-version adds `chat_members.archived`, `users.pinned_track_media_id`, `calls.group_mode` and
-`chats.avatar_media_id`, plus the `call_participants`, `polls`, `poll_options` and `poll_votes`
-tables. Every change is additive and wrapped in `try { db.exec('ALTER TABLE …') } catch {}`, so
+version adds `chat_members.archived`, `users.pinned_track_media_id`, `calls.group_mode`,
+`chats.avatar_media_id`, `messages.quote_text` / `silent` / `effect` / `entities` / `album_id` /
+`hidden_sender` and `media.view_once`, plus the `call_participants`, `polls`, `poll_options`,
+`poll_votes`, `media_views`, `drafts`, `scheduled_messages` and `chat_folders` tables. Every
+change is additive and wrapped in `try { db.exec('ALTER TABLE …') } catch {}`, so
 an existing `data/` folder opens unchanged and old rows simply read as "not archived, no pinned
-track, no group photo, 1:1 call".
+track, no group photo, 1:1 call, plain text".
 Nothing is deleted, but take the backup above anyway.
 
 After the restart, **close the app completely once** (swipe it out of recents) and reopen it.

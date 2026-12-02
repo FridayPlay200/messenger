@@ -28,6 +28,7 @@
     activeId: null,
     pinned: [],
     reply: null,
+    replyQuote: null,
     editing: null,
     sheetMsg: null,
     lastDay: null,
@@ -35,6 +36,7 @@
     typingUntil: 0,
     typingTimer: null,
     typingSentAt: 0,
+    draftCache: new Map(),
     authMode: 'login',
     uploading: 0,
     pending: [],
@@ -73,6 +75,7 @@
     archivedChats: [],
     archiveOpen: false,
     folder: 'all',
+    folders: [],
     /* group calls: one peer connection per participant */
     peers: new Map(),
     peerAudio: new Map(),
@@ -269,8 +272,8 @@
     if (m.type === 'voice') return 'Voice message';
     if (m.type === 'audio') return m.media && m.media.name ? m.media.name : 'Audio';
     if (m.type === 'file') return m.media ? m.media.name : 'File';
-    if (m.type === 'poll') return 'Poll: ' + (m.poll ? m.poll.question : m.text || '');
-    return m.text || '';
+    if (m.type === 'poll') return 'Poll: ' + plainText(m.poll ? m.poll.question : m.text || '');
+    return plainText(m.text);
   }
   function audioCtx() {
     try {
@@ -417,6 +420,9 @@
   }
   async function notifyMessage(chat, message) {
     if (!chat || !message || !message.sender || message.sender.id === S.me.id) return;
+    /* The sender chose "send without sound", so the receiver gets the bubble, the badge and
+       no banner. The chat-list unread count is bumped by the caller, independent of this. */
+    if (message.silent) return;
     if (!notifySupported() || Notification.permission !== 'granted') return;
     const title = chat.title || 'Nest';
     const prefix = chat.type !== 'dm' && message.sender ? message.sender.displayName + ': ' : '';
@@ -600,6 +606,7 @@
     updateNotifyBanner();
     startUpdateWatch();
     connectSocket();
+    loadFolders();
     /* Service worker + push + stickers are all non-critical. Deferring them keeps the
        first desktop paint independent of SW installs, VAPID keys and media permissions. */
     scheduleIdle(() => {
@@ -1269,6 +1276,12 @@
     }
     if (q) return true; /* search spans every folder */
     if (S.folder === 'all') return true;
+    if (S.folder.indexOf('custom:') === 0) {
+      const id = Number(S.folder.slice(7));
+      const folder = S.folders.find((f) => f.id === id);
+      if (!folder) return true;
+      return !c.archived && folderMatches(folder, c);
+    }
     return folderOf(c) === S.folder;
   }
 
@@ -1496,6 +1509,147 @@
       b.dataset.label = label;
       b.textContent = label + (b.dataset.folder !== 'all' && n ? ' ' + n : '');
     });
+    /* Custom folders are appended after the builtin tabs, once each. They are rebuilt only
+       when the folder list itself changes so a re-render does not reshuffle the tab bar under
+       the user's finger. */
+    wrap.querySelectorAll('button[data-custom]').forEach((b) => b.remove());
+    for (const f of S.folders) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.dataset.folder = 'custom:' + f.id;
+      b.dataset.custom = '1';
+      b.dataset.label = (f.icon ? f.icon + ' ' : '') + f.title;
+      const n = all.filter((c) => folderMatches(f, c)).length;
+      b.textContent = b.dataset.label + (n ? ' ' + n : '');
+      b.classList.toggle('active', S.folder === b.dataset.folder);
+      wrap.appendChild(b);
+    }
+  }
+
+  /* A folder's rule set, evaluated locally against the chat list the client already has. The
+     server never has to know which chat is in which folder, and adding a filter is a client
+     change rather than a schema one. */
+  function folderMatches(folder, c) {
+    const f = (folder && folder.filter) || {};
+    if (Array.isArray(f.chatIds) && f.chatIds.length) return f.chatIds.includes(c.id);
+    if (Array.isArray(f.excludeIds) && f.excludeIds.includes(c.id)) return false;
+    if (Array.isArray(f.types) && f.types.length && !f.types.includes(c.type)) return false;
+    if (f.unread && !(c.unread > 0)) return false;
+    if (f.muted && !c.muted) return false;
+    if (f.excludeMuted && c.muted) return false;
+    return true;
+  }
+
+  async function loadFolders() {
+    try {
+      const data = await api('/api/folders');
+      S.folders = data.folders || [];
+    } catch (err) {
+      S.folders = [];
+    }
+    updateFolderTabs();
+  }
+
+  function openFolderEditor(folder) {
+    const card = document.createElement('div');
+    card.innerHTML = '<h2>' + (folder ? 'Edit folder' : 'New folder') + '</h2>';
+    const titleRow = document.createElement('label');
+    titleRow.className = 'field';
+    titleRow.innerHTML = '<span>Name</span>';
+    const title = document.createElement('input');
+    title.maxLength = 32;
+    title.value = folder ? folder.title : '';
+    title.placeholder = 'Family';
+    titleRow.appendChild(title);
+    card.appendChild(titleRow);
+
+    const iconRow = document.createElement('label');
+    iconRow.className = 'field';
+    iconRow.innerHTML = '<span>Icon (one emoji)</span>';
+    const icon = document.createElement('input');
+    icon.maxLength = 8;
+    icon.value = folder && folder.icon ? folder.icon : '';
+    icon.placeholder = '🏠';
+    iconRow.appendChild(icon);
+    card.appendChild(iconRow);
+
+    const checks = document.createElement('div');
+    checks.className = 'folder-checks';
+    const state = Object.assign({ types: [], unread: false, muted: false, excludeMuted: false }, folder ? folder.filter : {});
+    const typeDefs = [['dm', 'Direct chats'], ['group', 'Groups'], ['channel', 'Channels']];
+    for (const [kind, label] of typeDefs) {
+      const lab = document.createElement('label');
+      lab.className = 'check';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = state.types.includes(kind);
+      cb.addEventListener('change', () => {
+        state.types = typeDefs.map(([k]) => k).filter((k) => (k === kind ? cb.checked : state.types.includes(k)));
+      });
+      lab.appendChild(cb);
+      lab.appendChild(document.createTextNode(' ' + label));
+      checks.appendChild(lab);
+    }
+    const unreadLab = document.createElement('label');
+    unreadLab.className = 'check';
+    const unreadCb = document.createElement('input');
+    unreadCb.type = 'checkbox';
+    unreadCb.checked = !!state.unread;
+    unreadCb.addEventListener('change', () => { state.unread = unreadCb.checked; });
+    unreadLab.appendChild(unreadCb);
+    unreadLab.appendChild(document.createTextNode(' Only unread'));
+    checks.appendChild(unreadLab);
+
+    const mutedLab = document.createElement('label');
+    mutedLab.className = 'check';
+    const mutedCb = document.createElement('input');
+    mutedCb.type = 'checkbox';
+    mutedCb.checked = !!state.muted;
+    mutedCb.addEventListener('change', () => { state.muted = mutedCb.checked; });
+    mutedLab.appendChild(mutedCb);
+    mutedLab.appendChild(document.createTextNode(' Only muted'));
+    checks.appendChild(mutedLab);
+
+    const muteLab = document.createElement('label');
+    muteLab.className = 'check';
+    const muteCb = document.createElement('input');
+    muteCb.type = 'checkbox';
+    muteCb.checked = !!state.excludeMuted;
+    muteCb.addEventListener('change', () => { state.excludeMuted = muteCb.checked; });
+    muteLab.appendChild(muteCb);
+    muteLab.appendChild(document.createTextNode(' Exclude muted'));
+    checks.appendChild(muteLab);
+    card.appendChild(checks);
+
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    actions.appendChild(button(folder ? 'Save' : 'Create', 'primary', async () => {
+      const payload = { title: title.value.trim(), icon: icon.value.trim(), filter: state };
+      if (!payload.title) return toast('Give the folder a name');
+      try {
+        if (folder) await api('/api/folders/' + folder.id, { method: 'PATCH', body: JSON.stringify(payload) });
+        else await api('/api/folders', { method: 'POST', body: JSON.stringify(payload) });
+        await loadFolders();
+        closeModal();
+        toast('Folder saved');
+      } catch (err) { toast(err.message); }
+    }));
+    if (folder) {
+      actions.appendChild(button('Delete', 'danger', async () => {
+        if (!confirm('Delete this folder?')) return;
+        try {
+          await api('/api/folders/' + folder.id, { method: 'DELETE' });
+          if (S.folder === 'custom:' + folder.id) S.folder = 'all';
+          await loadFolders();
+          renderChatList(true);
+          closeModal();
+        } catch (err) { toast(err.message); }
+      }));
+    }
+    actions.appendChild(button('Cancel', '', closeModal));
+    card.appendChild(actions);
+    openModal(card);
+    setTimeout(() => title.focus(), 40);
   }
 
   function setFolder(folder) {
@@ -1570,11 +1724,20 @@
   }
 
   async function openChat(id) {
+    /* Leaving a chat must not carry its half-written text into the next one: the old chat's
+       draft is already saved server-side by the debounce, so the field starts empty and the
+       new chat's draft is fetched below. */
+    flushDraft();
+    const previous = S.activeId;
     S.activeId = id;
     S.reply = null;
+    S.replyQuote = null;
     S.editing = null;
     S.loadingOlder = false;
     clearComposerContext();
+    $('input').value = '';
+    autosize();
+    if (previous && previous !== id) S.draftCache.delete(previous);
     document.body.classList.add('chat-open');
     $('empty').hidden = true;
     $('chat').hidden = false;
@@ -1613,6 +1776,7 @@
       const chat = S.chats.get(id);
       if (chat) chat.unread = 0;
       markRead();
+      applyDraft(id);
       scheduleChatList();
     } catch (err) {
       /* The skeleton must not stay forever: an offline chat opens to an empty pane with the
@@ -1712,6 +1876,231 @@
     }
   }
 
+  /* ------------------------------------------------------------------ */
+  /* rich text: markdown in, entity spans out, entity spans in, DOM out   */
+  /* ------------------------------------------------------------------ */
+  /* Telegram's model: the message is plain text plus a list of {type, offset, length} spans.
+     The server stores spans as JSON and never parses markup, so a phone that does not know a
+     new tag shows the words instead of a broken bubble. The parser below is the only place
+     that reads `**bold**`; the renderer is a pure function of text + spans. */
+  const INLINE_FMT = [
+    { type: 'bold', open: '**', close: '**' },
+    { type: 'bold', open: '__', close: '__' },
+    { type: 'strike', open: '~~', close: '~~' },
+    { type: 'underline', open: '++', close: '++' },
+    { type: 'spoiler', open: '||', close: '||' },
+    { type: 'code', open: '`', close: '`' },
+    { type: 'italic', open: '*', close: '*' },
+    { type: 'italic', open: '_', close: '_' },
+  ].sort((a, b) => b.open.length - a.open.length);
+
+  function parseInline(src, out, ents, base) {
+    const start = base || 0;
+    let i = 0;
+    let buf = '';
+    const flush = () => { if (buf) { out.text += buf; buf = ''; } };
+    const loc = () => start + out.text.length;
+    while (i < src.length) {
+      if (src[i] === '\\' && i + 1 < src.length) {
+        buf += src[i + 1];
+        i += 2;
+        continue;
+      }
+      /* [label](https://…) — checked before the delimiter table so a URL containing `_` or
+         `*` is not chopped in half by the italic rule. */
+      const link = /^\[([^\]\n]{1,400})\]\((https?:\/\/[^\s)]{1,2000})\)/.exec(src.slice(i));
+      if (link) {
+        flush();
+        const offset = loc();
+        out.text += link[1];
+        ents.push({ type: 'link', url: link[2], offset, length: link[1].length });
+        i += link[0].length;
+        continue;
+      }
+      let hit = null;
+      for (const f of INLINE_FMT) {
+        if (!src.startsWith(f.open, i)) continue;
+        const close = src.indexOf(f.close, i + f.open.length);
+        if (close < 0) continue;
+        /* An empty pair is literal text; `****` must not create a zero-length span. */
+        if (close === i + f.open.length) continue;
+        hit = { f, close };
+        break;
+      }
+      if (hit) {
+        flush();
+        const offset = loc();
+        const before = out.text.length;
+        const inner = src.slice(i + hit.f.open.length, hit.close);
+        /* Code and spoiler keep their contents literal; everything else nests. */
+        if (hit.f.type === 'code' || hit.f.type === 'spoiler') out.text += inner;
+        else parseInline(inner, out, ents, start);
+        if (out.text.length > before) {
+          ents.push({ type: hit.f.type, offset, length: out.text.length - before });
+        }
+        i = hit.close + hit.f.close.length;
+        continue;
+      }
+      buf += src[i];
+      i += 1;
+    }
+    flush();
+  }
+
+  /* Block pass: fenced code and `> quote` lines, then the inline pass per line. Kept separate
+     because a fence has to swallow its newlines while inline markers must not cross a line. */
+  function parseMarkdown(input) {
+    const src = String(input || '').replace(/\r\n/g, '\n');
+    const ents = [];
+    let text = '';
+    const lines = src.split('\n');
+    let i = 0;
+    while (i < lines.length) {
+      if (i > 0) text += '\n';
+      const line = lines[i];
+      const fence = /^```([a-z0-9+#-]*)\s*$/i.exec(line.trim());
+      if (fence) {
+        const lang = (fence[1] || '').toLowerCase();
+        i += 1;
+        const body = [];
+        while (i < lines.length && !/^```\s*$/.test(lines[i].trim())) { body.push(lines[i]); i += 1; }
+        i += 1;
+        const offset = text.length;
+        const code = body.join('\n');
+        text += code;
+        if (code) {
+          const ent = { type: 'pre', offset, length: code.length };
+          if (lang) ent.lang = lang;
+          ents.push(ent);
+        }
+        continue;
+      }
+      if (/^>\s?/.test(line)) {
+        const quoted = [];
+        while (i < lines.length && /^>\s?/.test(lines[i])) {
+          quoted.push(lines[i].replace(/^>\s?/, ''));
+          i += 1;
+        }
+        const offset = text.length;
+        const sub = { text: '' };
+        parseInline(quoted.join('\n'), sub, ents, offset);
+        text += sub.text;
+        if (sub.text) ents.push({ type: 'quote', offset, length: sub.text.length });
+        continue;
+      }
+      const sub = { text: '' };
+      parseInline(line, sub, ents, text.length);
+      text += sub.text;
+      i += 1;
+    }
+    return { text, entities: ents.length ? ents : null };
+  }
+
+  /* Markers removed, for previews and notifications — the list row must never show `**`. */
+  function plainText(value) {
+    const src = String(value || '');
+    if (!/[*_~+`|>]/.test(src)) return src;
+    try { return parseMarkdown(src).text; } catch (err) { return src; }
+  }
+
+  const WRAPPERS = {
+    bold: (n) => { const el = document.createElement('b'); el.appendChild(n); return el; },
+    italic: (n) => { const el = document.createElement('i'); el.appendChild(n); return el; },
+    underline: (n) => { const el = document.createElement('u'); el.appendChild(n); return el; },
+    strike: (n) => { const el = document.createElement('s'); el.appendChild(n); return el; },
+    code: (n) => { const el = document.createElement('code'); el.className = 'ic-code'; el.appendChild(n); return el; },
+    spoiler: (n) => {
+      const el = document.createElement('span');
+      el.className = 'spoiler';
+      el.appendChild(n);
+      el.addEventListener('click', (e) => { e.stopPropagation(); el.classList.add('revealed'); });
+      return el;
+    },
+    quote: (n) => {
+      const el = document.createElement('blockquote');
+      el.className = 'quote';
+      el.appendChild(n);
+      el.addEventListener('click', (e) => { e.stopPropagation(); el.classList.toggle('open'); });
+      return el;
+    },
+    link: (n, span) => {
+      const el = document.createElement('a');
+      el.href = span.url;
+      el.target = '_blank';
+      el.rel = 'noopener noreferrer';
+      el.appendChild(n);
+      return el;
+    },
+    emoji: (n, span) => {
+      const el = document.createElement('img');
+      el.className = 'custom-emoji';
+      el.alt = n.nodeValue || '';
+      el.src = '/media/' + span.emojiId;
+      el.draggable = false;
+      return el;
+    },
+    pre: (n, span) => {
+      const pre = document.createElement('pre');
+      pre.className = 'code-block';
+      if (span.lang) pre.dataset.lang = span.lang;
+      const code = document.createElement('code');
+      code.appendChild(n);
+      pre.appendChild(code);
+      const copy = document.createElement('button');
+      copy.type = 'button';
+      copy.className = 'code-copy';
+      copy.textContent = 'Copy';
+      copy.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const raw = code.textContent || '';
+        (navigator.clipboard ? navigator.clipboard.writeText(raw) : Promise.reject())
+          .then(() => { copy.textContent = 'Copied'; setTimeout(() => { copy.textContent = 'Copy'; }, 1400); })
+          .catch(() => toast('Copy failed'));
+      });
+      pre.appendChild(copy);
+      return pre;
+    },
+  };
+
+  /* Boundary walk: split the text at every span edge, then wrap each slice by the spans that
+     fully cover it, innermost first. Nesting falls out of the ordering instead of needing a
+     recursive tree, and no span can ever be rendered twice. */
+  function renderRich(el, m) {
+    const text = String((m && m.text) || '');
+    const spans = Array.isArray(m && m.entities) ? m.entities : [];
+    if (!text) return;
+    const valid = spans.filter((s) => s && s.length > 0 && s.offset >= 0 && s.offset + s.length <= text.length);
+    if (!valid.length) return renderText(el, text);
+
+    const points = new Set([0, text.length]);
+    for (const s of valid) { points.add(s.offset); points.add(s.offset + s.length); }
+    const edges = Array.from(points).sort((a, b) => a - b);
+
+    for (let k = 0; k < edges.length - 1; k += 1) {
+      const from = edges[k];
+      const to = edges[k + 1];
+      if (to <= from) continue;
+      const chunk = text.slice(from, to);
+      const covering = valid
+        .filter((s) => s.offset <= from && s.offset + s.length >= to)
+        .sort((a, b) => a.length - b.length);
+      /* Plain stretches still get @mention highlighting: a formatted message must not lose
+         the one thing the unformatted renderer does. */
+      if (!covering.length && /@[a-z0-9_]{3,24}/i.test(chunk)) {
+        const holder = document.createElement('span');
+        renderText(holder, chunk);
+        for (const child of Array.from(holder.childNodes)) el.appendChild(child);
+        continue;
+      }
+      let node = document.createTextNode(chunk);
+      for (const span of covering) {
+        const wrap = WRAPPERS[span.type];
+        if (wrap) node = wrap(node, span);
+      }
+      el.appendChild(node);
+    }
+  }
+
   /* `tail` is what gives a bubble its pointed corner, so a run of messages from one person
      reads as one block instead of a stack of isolated quotes. */
   function buildMessage(m, grouped, tail) {
@@ -1756,8 +2145,16 @@
       const who = document.createElement('b');
       who.textContent = m.reply.sender;
       const txt = document.createElement('span');
-      txt.textContent = m.reply.type === 'text' ? (m.reply.text || '') : summary(m.reply);
+      txt.textContent = m.reply.type === 'text' ? plainText(m.reply.text) : summary(m.reply);
       quote.appendChild(who);
+      /* A reply can quote a specific substring. When it does, the quoted words are shown in
+         place of the whole message, which is what makes "answer this sentence" work. */
+      if (m.quoteText) {
+        const q = document.createElement('q');
+        q.className = 'reply-quote-part';
+        q.textContent = m.quoteText;
+        quote.appendChild(q);
+      }
       quote.appendChild(txt);
       quote.addEventListener('click', () => scrollToMessage(m.reply.id));
       bubble.appendChild(quote);
@@ -1770,7 +2167,15 @@
     if (m.text && m.type !== 'poll') {
       const txt = document.createElement('div');
       txt.className = 'msg-text';
-      renderText(txt, m.text);
+      renderRich(txt, m);
+      /* Muted messages get a tiny bell-off mark, so a silenced send is visible to the reader
+         too, not only to the sender. */
+      if (m.silent) {
+        const s = document.createElement('span');
+        s.className = 'silent-mark';
+        s.innerHTML = icon('bell-off');
+        txt.appendChild(s);
+      }
       bubble.appendChild(txt);
     }
 
@@ -1778,7 +2183,22 @@
       const wrap = document.createElement('div');
       wrap.className = 'msg-media';
       const url = '/media/' + m.media.id;
-      if (m.media.kind === 'image') {
+      if (m.viewOnce === 'consumed') {
+        /* The bytes are still on disk but this reader has already opened them once. Say so
+           instead of drawing a broken image or, worse, serving it again. */
+        const box = document.createElement('div');
+        box.className = 'view-once spent';
+        box.innerHTML = icon('clock') + '<span>Opened</span>';
+        wrap.appendChild(box);
+      } else if (m.viewOnce === 'opened') {
+        /* Mid-open: the POST is in flight, so no second tap and no flash of the burned tile. */
+        const box = document.createElement('div');
+        box.className = 'view-once spent';
+        box.innerHTML = '<span class="spin"></span><span>Opening…</span>';
+        wrap.appendChild(box);
+      } else if (m.viewOnce) {
+        wrap.appendChild(buildViewOnce(m, url));
+      } else if (m.media.kind === 'image') {
         const img = document.createElement('img');
         img.src = url;
         img.alt = m.media.name || 'image';
@@ -1918,6 +2338,138 @@
 
     attachSwipeReply(row, m);
     return row;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* view-once media                                                     */
+  /* ------------------------------------------------------------------ */
+  /* A blurred tile that only fetches the bytes after a tap, and tells the server the moment
+     it does so the same reader can never open it twice. The sender is exempt: burning your
+     own upload while sending it is not a feature. */
+  function buildViewOnce(m, url) {
+    const own = m.sender && m.sender.id === S.me.id;
+    const box = document.createElement('button');
+    box.type = 'button';
+    box.className = 'view-once';
+    if (own) box.classList.add('own');
+    box.innerHTML = icon('clock') + '<span>' + (own ? 'View once · sent' : 'View once') + '</span>';
+    box.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      if (own) {
+        if (m.media.kind === 'image') openLightbox(url);
+        return;
+      }
+      /* The local state flips immediately so the tile cannot be tapped twice while the POST
+         is in flight; the server is the authority and a failure rolls the tile back. */
+      const arr = S.messages.get(S.activeId) || [];
+      const found = arr.find((x) => String(x.id) === String(m.id));
+      if (found) { found.viewOnce = 'opened'; replaceNode(found); }
+      try { await api('/api/messages/' + m.id + '/viewed', { method: 'POST' }); }
+      catch (err) {
+        if (found) { found.viewOnce = true; replaceNode(found); }
+        return toast('This message could not be opened');
+      }
+      if (found) { found.viewOnce = 'consumed'; replaceNode(found); }
+      /* The viewer opens inside the server's grace window: the bytes are still served for the
+         minute after the burn so this one open can finish, then the URL answers 410. */
+      if (m.media.kind === 'image') {
+        openLightbox(url);
+        setTimeout(() => {
+          if ($('lightbox').hidden) return;
+          $('lightbox').hidden = true;
+          $('lightboxImg').src = '';
+        }, 8000);
+      } else {
+        openFilePreview(m);
+      }
+    });
+    return box;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* message effects                                                     */
+  /* ------------------------------------------------------------------ */
+  /* Canvas confetti/embers/hearts, drawn over the message list. Purely decorative, so it
+     skips entirely with prefers-reduced-motion and never delays the message itself. */
+  const EFFECT_STYLE = {
+    confetti: { colors: ['#ff5c8a', '#ffd166', '#6ee7a8', '#6ab7ff', '#c084fc'], shape: 'rect', count: 90 },
+    hearts: { colors: ['#ff5c8a', '#ff8fab', '#ffc2d4'], shape: 'heart', count: 46 },
+    fire: { colors: ['#ff9f43', '#ff6b35', '#ffd166', '#ff4d6d'], shape: 'circle', count: 70, up: true },
+    fireworks: { colors: ['#ffd166', '#6ab7ff', '#ff5c8a', '#6ee7a8'], shape: 'spark', count: 110 },
+    thumbs: { colors: ['#ffd166', '#6ab7ff', '#ffffff'], shape: 'thumb', count: 40 },
+    party: { colors: ['#ff5c8a', '#6ab7ff', '#ffd166', '#6ee7a8', '#c084fc'], shape: 'rect', count: 110 },
+  };
+
+  function playEffect(name) {
+    const cfg = EFFECT_STYLE[name];
+    if (!cfg) return;
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    const host = $('messages') || document.body;
+    const canvas = document.createElement('canvas');
+    canvas.className = 'msg-effect';
+    const rect = host.getBoundingClientRect();
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    canvas.width = Math.max(1, Math.round(rect.width * dpr));
+    canvas.height = Math.max(1, Math.round(rect.height * dpr));
+    canvas.style.width = rect.width + 'px';
+    canvas.style.height = rect.height + 'px';
+    host.appendChild(canvas);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) { canvas.remove(); return; }
+    ctx.scale(dpr, dpr);
+    const w = rect.width;
+    const h = rect.height;
+    const bits = [];
+    for (let i = 0; i < cfg.count; i += 1) {
+      bits.push({
+        x: w * (0.1 + Math.random() * 0.8),
+        y: cfg.up ? h : -20 - Math.random() * 60,
+        vx: (Math.random() - 0.5) * (cfg.up ? 1.6 : 2.6),
+        vy: cfg.up ? -(1.6 + Math.random() * 2.4) : 1.8 + Math.random() * 3.2,
+        size: 4 + Math.random() * 8,
+        rot: Math.random() * Math.PI * 2,
+        vr: (Math.random() - 0.5) * 0.3,
+        color: cfg.colors[Math.floor(Math.random() * cfg.colors.length)],
+      });
+    }
+    let frame = 0;
+    const max = 130;
+    const draw = () => {
+      ctx.clearRect(0, 0, w, h);
+      for (const b of bits) {
+        b.x += b.vx;
+        b.y += b.vy;
+        b.vy += cfg.up ? 0.06 : 0.05;
+        b.rot += b.vr;
+        ctx.save();
+        ctx.translate(b.x, b.y);
+        ctx.rotate(b.rot);
+        ctx.fillStyle = b.color;
+        if (cfg.shape === 'heart') {
+          ctx.beginPath();
+          const s = b.size / 2;
+          ctx.moveTo(0, s * 0.6);
+          ctx.bezierCurveTo(s, -s * 0.3, s * 0.5, -s, 0, -s * 0.4);
+          ctx.bezierCurveTo(-s * 0.5, -s, -s, -s * 0.3, 0, s * 0.6);
+          ctx.fill();
+        } else if (cfg.shape === 'circle' || cfg.shape === 'spark') {
+          ctx.beginPath();
+          ctx.arc(0, 0, b.size / 2, 0, Math.PI * 2);
+          ctx.fill();
+        } else if (cfg.shape === 'thumb') {
+          ctx.font = Math.round(b.size * 2.4) + 'px system-ui, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText('👍', 0, 0);
+        } else {
+          ctx.fillRect(-b.size / 2, -b.size / 4, b.size, b.size / 2);
+        }
+        ctx.restore();
+      }
+      frame += 1;
+      if (frame < max) requestAnimationFrame(draw);
+      else canvas.remove();
+    };
+    requestAnimationFrame(draw);
   }
 
   /* ------------------------------------------------------------------ */
@@ -2248,6 +2800,20 @@
     }
     card.appendChild(walls);
 
+    const folderLabel = document.createElement('div');
+    folderLabel.className = 'muted';
+    folderLabel.style.margin = '16px 0 6px';
+    folderLabel.textContent = 'Folders';
+    card.appendChild(folderLabel);
+
+    const folderRow = document.createElement('div');
+    folderRow.className = 'row';
+    folderRow.appendChild(button('New folder', 'small', () => openFolderEditor(null)));
+    if (S.folders.length) {
+      folderRow.appendChild(button('Edit “' + S.folders[0].title + '”', 'small ghost', () => openFolderEditor(S.folders[0])));
+    }
+    card.appendChild(folderRow);
+
     const actions = document.createElement('div');
     actions.className = 'actions';
     actions.style.marginTop = '16px';
@@ -2263,8 +2829,7 @@
      browser's scroll, and only a clearly horizontal drag moves a bubble. */
   function attachSwipeReply(row, m) {
     if (row._swipe) return;
-    row._swipe = true;
-    let startX = 0;
+    row._swipe = true;    let startX = 0;
     let startY = 0;
     let active = false;
     let axis = 0;
@@ -2648,6 +3213,9 @@
      re-requested on return — but only if something still needs it. */
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && wake.want) acquireWakeLock();
+    /* A draft typed just before the phone was locked must not depend on a 700 ms timer that
+       the frozen tab never fires. */
+    if (document.visibilityState === 'hidden') flushDraft();
   });
 
   function buildAudioPlayer(url, media, opts) {
@@ -2774,6 +3342,11 @@
     speed.addEventListener('click', () => {
       speedIndex = (speedIndex + 1) % speeds.length;
       const rate = speeds[speedIndex];
+      /* Playing a voice note at 2× must not turn the speaker into a chipmunk; every browser
+         that supports the property supports this, and the prefixed one covers old Firefox. */
+      audio.preservesPitch = true;
+      audio.mozPreservesPitch = true;
+      audio.webkitPreservesPitch = true;
       audio.playbackRate = rate;
       speed.textContent = rate + 'x';
     });
@@ -3430,6 +4003,23 @@
     if (previous) caption.value = previous.value;
     card.appendChild(caption);
 
+    /* View-once applies to the attachment, so it belongs on the preview card, not in the
+       attach sheet. Turning it on for text-only messages is meaningless and is refused
+       server-side anyway. */
+    const onceOnly = S.pending.every((p) => p.kind === 'image' || p.kind === 'video');
+    if (onceOnly && S.pending.length) {
+      const onceRow = document.createElement('label');
+      onceRow.className = 'check';
+      onceRow.style.margin = '4px 0 8px';
+      const onceCb = document.createElement('input');
+      onceCb.type = 'checkbox';
+      onceCb.checked = !!COMPOSER.viewOnce;
+      onceCb.addEventListener('change', () => { COMPOSER.viewOnce = onceCb.checked; });
+      onceRow.appendChild(onceCb);
+      onceRow.appendChild(document.createTextNode(' Send as view-once'));
+      card.appendChild(onceRow);
+    }
+
     const actions = document.createElement('div');
     actions.className = 'preview-actions';
     const more = button('Add more', 'ghost', () => $('fileInput').click());
@@ -3496,9 +4086,10 @@
     return data.media;
   }
 
-  async function sendMediaMessage(media, type, text, replyTo, chatId) {
+  async function sendMediaMessage(media, type, text, replyTo, chatId, opts) {
     const target = chatId || S.activeId;
     if (!target) throw new Error('Open a chat first');
+    const flags = opts || takeComposerFlags();
     const payload = {
       chatId: target,
       type,
@@ -3506,6 +4097,9 @@
       mediaId: media.id,
       replyTo: replyTo || null,
       clientId: uid(),
+      silent: !!flags.silent,
+      effect: flags.effect || null,
+      viewOnce: !!flags.viewOnce,
     };
     if (S.socket && S.socket.connected) {
       return new Promise((resolve, reject) => {
@@ -3525,7 +4119,7 @@
   /* Send a recorded blob straight to the chat. Voice notes and video notes never go through
      the attachment preview: Telegram-like behaviour is "release → it is in the chat", and
      the preview card was the place where slow mobile uploads looked like a failure. */
-  async function sendRecordedBlob(blob, kind, name, extra) {
+  async function sendRecordedBlob(blob, kind, name, extra, opts) {
     const chatId = S.activeId;
     if (!chatId) return toast('Open a chat first');
     const label = kind === 'video_note' ? 'Video message' : kind === 'voice' ? 'Voice message' : 'File';
@@ -3533,7 +4127,7 @@
     S.uploading += 1;
     try {
       const media = await uploadMedia(blob, kind, name, extra);
-      await sendMediaMessage(media, kind === 'voice' ? 'voice' : kind === 'video_note' ? 'video_note' : kind, '', null, chatId);
+      await sendMediaMessage(media, kind === 'voice' ? 'voice' : kind === 'video_note' ? 'video_note' : kind, '', null, chatId, opts || null);
     } catch (err) {
       toast(label + ': ' + (err.message || 'upload failed'));
     } finally {
@@ -3565,6 +4159,9 @@
     const captionEl = $('previewCaption');
     const caption = captionEl ? captionEl.value.trim() : '';
     const reply = S.reply;
+    /* Captured before the loop clears composer state: every attachment in one batch keeps
+       the flags that were on the preview card when Send was tapped. */
+    const flags = takeComposerFlags();
     S.pending = [];
     closeModal();
     clearComposerContext();
@@ -3601,7 +4198,7 @@
         }
         if (kind === 'audio') type = 'audio';
         const media = await uploadMedia(blob, kind, name, extra);
-        await sendMediaMessage(media, type, i === 0 ? caption : '', i === 0 && reply ? reply.id : null, chatId);
+        await sendMediaMessage(media, type, i === 0 ? caption : '', i === 0 && reply ? reply.id : null, chatId, flags);
       } catch (err) {
         toast((item.name || 'File') + ': ' + (err.message || 'Upload failed'));
       } finally {
@@ -3634,6 +4231,7 @@
 
   function clearComposerContext() {
     S.reply = null;
+    S.replyQuote = null;
     S.editing = null;
     $('replyBar').hidden = true;
     $('input').placeholder = 'Message';
@@ -3649,7 +4247,7 @@
     } else if (S.reply) {
       bar.hidden = false;
       $('replyTitle').textContent = 'Reply to ' + S.reply.sender.displayName;
-      $('replyText').textContent = summary(S.reply);
+      $('replyText').textContent = S.replyQuote ? '“' + S.replyQuote + '”' : summary(S.reply);
       $('input').placeholder = 'Reply…';
     } else {
       bar.hidden = true;
@@ -3657,17 +4255,336 @@
     }
   }
 
+  /* Composer state that is not the text itself: the effect picked for the next send, and
+     whether that send is silent. Both reset after a send, because carrying "confetti" into
+     the next message by accident is exactly the kind of thing that annoys a group. */
+  const COMPOSER = { effect: null, silent: false, scheduleAt: null, viewOnce: false };
+
+  /* Read the per-send switches and clear them in one place. A batch of attachments keeps the
+     flags it was composed with; the next message starts neutral. */
+  function takeComposerFlags() {
+    const flags = { silent: COMPOSER.silent, effect: COMPOSER.effect, viewOnce: COMPOSER.viewOnce };
+    COMPOSER.silent = false;
+    COMPOSER.effect = null;
+    COMPOSER.viewOnce = false;
+    $('sendBtn').classList.remove('silent', 'effect');
+    return flags;
+  }
+
+  /* Cloud draft: debounced so typing does not cost one request per keystroke, and flushed on
+     chat switch so leaving a half-written message does not lose it. */
+  let draftTimer = 0;
+  let draftPending = null;
+
+  function draftRequest(chatId, text) {
+    const body = { text, replyTo: text.trim() && S.reply ? S.reply.id : null };
+    fetch('/api/chats/' + chatId + '/draft', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + S.token },
+      body: JSON.stringify(body),
+      keepalive: true,
+    }).catch(() => {});
+  }
+
+  function saveDraft(chatId, text) {
+    if (!chatId) return;
+    clearTimeout(draftTimer);
+    draftPending = { chatId, text };
+    if (!text.trim()) {
+      draftPending = null;
+      draftRequest(chatId, '');
+      return;
+    }
+    draftTimer = setTimeout(() => {
+      const pending = draftPending;
+      draftPending = null;
+      if (pending) draftRequest(pending.chatId, pending.text);
+    }, 700);
+  }
+
+  /* Called when the chat is left or the tab is hidden: a 700 ms debounce that fires after the
+     page is gone would lose the sentence. */
+  function flushDraft() {
+    clearTimeout(draftTimer);
+    const pending = draftPending;
+    draftPending = null;
+    if (pending) draftRequest(pending.chatId, pending.text);
+  }
+
+  /* Drafts are cached per chat for the session so flipping between two chats does not cost a
+     round trip each time. The cache is only ever filled from the server. */
+  async function applyDraft(chatId) {
+    try {
+      let draft = S.draftCache.get(chatId);
+      if (draft === undefined) {
+        const data = await api('/api/drafts');
+        for (const d of data.drafts || []) S.draftCache.set(d.chatId, d);
+        draft = S.draftCache.get(chatId) || null;
+        if (S.activeId !== chatId) return;
+      }
+      const ta = $('input');
+      if (!draft || !draft.text || (ta.value && ta.value.trim())) return;
+      ta.value = draft.text;
+      autosize();
+      if (!S.reply && draft.replyTo) {
+        const arr = S.messages.get(chatId) || [];
+        const target = arr.find((m) => Number(m.id) === Number(draft.replyTo));
+        if (target) startReply(target);
+      }
+    } catch (err) { /* a missing draft is not an error worth showing */ }
+  }
+
+  /* Apply markdown markers around the selection (or the word at the caret). The toolbar and
+     the Ctrl+B/I shortcuts both come through here, so they always behave the same. */
+  const FMT_MARKERS = {
+    bold: ['**', '**'],
+    italic: ['*', '*'],
+    underline: ['++', '++'],
+    strike: ['~~', '~~'],
+    code: ['`', '`'],
+    spoiler: ['||', '||'],
+  };
+  function wrapSelection(kind) {
+    const ta = $('input');
+    if (!ta) return;
+    const start = ta.selectionStart;
+    const end = ta.selectionEnd;
+    if (kind === 'link') {
+      const sel = ta.value.slice(start, end) || 'link';
+      const url = prompt('Link address', 'https://');
+      if (!url || !/^https?:\/\//i.test(url)) return;
+      const insert = '[' + sel + '](' + url + ')';
+      ta.setRangeText(insert, start, end, 'end');
+      ta.focus();
+      saveDraft(S.activeId, ta.value);
+      return;
+    }
+    if (kind === 'quote') {
+      const lineStart = ta.value.lastIndexOf('\n', start - 1) + 1;
+      ta.setRangeText('> ', lineStart, lineStart, 'end');
+      ta.focus();
+      saveDraft(S.activeId, ta.value);
+      return;
+    }
+    const pair = FMT_MARKERS[kind];
+    if (!pair) return;
+    const sel = ta.value.slice(start, end);
+    const insert = pair[0] + sel + pair[1];
+    ta.setRangeText(insert, start, end, sel ? 'end' : 'end');
+    if (!sel) {
+      ta.selectionStart = start + pair[0].length;
+      ta.selectionEnd = start + pair[0].length;
+    }
+    ta.focus();
+    saveDraft(S.activeId, ta.value);
+  }
+
+  /* A draft is cloud state, so it is fetched when the chat opens rather than with the chat
+     list. If the local field already has text (the user started typing during the fetch), the
+     local text wins: never overwrite what someone is actively writing. */
+  async function applyDraft(chatId) {
+    try {
+      const data = await api('/api/drafts');
+      if (S.activeId !== chatId) return;
+      const draft = (data.drafts || []).find((d) => d.chatId === chatId);
+      const ta = $('input');
+      if (!draft || !draft.text || (ta.value && ta.value.trim())) return;
+      ta.value = draft.text;
+      autosize();
+      if (!S.reply && draft.replyTo) {
+        const arr = S.messages.get(chatId) || [];
+        const target = arr.find((m) => Number(m.id) === Number(draft.replyTo));
+        if (target) startReply(target);
+      }
+    } catch (err) { /* a missing draft is not an error worth showing */ }
+  }
+
+  /* Long-press on Send opens the effect picker; a tap sends normally. The timer is what tells
+     the two apart, and the click that follows a long press is swallowed once. */
+  let sendHoldTimer = 0;
+  let sendHoldFired = false;
+  function wireSendButton() {
+    const btn = $('sendBtn');
+    if (!btn) return;
+    btn.addEventListener('pointerdown', () => {
+      sendHoldFired = false;
+      sendHoldTimer = setTimeout(() => {
+        sendHoldFired = true;
+        openEffectPicker();
+      }, 460);
+    });
+    const cancel = () => clearTimeout(sendHoldTimer);
+    btn.addEventListener('pointerup', cancel);
+    btn.addEventListener('pointerleave', cancel);
+    btn.addEventListener('pointercancel', cancel);
+    btn.addEventListener('click', (e) => {
+      if (!sendHoldFired) return;
+      e.preventDefault();
+      e.stopPropagation();
+      sendHoldFired = false;
+    }, true);
+  }
+
+  /* One table drives the picker, the send button title and the outbox badge, so the three
+     cannot drift apart. */
+  const EFFECTS_UI = [
+    ['confetti', 'Confetti', '🎉'], ['hearts', 'Hearts', '❤️'], ['fire', 'Fire', '🔥'],
+    ['fireworks', 'Fireworks', '🎆'], ['thumbs', 'Thumbs up', '👍'], ['party', 'Party', '🥳'],
+  ];
+  const EFFECT_LABEL = Object.fromEntries(EFFECTS_UI.map(([id, label]) => [id, label]));
+
+  function openEffectPicker() {
+    const card = document.createElement('div');
+    card.innerHTML = '<h2>Send with effect</h2><p class="muted">The animation plays for everyone when the message arrives.</p>';
+    const grid = document.createElement('div');
+    grid.className = 'effect-grid';
+    for (const [id, label, emoji] of EFFECTS_UI) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'effect-btn';
+      b.innerHTML = '<span class="fx-emoji">' + emoji + '</span><span>' + label + '</span>';
+      b.addEventListener('click', () => {
+        COMPOSER.effect = id;
+        $('sendBtn').classList.add('effect');
+        $('sendBtn').title = label + ' effect — send now';
+        closeModal();
+        sendText();
+      });
+      grid.appendChild(b);
+    }
+    card.appendChild(grid);
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    actions.appendChild(button('Send without effect', 'ghost', () => {
+      COMPOSER.effect = null;
+      $('sendBtn').classList.remove('effect');
+      closeModal();
+      sendText();
+    }));
+    actions.appendChild(button('Cancel', '', closeModal));
+    card.appendChild(actions);
+    openModal(card);
+  }
+
+  function openSchedulePicker() {
+    const card = document.createElement('div');
+    card.innerHTML = '<h2>Schedule message</h2>';
+    const grid = document.createElement('div');
+    grid.className = 'effect-grid';
+    const presets = [
+      ['In 5 minutes', 5 * 60e3],
+      ['In 30 minutes', 30 * 60e3],
+      ['In 1 hour', 60 * 60e3],
+      ['Tomorrow 9:00', null],
+    ];
+    const commit = (at) => {
+      if (!at || at < Date.now() + 5000) return toast('Pick a time at least a minute ahead');
+      /* Arm nothing when there is nothing to send: leaving scheduleAt set would silently park
+         the user's next message instead of sending it. */
+      if (!$('input').value.trim()) return toast('Type the message first');
+      COMPOSER.scheduleAt = at;
+      closeModal();
+      sendText();
+    };
+    for (const [label, delta] of presets) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'effect-btn';
+      b.innerHTML = '<span class="fx-emoji">🕒</span><span>' + label + '</span>';
+      b.addEventListener('click', () => {
+        let at;
+        if (delta) at = Date.now() + delta;
+        else {
+          const d = new Date();
+          d.setDate(d.getDate() + 1);
+          d.setHours(9, 0, 0, 0);
+          at = d.getTime();
+        }
+        commit(at);
+      });
+      grid.appendChild(b);
+    }
+    card.appendChild(grid);
+
+    /* A phone has no native datetime picker worth trusting, so this is a plain
+       datetime-local input with the server's own minimum enforced on submit. */
+    const field = document.createElement('label');
+    field.className = 'field';
+    field.innerHTML = '<span>Or pick a date and time</span>';
+    const when = document.createElement('input');
+    when.type = 'datetime-local';
+    const soon = new Date(Date.now() + 60 * 60e3);
+    soon.setSeconds(0, 0);
+    when.value = new Date(soon.getTime() - soon.getTimezoneOffset() * 60e3).toISOString().slice(0, 16);
+    field.appendChild(when);
+    card.appendChild(field);
+
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    actions.appendChild(button('Schedule', 'primary', () => commit(new Date(when.value).getTime())));
+    actions.appendChild(button('Cancel', '', closeModal));
+    card.appendChild(actions);
+    openModal(card);
+  }
+
+  async function openScheduledList() {
+    let data;
+    try { data = await api('/api/scheduled'); } catch (err) { return toast(err.message); }
+    const card = document.createElement('div');
+    card.innerHTML = '<h2>Scheduled messages</h2>';
+    if (!data.scheduled.length) {
+      const p = document.createElement('p');
+      p.className = 'muted';
+      p.textContent = 'Nothing scheduled.';
+      card.appendChild(p);
+    }
+    for (const item of data.scheduled) {
+      const row = document.createElement('div');
+      row.className = 'sched-row';
+      const chat = S.chats.get(item.chatId);
+      /* Badges mirror the bubble marks: a message that will arrive silently, or with an
+         animation, should say so in the outbox before it fires, not after. */
+      const marks = [];
+      if (item.silent) marks.push(icon('bell-off'));
+      if (item.effect) marks.push('<span>' + esc(EFFECT_LABEL[item.effect] || item.effect) + '</span>');
+      if (item.quoteText) marks.push('<span>quoting “' + esc(item.quoteText.slice(0, 40)) + '”</span>');
+      const body = document.createElement('div');
+      body.className = 'grow';
+      body.innerHTML = '<div>' + esc(item.text ? plainText(item.text) : 'Media') + '</div>' +
+        (marks.length ? '<div class="sched-marks">' + marks.join(' ') + '</div>' : '') +
+        '<div class="muted">' + esc(chat ? chat.title : 'Chat') + ' · ' +
+        new Date(item.sendAt).toLocaleString() + '</div>';
+      row.appendChild(body);
+      row.appendChild(button('Cancel', 'small danger', async () => {
+        try {
+          await api('/api/scheduled/' + item.id, { method: 'DELETE' });
+          openScheduledList();
+        } catch (err) { toast(err.message); }
+      }));
+      card.appendChild(row);
+    }
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    actions.appendChild(button('Close', '', closeModal));
+    card.appendChild(actions);
+    openModal(card);
+  }
+
   async function sendText() {
     const input = $('input');
-    const text = input.value.trim();
-    if (!text) return;
+    const raw = input.value.trim();
+    if (!raw) return;
+
+    const parsed = parseMarkdown(raw);
+    const text = parsed.text;
+    if (!text.trim()) return;
 
     if (S.editing) {
       const target = S.editing;
       try {
         await api('/api/messages/' + target.id, {
           method: 'PATCH',
-          body: JSON.stringify({ text }),
+          body: JSON.stringify({ text, entities: parsed.entities }),
         });
         input.value = '';
         autosize();
@@ -3680,6 +4597,11 @@
     const chatId = S.activeId;
     const reply = S.reply;
     const clientId = uid();
+    const flags = takeComposerFlags();
+    const effect = flags.effect;
+    const silent = flags.silent;
+    const scheduledAt = COMPOSER.scheduleAt;
+    COMPOSER.scheduleAt = null;
     const temp = {
       id: 'tmp-' + clientId,
       clientId,
@@ -3688,6 +4610,9 @@
       sender: { id: S.me.id, username: S.me.username, displayName: S.me.displayName, color: S.me.color },
       type: 'text',
       text,
+      entities: parsed.entities,
+      silent,
+      effect,
       reply: reply ? {
         id: reply.id,
         seq: reply.seq,
@@ -3695,9 +4620,11 @@
         type: reply.type,
         sender: reply.sender.displayName,
       } : null,
+      quoteText: S.replyQuote || null,
       reactions: [],
       createdAt: Date.now(),
-      pending: true,
+      pending: !scheduledAt,
+      scheduled: !!scheduledAt,
     };
 
     const arr = S.messages.get(chatId) || [];
@@ -3709,27 +4636,55 @@
     input.value = '';
     autosize();
     clearComposerContext();
+    saveDraft(chatId, '');
+    S.draftCache.delete(chatId);
 
+    if (scheduledAt) {
+      try {
+        await api('/api/chats/' + chatId + '/messages', {
+          method: 'POST',
+          body: JSON.stringify({
+            type: 'text',
+            text,
+            entities: parsed.entities,
+            replyTo: reply ? reply.id : null,
+            clientId,
+            silent,
+            effect,
+            quoteText: temp.quoteText,
+            scheduledAt,
+          }),
+        });
+        removeFromLocal(temp.id);
+        toast('Scheduled for ' + new Date(scheduledAt).toLocaleString());
+      } catch (err) {
+        removeFromLocal(temp.id);
+        toast(err.message);
+      }
+      return;
+    }
+
+    const payload = {
+      type: 'text', text, entities: parsed.entities,
+      replyTo: reply ? reply.id : null, clientId, silent, effect,
+      quoteText: temp.quoteText,
+    };
     if (!S.socket || !S.socket.connected) {
-      const payload = { type: 'text', text, replyTo: reply ? reply.id : null, clientId };
       await deliverText(temp, chatId, payload);
       return;
     }
 
-    S.socket.emit('message:send', {
-      chatId,
-      type: 'text',
-      text,
-      replyTo: reply ? reply.id : null,
-      clientId,
-    }, (ack) => {
+    S.socket.emit('message:send', Object.assign({ chatId }, payload), (ack) => {
       if (!ack || !ack.ok) {
         temp.pending = false;
         temp.failed = true;
-        temp.sendPayload = { type: 'text', text, replyTo: reply ? reply.id : null, clientId };
+        temp.sendPayload = payload;
         replaceNode(temp);
         toast((ack && ack.error) || 'Send failed');
+        return;
       }
+      /* The send actually reached the server, so this is the moment the effect is honest. */
+      if (effect) playEffect(effect);
     });
   }
 
@@ -5763,9 +6718,10 @@
   }
 
   /* Shared by the reply action and swipe-to-reply. */
-  function startReply(m) {
+  function startReply(m, quote) {
     if (!m) return;
     S.reply = m;
+    S.replyQuote = quote || null;
     S.editing = null;
     showComposerContext();
     try { $('input').focus({ preventScroll: true }); } catch (e) { /* ignore */ }
@@ -5776,7 +6732,10 @@
     if (!m) return;
     closeSheet();
     if (act === 'reply') {
-      startReply(m);
+      /* A selected phrase inside the message means the user wants to answer that phrase;
+         otherwise reply to the whole message. */
+      const sel = String(window.getSelection ? window.getSelection().toString() : '').trim();
+      startReply(m, sel && sel.length <= 400 ? sel : null);
     } else if (act === 'copy') {
       try { await navigator.clipboard.writeText(m.text || ''); toast('Copied'); }
       catch (e) { toast('Copy failed'); }
@@ -5790,6 +6749,7 @@
     } else if (act === 'edit') {
       S.editing = m;
       S.reply = null;
+      S.replyQuote = null;
       $('input').value = m.text || '';
       autosize();
       showComposerContext();
@@ -6552,6 +7512,28 @@
   function openForward(m) {
     const card = document.createElement('div');
     card.innerHTML = '<h2>Forward to…</h2>';
+
+    /* Telegram's two switches. They are read at tap time, so the user can flip them after
+       choosing the chat order in their head without the dialog closing. */
+    const switches = document.createElement('div');
+    switches.className = 'folder-checks';
+    const hideLab = document.createElement('label');
+    hideLab.className = 'check';
+    const hideCb = document.createElement('input');
+    hideCb.type = 'checkbox';
+    hideLab.appendChild(hideCb);
+    hideLab.appendChild(document.createTextNode(' Hide sender name'));
+    switches.appendChild(hideLab);
+    const stripLab = document.createElement('label');
+    stripLab.className = 'check';
+    const stripCb = document.createElement('input');
+    stripCb.type = 'checkbox';
+    stripCb.disabled = !m.text;
+    stripLab.appendChild(stripCb);
+    stripLab.appendChild(document.createTextNode(' Remove caption'));
+    switches.appendChild(stripLab);
+    card.appendChild(switches);
+
     const list = document.createElement('div');
     for (const c of S.chats.values()) {
       const row = document.createElement('button');
@@ -6569,10 +7551,10 @@
         try {
           await api('/api/messages/' + m.id + '/forward', {
             method: 'POST',
-            body: JSON.stringify({ chatId: c.id }),
+            body: JSON.stringify({ chatId: c.id, hideSender: hideCb.checked, stripCaption: stripCb.checked }),
           });
           closeModal();
-          toast('Forwarded');
+          toast(hideCb.checked ? 'Forwarded without the author' : 'Forwarded');
         } catch (err) { toast(err.message); }
       });
       list.appendChild(row);
@@ -6972,6 +7954,7 @@
     );
     actions.appendChild(notifyBtn);
     actions.appendChild(button('Appearance', '', openAppearance));
+    actions.appendChild(button('Scheduled messages', '', openScheduledList));
     actions.appendChild(button('Log out', 'danger', logout));
     actions.appendChild(button('Close', '', closeModal));
     card.appendChild(actions);
@@ -8365,7 +9348,7 @@
         markRead();
       } else if (isNew && message.sender && message.sender.id !== S.me.id && message.type !== 'system') {
         chat.unread = (chat.unread || 0) + 1;
-        sfx('msg');
+        if (!message.silent) sfx('msg');
         notifyMessage(chat, message);
       }
     }
@@ -8373,6 +9356,9 @@
     if (chatId === S.activeId) {
       if (isNew) appendMessage(message);
       else replaceNode(message);
+      /* A message that arrives from someone else celebrates here. The sender's own echo is a
+         replace of the optimistic bubble, so their effect plays on the ack below. */
+      if (isNew && message.effect && message.sender.id !== S.me.id) playEffect(message.effect);
     }
     scheduleChatList();
   }
@@ -8564,6 +9550,33 @@
       const b = e.target.closest('button[data-folder]');
       if (b) setFolder(b.dataset.folder);
     });
+    /* Right-click (desktop) or long-press (phone) a custom tab to edit it. contextmenu covers
+       the desktop and Android's own long-press; iOS Safari never fires it, so the pointer
+       timer below is what makes the gesture work there. */
+    let tabPress = 0;
+    const clearTabPress = () => clearTimeout(tabPress);
+    $('folderTabs').addEventListener('pointerdown', (e) => {
+      const b = e.target.closest('button[data-folder^="custom:"]');
+      if (!b) return;
+      clearTimeout(tabPress);
+      tabPress = setTimeout(() => {
+        const id = Number(b.dataset.folder.slice(7));
+        const folder = S.folders.find((f) => f.id === id);
+        if (folder) openFolderEditor(folder);
+      }, 550);
+    });
+    $('folderTabs').addEventListener('pointerup', clearTabPress);
+    $('folderTabs').addEventListener('pointercancel', clearTabPress);
+    $('folderTabs').addEventListener('pointerleave', clearTabPress);
+    $('folderTabs').addEventListener('contextmenu', (e) => {
+      const b = e.target.closest('button[data-folder^="custom:"]');
+      if (!b) return;
+      e.preventDefault();
+      clearTabPress();
+      const id = Number(b.dataset.folder.slice(7));
+      const folder = S.folders.find((f) => f.id === id);
+      if (folder) openFolderEditor(folder);
+    });
 
     $('miniPlay').addEventListener('click', toggleMiniPlay);
     $('miniClose').addEventListener('click', stopTrack);
@@ -8602,6 +9615,7 @@
     });
     $('input').addEventListener('input', () => {
       autosize();
+      if (S.activeId) saveDraft(S.activeId, $('input').value);
       if (!S.socket || !S.connected || !S.activeId) return;
       const t = Date.now();
       if (t - S.typingSentAt > 1500) {
@@ -8610,11 +9624,24 @@
       }
     });
     $('input').addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const map = { b: 'bold', i: 'italic', u: 'underline', s: 'strike' };
+        const kind = map[e.key.toLowerCase()];
+        if (kind) { e.preventDefault(); wrapSelection(kind); return; }
+        if (e.key.toLowerCase() === 'k') { e.preventDefault(); wrapSelection('link'); return; }
+      }
       if (e.key === 'Enter' && !e.shiftKey && !isMobile()) {
         e.preventDefault();
         sendText();
       }
     });
+    $('fmtToggle').addEventListener('click', () => {
+      $('fmtBar').hidden = !$('fmtBar').hidden;
+    });
+    document.querySelectorAll('#fmtBar [data-fmt]').forEach((b) => {
+      b.addEventListener('click', () => wrapSelection(b.dataset.fmt));
+    });
+    wireSendButton();
     $('input').addEventListener('paste', (e) => {
       const files = clipboardFiles(e);
       if (files.length) {
@@ -8632,6 +9659,7 @@
     $('replyCancel').addEventListener('click', () => {
       const wasEditing = !!S.editing;
       S.reply = null;
+      S.replyQuote = null;
       S.editing = null;
       if (wasEditing) {
         $('input').value = '';
@@ -8674,6 +9702,13 @@
           beginRecord('video');
         } else if (act === 'poll') {
           openPollComposer($('input').value.trim());
+        } else if (act === 'schedule') {
+          openSchedulePicker();
+        } else if (act === 'silent') {
+          COMPOSER.silent = !COMPOSER.silent;
+          $('sendBtn').classList.toggle('silent', COMPOSER.silent);
+          $('sendBtn').title = COMPOSER.silent ? 'Silent send — no sound' : 'Send (hold to pick an effect)';
+          toast(COMPOSER.silent ? 'Silent send on' : 'Silent send off');
         }
       });
     });

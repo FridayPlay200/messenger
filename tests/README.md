@@ -29,6 +29,8 @@ node groupcall.mjs    # button visible in a group, mesh forms, screen share reac
 node clearall.mjs     # both clear scopes, admin rule, the other window updates live
 node update.mjs       # /api/version and the "new version" bar
 node polish.mjs       # Telegram-like row and bubble geometry, jump-to-latest pill
+node messaging.mjs    # v6: rich text, quotes, forwards, silent, effects, view-once,
+                      # scheduled sends, cloud drafts, folders, pin and reaction caps
 ```
 
 Or all of them, with a fresh server per script:
@@ -50,17 +52,21 @@ resets the in-memory limiter; doing it by hand means remembering to restart.
 opens unchanged. It needs a server seeded by the *old* code first.
 
 ```bash
-# 1. run the previous release against a scratch folder and create some data
-git stash && DATA_DIR=/tmp/nest-old PORT=4021 node server.js &
+# 1. run the *previous* release against a scratch folder and create some data.
+#    Downloading the old tree is cleaner than stashing: the working copy stays untouched.
+mkdir -p /tmp/nest-old-src && git archive HEAD | tar -x -C /tmp/nest-old-src
+ln -s "$PWD/node_modules" /tmp/nest-old-src/node_modules
+(cd /tmp/nest-old-src && DATA_DIR=/tmp/nest-old PORT=4021 node server.js &)
 node tests/seed-old.mjs                       # prints TOKEN=…
-git stash pop
 
-# 2. restart the same folder with the new code
+# 2. stop that server, then restart the same folder with the new code
 DATA_DIR=/tmp/nest-old PORT=4021 node server.js &
 node tests/migtest.mjs <TOKEN>
 ```
 
 It asserts that the old session still works, chats and history are intact, a Saved
-Messages chat was backfilled, and the new columns and tables accept writes.
+Messages chat was backfilled, old messages read as plain unformatted text, and the new
+columns and tables (entities, silent, effect, view-once, folders, drafts, scheduling)
+accept writes on a database that predates them.
 
 `R=http://host:port node <script>` points any of them at a different server.

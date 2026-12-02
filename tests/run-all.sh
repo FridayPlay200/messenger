@@ -16,7 +16,7 @@ if [ ! -d node_modules/playwright ] && [ ! -d node_modules ]; then
   echo "tests/node_modules is missing. Run: cd tests && npm i playwright && npx playwright install firefox"
   exit 2
 fi
-SUITES="${*:-apitest pollanon ui saved mobile audio call captest offline retry pollui avatars groupcall clearall update polish}"
+SUITES="${*:-apitest pollanon ui saved mobile audio call captest offline retry pollui avatars groupcall clearall update polish messaging}"
 fails=0
 
 stop_server() {
@@ -37,7 +37,7 @@ for suite in $SUITES; do
     curl -sf "$R/api/version" > /dev/null 2>&1 && break
     sleep 0.25
   done
-  if ! R="$R" node "$suite.mjs"; then
+  if ! R="$R" DATA_DIR="$dir" node "$suite.mjs"; then
     fails=$((fails + 1))
     echo "!! $suite FAILED"
   fi

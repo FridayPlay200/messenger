@@ -550,6 +550,7 @@
   .messages {
     flex: 1; overflow-y: auto; overscroll-behavior: contain;
     padding: 16px 14px 8px; display: flex; flex-direction: column;
+    position: relative;
   }
   .messages-inner { width: 100%; max-width: 840px; margin: 0 auto; display: flex; flex-direction: column; gap: 2px; }
   .day {
@@ -632,6 +633,108 @@
   }
   .msg-text { white-space: pre-wrap; overflow-wrap: anywhere; }
   .mention { color: #8ec9ff; font-weight: 650; }
+
+  /* ---------------- rich text ---------------- */
+  .msg-text code.ic-code {
+    padding: 1px 5px; border-radius: 5px; font-size: .92em;
+    background: rgba(0,0,0,.32); font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .code-block {
+    position: relative; margin: 4px 0; padding: 9px 11px; border-radius: 8px;
+    background: rgba(0,0,0,.36); border-left: 3px solid var(--accent);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12.5px; line-height: 1.45; overflow-x: auto; white-space: pre;
+  }
+  .code-block[data-lang]::before {
+    content: attr(data-lang); display: block; margin-bottom: 4px;
+    font-size: 10.5px; letter-spacing: .04em; text-transform: uppercase; color: var(--muted);
+  }
+  .code-copy {
+    position: absolute; top: 6px; right: 6px; padding: 2px 7px;
+    border: 1px solid var(--line-2); border-radius: 6px;
+    background: var(--panel-2); color: var(--muted); font-size: 10.5px; cursor: pointer;
+  }
+  .code-copy:hover { color: var(--text); }
+  .spoiler {
+    border-radius: 4px; cursor: pointer;
+    background: currentColor; color: transparent;
+    transition: background .18s, color .18s;
+  }
+  .spoiler > * { opacity: 0; }
+  .spoiler.revealed { background: rgba(127,145,163,.22); color: inherit; }
+  .spoiler.revealed > * { opacity: 1; }
+  blockquote.quote {
+    margin: 3px 0; padding: 2px 0 2px 9px;
+    border-left: 3px solid var(--accent); border-radius: 2px;
+    color: rgba(234,241,248,.86); cursor: pointer;
+  }
+  blockquote.quote:not(.open) {
+    display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  body[data-theme="light"] blockquote.quote { color: #24384c; }
+  .msg-text a { color: #8ec9ff; text-decoration: underline; text-underline-offset: 2px; }
+  body[data-theme="light"] .msg-text a { color: #1565a8; }
+  .reply-quote-part {
+    font-style: italic; color: rgba(234,241,248,.7); border-left: 2px solid var(--accent);
+    padding-left: 6px; margin-bottom: 2px;
+  }
+  .silent-mark { display: inline-block; margin-left: 5px; vertical-align: -2px; opacity: .65; }
+  .silent-mark .ic { width: 13px; height: 13px; }
+
+  /* view-once tile */
+  .view-once {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 11px 15px; border-radius: 11px;
+    border: 1px dashed var(--line-2); background: rgba(0,0,0,.22);
+    color: var(--text); font-size: 13.5px; cursor: pointer;
+  }
+  .view-once .ic { width: 17px; height: 17px; }
+  .view-once.spent { opacity: .6; cursor: default; }
+  .view-once:not(.spent):hover { border-color: var(--accent); }
+
+  .msg-effect {
+    position: absolute; inset: 0; pointer-events: none; z-index: 30;
+  }
+  .effect-grid {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 10px 0;
+  }
+  .effect-btn {
+    display: flex; flex-direction: column; align-items: center; gap: 5px;
+    padding: 12px 6px; border: 1px solid var(--line-2); border-radius: 12px;
+    background: var(--panel-2); color: var(--text); font-size: 12.5px; cursor: pointer;
+  }
+  .effect-btn:hover { background: var(--panel-3); }
+  .fx-emoji { font-size: 22px; line-height: 1; }
+  .sched-row { display: flex; align-items: center; gap: 8px; padding: 9px 0; border-bottom: 1px solid var(--line); }
+  .sched-marks { display: flex; align-items: center; gap: 6px; margin: 3px 0 1px; font-size: 11.5px; color: var(--muted); }
+  .sched-marks .ic { width: 13px; height: 13px; }
+  .folder-checks { display: flex; flex-direction: column; gap: 9px; margin: 12px 0; }
+  .folder-checks .check { display: flex; align-items: center; gap: 8px; font-size: 14px; color: var(--text); }
+  .send-btn.effect { background: linear-gradient(135deg, #ff7ac2, #ffb56b); }
+  .send-btn.silent { box-shadow: 0 0 0 2px var(--accent); }
+  .custom-emoji { width: 1.35em; height: 1.35em; vertical-align: -.28em; object-fit: contain; }
+
+  /* Light theme: the dark translucent blocks would read as holes in the bubble. */
+  body[data-theme="light"] .msg-text code.ic-code,
+  body[data-theme="light"] .code-block { background: rgba(21,101,168,.09); }
+  body[data-theme="light"] .spoiler.revealed { background: rgba(21,101,168,.16); }
+  body[data-theme="light"] .view-once { background: rgba(21,101,168,.07); }
+  body[data-theme="light"] .code-copy { background: #fff; }
+
+  /* ---------------- composer formatting ---------------- */
+  .fmt-bar {
+    display: flex; gap: 4px; padding: 6px 10px; flex-wrap: wrap;
+    border-top: 1px solid var(--line); background: var(--panel);
+  }
+  .fmt-btn {
+    min-width: 34px; height: 30px; padding: 0 8px;
+    border: 1px solid var(--line-2); border-radius: 8px;
+    background: var(--panel-2); color: var(--text); font-size: 13.5px; cursor: pointer;
+  }
+  .fmt-btn:hover { background: var(--panel-3); }
+  .fmt-mono { font-family: ui-monospace, Menlo, monospace; }
+  .composer .fmt-toggle { display: none; }
+  @media (max-width: 860px) { .composer .fmt-toggle { display: grid; } }
   .msg-media { margin: 4px 0 2px; }
   .msg-media > img {
     display: block; max-width: 100%; max-height: 360px;
@@ -1809,11 +1912,22 @@
           <svg class="ic"><use href="#i-send"></use></svg><span class="sr-only">Send</span>
         </button>
       </div>
+      <div class="fmt-bar" id="fmtBar" hidden>
+        <button class="fmt-btn" type="button" data-fmt="bold" title="Bold (Ctrl+B)"><b>B</b></button>
+        <button class="fmt-btn" type="button" data-fmt="italic" title="Italic (Ctrl+I)"><i>I</i></button>
+        <button class="fmt-btn" type="button" data-fmt="underline" title="Underline"><u>U</u></button>
+        <button class="fmt-btn" type="button" data-fmt="strike" title="Strikethrough"><s>S</s></button>
+        <button class="fmt-btn" type="button" data-fmt="code" title="Monospace"><span class="fmt-mono">M</span></button>
+        <button class="fmt-btn" type="button" data-fmt="spoiler" title="Spoiler">||</button>
+        <button class="fmt-btn" type="button" data-fmt="quote" title="Quote">&gt;</button>
+        <button class="fmt-btn" type="button" data-fmt="link" title="Link">🔗</button>
+      </div>
       <form class="composer" id="composer">
         <button class="icon-btn" id="attachBtn" type="button" title="Attach"><svg class="ic"><use href="#i-paperclip"></use></svg></button>
         <button class="icon-btn" id="emojiBtn" type="button" title="Emoji, stickers, GIFs"><svg class="ic"><use href="#i-smile"></use></svg></button>
+        <button class="icon-btn fmt-toggle" id="fmtToggle" type="button" title="Formatting"><svg class="ic"><use href="#i-text"></use></svg></button>
         <textarea id="input" rows="1" maxlength="4000" placeholder="Message" enterkeyhint="send"></textarea>
-        <button class="send-btn" id="sendBtn" type="submit" title="Send"><svg class="ic"><use href="#i-send"></use></svg></button>
+        <button class="send-btn" id="sendBtn" type="submit" title="Send (hold to pick an effect)"><svg class="ic"><use href="#i-send"></use></svg></button>
         <button class="rec-btn" id="recBtn" type="button" title="Hold to record voice; tap to switch to video">
           <svg class="ic" id="recBtnIcon"><use href="#i-mic"></use></svg>
           <span class="rec-hint" id="recHint">Hold</span>
@@ -1843,6 +1957,8 @@
     <button type="button" data-attach="file"><svg class="ic"><use href="#i-file"></use></svg> File</button>
     <button type="button" data-attach="videonote"><svg class="ic"><use href="#i-video"></use></svg> Video message</button>
     <button type="button" data-attach="poll"><svg class="ic"><use href="#i-grid"></use></svg> Poll</button>
+    <button type="button" data-attach="schedule"><svg class="ic"><use href="#i-clock"></use></svg> Schedule message</button>
+    <button type="button" data-attach="silent"><svg class="ic"><use href="#i-bell-off"></use></svg> Send silently</button>
     <button type="button" data-attach="cancel">Cancel</button>
   </div>
 </div>

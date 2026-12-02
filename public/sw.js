@@ -1,5 +1,5 @@
 /* Nest service worker: Web Push delivery, notification clicks, offline shell. */
-const VERSION = 'nest-v5.0';
+const VERSION = 'nest-v6.0';
 /* Only the offline fallback shell is precached. app.js and index.html are fetched
    network-first: a cache-first app.js is how a deploy keeps running old code on a phone
    for days, which is exactly the bug this version fixes. */

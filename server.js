@@ -379,6 +379,77 @@ try { db.exec('ALTER TABLE chats ADD COLUMN avatar_media_id TEXT'); } catch (err
    a 1:1 call) and becomes 0 for a group call. */
 try { db.exec("ALTER TABLE calls ADD COLUMN group_mode INTEGER NOT NULL DEFAULT 0"); } catch (err) { /* already present */ }
 
+/* v6 messaging mechanics. Every column is nullable or defaults to the behaviour of an older
+   row, so a phone that upgrades mid-conversation keeps reading its history. */
+try { db.exec('ALTER TABLE messages ADD COLUMN quote_text TEXT'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE messages ADD COLUMN silent INTEGER NOT NULL DEFAULT 0'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE messages ADD COLUMN effect TEXT'); } catch (err) { /* already present */ }
+/* Formatting is stored as a JSON span list rather than as HTML: the server never has to
+   parse markup, and a client that does not know a tag simply shows the plain text. */
+try { db.exec('ALTER TABLE messages ADD COLUMN entities TEXT'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE messages ADD COLUMN album_id TEXT'); } catch (err) { /* already present */ }
+/* A forward can hide the original author or strip the caption, like Telegram's two switches. */
+try { db.exec('ALTER TABLE messages ADD COLUMN hidden_sender INTEGER NOT NULL DEFAULT 0'); } catch (err) { /* already present */ }
+/* View-once media: the flag lives on the media row, the consumption is per viewer. */
+try { db.exec('ALTER TABLE media ADD COLUMN view_once INTEGER NOT NULL DEFAULT 0'); } catch (err) { /* already present */ }
+
+db.exec(`
+CREATE TABLE IF NOT EXISTS media_views (
+  media_id  TEXT NOT NULL,
+  user_id   INTEGER NOT NULL,
+  viewed_at INTEGER NOT NULL,
+  PRIMARY KEY (media_id, user_id)
+);
+
+/* Cloud drafts: one row per (user, chat). Typing on the phone and opening the desktop build
+   must show the same half-written sentence, which localStorage cannot do. */
+CREATE TABLE IF NOT EXISTS drafts (
+  user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  chat_id    INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+  text       TEXT NOT NULL DEFAULT '',
+  reply_to   INTEGER,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, chat_id)
+);
+
+CREATE TABLE IF NOT EXISTS scheduled_messages (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  chat_id    INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+  sender_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  type       TEXT NOT NULL DEFAULT 'text',
+  text       TEXT,
+  media_id   TEXT,
+  reply_to   INTEGER,
+  client_id  TEXT,
+  silent     INTEGER NOT NULL DEFAULT 0,
+  effect     TEXT,
+  entities   TEXT,
+  quote_text TEXT,
+  send_at    INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_scheduled_due ON scheduled_messages(send_at);
+
+/* Custom folders. filter_json is the rule set the client evaluates against the chat list:
+   {types:[], unread:bool, muted:bool, excludeMuted:bool, chatIds:[], excludeIds:[]}. Keeping
+   it as JSON means adding a filter does not need a migration. */
+CREATE TABLE IF NOT EXISTS chat_folders (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  title       TEXT NOT NULL,
+  icon        TEXT,
+  filter_json TEXT NOT NULL DEFAULT '{}',
+  position    INTEGER NOT NULL DEFAULT 0,
+  created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_folders_user ON chat_folders(user_id, position);
+`);
+
+/* An intermediate v6 build created scheduled_messages without the two formatting columns.
+   Adding them outside the template keeps a database from that build from failing the INSERT. */
+try { db.exec('ALTER TABLE scheduled_messages ADD COLUMN entities TEXT'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE scheduled_messages ADD COLUMN quote_text TEXT'); } catch (err) { /* already present */ }
+
 /* A user keeps their own list/order of installed packs. The builtin pack is installed for
    everybody on first boot, and existing owners are backfilled so nothing disappears. */
 db.exec(`
@@ -683,6 +754,18 @@ function deletePushSubscription(endpoint) {
   db.prepare('DELETE FROM push_subscriptions WHERE endpoint = ?').run(String(endpoint));
 }
 
+/* Push bodies go to the lock screen, where `**bold**` and `||spoiler||` read as garbage. The
+   server does not parse markup for rendering, but stripping the markers for a one-line
+   preview is cheap and has no effect on the stored message. */
+function previewText(value, max) {
+  const src = String(value || '')
+    .replace(/```[a-z0-9+#-]*\n?/gi, '')
+    .replace(/\[([^\]]{1,400})\]\(https?:\/\/[^\s)]+\)/g, '$1')
+    .replace(/\*\*|__|~~|\+\+|\|\||`/g, '')
+    .replace(/^>\s?/gm, '');
+  return src.slice(0, max);
+}
+
 function pushBodyFor(message, chat) {
   const type = message.type;
   let preview = '';
@@ -693,7 +776,7 @@ function pushBodyFor(message, chat) {
   else if (type === 'audio') preview = '\u{1F3B5} Audio';
   else if (type === 'file') preview = '\u{1F4C4} ' + ((message.media && message.media.name) || 'File');
   else if (type === 'sticker') preview = '\u{1F642} Sticker';
-  else preview = String(message.text || '').slice(0, 140);
+  else preview = previewText(message.text, 140);
   const isGroup = chat && chat.type !== 'dm';
   const senderName = message.sender ? message.sender.displayName : 'Nest';
   return {
@@ -734,6 +817,9 @@ async function sendPushToUser(userId, payload) {
 /* Push only reaches users who are not currently connected through a live socket. */
 function pushNewMessage(chatId, message) {
   if (!webpush || !message || message.type === 'system') return;
+  /* A silent message still lands in the chat and still bumps the unread badge; it just must
+     not wake the phone. Checking here is what makes the "send without sound" switch true. */
+  if (message.silent) return;
   const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
   if (!chat) return;
   const { title, body } = pushBodyFor(message, chat);
@@ -865,6 +951,26 @@ function serializeMessage(row, viewerId) {
     const f = userById(row.forwarded_from);
     forwardedFrom = f ? f.display_name : 'Deleted';
   }
+  /* A hidden forward keeps the payload honest: the name is blanked on the wire, not merely
+     hidden in the UI, so an old client cannot reveal it by accident. */
+  if (row.hidden_sender) forwardedFrom = null;
+  /* Entities are opaque to the server: stored as JSON, shipped as JSON, rendered by the
+     client. A malformed list is dropped rather than breaking the whole message. */
+  let entities = null;
+  if (row.entities) {
+    try { entities = JSON.parse(row.entities); } catch (err) { entities = null; }
+  }
+  const mediaRow = media;
+  let viewOnce = false;
+  if (mediaRow && mediaRow.view_once) {
+    viewOnce = true;
+    if (viewerId) {
+      const seen = db
+        .prepare('SELECT 1 FROM media_views WHERE media_id = ? AND user_id = ?')
+        .get(mediaRow.id, viewerId);
+      if (seen) viewOnce = 'consumed';
+    }
+  }
   let poll = null;
   if (row.type === 'poll') {
     const p = db.prepare('SELECT * FROM polls WHERE message_id = ?').get(row.id);
@@ -931,6 +1037,12 @@ function serializeMessage(row, viewerId) {
       : null,
     reply,
     forwardedFrom,
+    hiddenSender: !!row.hidden_sender,
+    quoteText: row.quote_text || null,
+    entities,
+    effect: row.effect || null,
+    silent: !!row.silent,
+    albumId: row.album_id || null,
     poll,
     reactions: Array.from(grouped, ([emoji, users]) => ({ emoji, users })),
     pinned: !!db.prepare('SELECT 1 FROM pins WHERE message_id = ?').get(row.id),
@@ -938,6 +1050,7 @@ function serializeMessage(row, viewerId) {
     editedAt: row.edited_at,
     deleted: !!row.deleted_at,
     clientId: row.client_id,
+    viewOnce,
   };
 }
 
@@ -983,6 +1096,72 @@ function canPost(chat, mem) {
   return true;
 }
 
+/* The six effects the composer offers. Kept server-side so an unknown name in a request is
+   silently dropped instead of reaching a client that has no animation for it. */
+const EFFECTS = new Set(['confetti', 'hearts', 'fire', 'fireworks', 'thumbs', 'party']);
+
+/* Span list: [{type, offset, length, url?, lang?}]. Offsets are code-unit indexes into the
+   message text, which is what String.prototype.slice uses in the renderer. Anything outside
+   the text, non-integer, or of an unknown type is discarded. Caps keep one message from
+   becoming a rendering bomb: 64 spans, 64 KB serialized. */
+function normaliseEntities(list, textLength) {
+  if (!Array.isArray(list)) return null;
+  const allowed = new Set(['bold', 'italic', 'underline', 'strike', 'code', 'pre', 'spoiler', 'quote', 'link', 'text_link', 'emoji']);
+  const out = [];
+  for (const raw of list.slice(0, 64)) {
+    if (!raw || typeof raw !== 'object') continue;
+    const type = String(raw.type || '');
+    if (!allowed.has(type)) continue;
+    const offset = Math.max(0, Math.floor(Number(raw.offset) || 0));
+    const length = Math.max(0, Math.floor(Number(raw.length) || 0));
+    if (!length || offset >= textLength) continue;
+    const span = { type, offset, length: Math.min(length, textLength - offset) };
+    if (type === 'link' || type === 'text_link') {
+      const url = cleanText(raw.url, 2048);
+      if (!/^https?:\/\//i.test(url)) continue;
+      span.url = url;
+    }
+    if (type === 'code' || type === 'pre') {
+      const lang = cleanText(raw.lang, 24).replace(/[^a-z0-9+#-]/gi, '');
+      if (lang) span.lang = lang;
+    }
+    if (type === 'emoji') {
+      const id = cleanText(raw.emojiId, 64);
+      if (!id) continue;
+      span.emojiId = id;
+    }
+    out.push(span);
+    if (JSON.stringify(out).length > 65536) break;
+  }
+  return out.length ? out : null;
+}
+
+function serializeScheduled(id) {
+  const row = db.prepare('SELECT * FROM scheduled_messages WHERE id = ?').get(id);
+  if (!row) return null;
+  /* A row written by an older server (or a hand-edited DB) must not throw here, so a bad
+     span list degrades to plain text instead of a 500 on the whole outbox. */
+  let entities = null;
+  if (row.entities) {
+    try { entities = JSON.parse(row.entities); } catch (err) { entities = null; }
+  }
+  return {
+    id: row.id,
+    chatId: row.chat_id,
+    type: row.type,
+    text: row.text,
+    mediaId: row.media_id,
+    replyTo: row.reply_to,
+    clientId: row.client_id,
+    silent: !!row.silent,
+    effect: row.effect,
+    entities,
+    quoteText: row.quote_text || null,
+    sendAt: row.send_at,
+    createdAt: row.created_at,
+  };
+}
+
 /* ------------------------------------------------------------------ */
 /* message creation                                                    */
 /* ------------------------------------------------------------------ */
@@ -1008,6 +1187,11 @@ function createMessage(opts) {
   if (opts.mediaId && !db.prepare('SELECT 1 FROM media WHERE id = ?').get(opts.mediaId)) {
     throw httpError(400, 'Unknown media');
   }
+  /* View-once is a property of the attachment, so it is stamped on the media row at send
+     time. Marking it later would let the sender flip a delivered photo to one-time. */
+  if (opts.mediaId && opts.viewOnce) {
+    db.prepare('UPDATE media SET view_once = 1 WHERE id = ? AND owner_id = ?').run(opts.mediaId, user.id);
+  }
   if (opts.clientId) {
     const dup = db
       .prepare('SELECT * FROM messages WHERE sender_id = ? AND client_id = ?')
@@ -1023,6 +1207,31 @@ function createMessage(opts) {
     if (!r) replyTo = null;
   }
 
+  /* Formatting arrives as a span list from the client. It is re-validated here so a hostile
+     client cannot hand every reader a megabyte of spans or a negative offset that would
+     throw inside the renderer. */
+  const entities = normaliseEntities(opts.entities, text.length);
+  const effect = EFFECTS.has(String(opts.effect || '')) ? opts.effect : null;
+  const silent = !!opts.silent;
+  const hiddenSender = !!opts.hiddenSender;
+  const quoteText = opts.quoteText ? cleanText(opts.quoteText, 400) : null;
+  const albumId = opts.albumId ? cleanText(opts.albumId, 40) : null;
+  const scheduledAt = opts.scheduledAt ? Math.max(now() + 5000, Number(opts.scheduledAt)) : null;
+  /* Scheduled sends are parked in their own table and never enter the room: the ticker calls
+     createMessage again without `scheduledAt` when the time comes. */
+  if (scheduledAt) {
+    const info = db
+      .prepare(
+        `INSERT INTO scheduled_messages
+         (chat_id,sender_id,type,text,media_id,reply_to,client_id,silent,effect,entities,quote_text,send_at,created_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`
+      )
+      .run(chatId, user.id, type, text || null, opts.mediaId || null, replyTo,
+        opts.clientId || null, silent ? 1 : 0, effect,
+        entities ? JSON.stringify(entities) : null, quoteText, scheduledAt, now());
+    return { scheduled: serializeScheduled(Number(info.lastInsertRowid)), seq: 0 };
+  }
+
   const t = now();
   let row;
   let seq;
@@ -1032,8 +1241,9 @@ function createMessage(opts) {
     const info = db
       .prepare(
         `INSERT INTO messages
-         (chat_id,seq,sender_id,type,text,media_id,reply_to,forwarded_from,client_id,created_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?)`
+         (chat_id,seq,sender_id,type,text,media_id,reply_to,forwarded_from,client_id,created_at,
+          entities,effect,silent,hidden_sender,quote_text,album_id)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
       )
       .run(
         chatId,
@@ -1045,7 +1255,13 @@ function createMessage(opts) {
         replyTo,
         opts.forwardedFrom || null,
         opts.clientId || null,
-        t
+        t,
+        entities ? JSON.stringify(entities) : null,
+        effect,
+        silent ? 1 : 0,
+        hiddenSender ? 1 : 0,
+        quoteText,
+        albumId
       );
     db.prepare(
       'UPDATE chat_members SET last_read_seq = MAX(last_read_seq, ?), last_delivered_seq = MAX(last_delivered_seq, ?) WHERE chat_id = ? AND user_id = ?'
@@ -1064,6 +1280,8 @@ function createMessage(opts) {
 
   const message = serializeMessage(row, user.id);
   emitMessage(chatId, 'message:new', row);
+  /* A silent message is stored and delivered normally, it just does not ring or push. */
+  if (silent) return { message, seq, silent: true };
 
   for (const m of chatMembers(chatId)) {
     if (m.id === user.id) continue;
@@ -1124,7 +1342,7 @@ function emitMessage(chatId, event, row) {
 function emitPins(chatId) {
   for (const m of chatMembers(chatId)) {
     const pins = db
-      .prepare('SELECT message_id FROM pins WHERE chat_id = ? ORDER BY pinned_at DESC LIMIT 50')
+      .prepare('SELECT message_id FROM pins WHERE chat_id = ? ORDER BY pinned_at DESC LIMIT 10')
       .all(chatId)
       .map((p) => db.prepare('SELECT * FROM messages WHERE id = ?').get(p.message_id))
       .filter(Boolean)
@@ -1363,6 +1581,17 @@ app.get('/media/:id', (req, res) => {
       )
       .get(media.id, user.id, user.id);
   if (!allowed) return res.status(403).send('Forbidden');
+  /* View-once is enforced here too, not just in the bubble: the URL is stable, so a reader who
+     opened it once and kept the address would otherwise be able to fetch it forever. The
+     client marks the view when the viewer is *closed*, so seeking a video still works (one
+     continuous fetch) and the burn happens once, at the end. A two-minute grace lets the open
+     that triggered the burn finish downloading before the URL starts answering 410. */
+  if (media.view_once && media.owner_id !== user.id) {
+    const seen = db
+      .prepare('SELECT viewed_at FROM media_views WHERE media_id = ? AND user_id = ?')
+      .get(media.id, user.id);
+    if (seen && now() - seen.viewed_at > 120e3) return res.status(410).send('This message was opened once');
+  }
   const file = mediaPath(media);
   if (!file) return res.status(404).send('Not found');
   const inline = /^(image|video|audio)\//.test(media.mime);
@@ -1922,7 +2151,7 @@ app.get('/api/chats/:id', requireAuth, (req, res) => {
   const chat = chatPayload(Number(req.params.id), req.user.id);
   if (!chat) return res.status(404).json({ error: 'Chat not found' });
   const pins = db
-    .prepare('SELECT message_id FROM pins WHERE chat_id = ? ORDER BY pinned_at DESC LIMIT 50')
+    .prepare('SELECT message_id FROM pins WHERE chat_id = ? ORDER BY pinned_at DESC LIMIT 10')
     .all(chat.id)
     .map((p) => db.prepare('SELECT * FROM messages WHERE id = ?').get(p.message_id))
     .filter(Boolean)
@@ -2103,6 +2332,14 @@ app.post('/api/chats/:id/messages', requireAuth, (req, res) => {
       pollOptions: req.body.pollOptions,
       pollMultiple: req.body.multiple,
       pollAnonymous: req.body.anonymous,
+      entities: req.body.entities,
+      effect: req.body.effect,
+      silent: req.body.silent,
+      hiddenSender: req.body.hiddenSender,
+      quoteText: req.body.quoteText,
+      albumId: req.body.albumId,
+      viewOnce: req.body.viewOnce,
+      scheduledAt: req.body.scheduledAt,
     });
     res.json(result);
   } catch (err) {
@@ -2146,8 +2383,142 @@ app.post('/api/messages/:id/vote', requireAuth, (req, res) => {
   res.json({ message: serializeMessage(row, req.user.id) });
 });
 
-app.patch('/api/messages/:id', requireAuth, (req, res) => {
+/* View-once media is consumed on the first open, per viewer. The bytes stay on disk until
+   the message is deleted, but no client is served them again, and the sender's own copy is
+   never burned by their own upload. */
+app.post('/api/messages/:id/viewed', requireAuth, (req, res) => {
   const id = Number(req.params.id);
+  const msg = db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
+  if (!msg || msg.deleted_at) return res.status(404).json({ error: 'Message not found' });
+  if (!membership(msg.chat_id, req.user.id)) return res.status(403).json({ error: 'Not a member' });
+  const media = msg.media_id ? db.prepare('SELECT * FROM media WHERE id = ?').get(msg.media_id) : null;
+  if (!media || !media.view_once) return res.json({ ok: true, viewOnce: false });
+  if (media.owner_id === req.user.id) return res.json({ ok: true, viewOnce: true, own: true });
+  db.prepare('INSERT OR IGNORE INTO media_views(media_id,user_id,viewed_at) VALUES(?,?,?)')
+    .run(media.id, req.user.id, now());
+  res.json({ ok: true, viewOnce: 'consumed' });
+});
+
+/* ---------------- cloud drafts ---------------- */
+const DRAFT_MAX = 4000;
+app.get('/api/drafts', requireAuth, (req, res) => {
+  const rows = db.prepare('SELECT * FROM drafts WHERE user_id = ?').all(req.user.id);
+  res.json({
+    drafts: rows.map((d) => ({ chatId: d.chat_id, text: d.text, replyTo: d.reply_to, updatedAt: d.updated_at })),
+  });
+});
+app.put('/api/chats/:id/draft', requireAuth, (req, res) => {
+  const chatId = Number(req.params.id);
+  if (!membership(chatId, req.user.id)) return res.status(404).json({ error: 'Chat not found' });
+  const text = String((req.body && req.body.text) || '').slice(0, DRAFT_MAX);
+  const replyTo = req.body && req.body.replyTo ? Number(req.body.replyTo) : null;
+  if (!text.trim() && !replyTo) {
+    db.prepare('DELETE FROM drafts WHERE user_id = ? AND chat_id = ?').run(req.user.id, chatId);
+    return res.json({ ok: true, cleared: true });
+  }
+  db.prepare(
+    `INSERT INTO drafts(user_id,chat_id,text,reply_to,updated_at) VALUES(?,?,?,?,?)
+     ON CONFLICT(user_id,chat_id) DO UPDATE SET text=excluded.text, reply_to=excluded.reply_to, updated_at=excluded.updated_at`
+  ).run(req.user.id, chatId, text, replyTo, now());
+  res.json({ ok: true });
+});
+
+/* ---------------- scheduled messages ---------------- */
+app.get('/api/scheduled', requireAuth, (req, res) => {
+  const rows = db
+    .prepare('SELECT * FROM scheduled_messages WHERE sender_id = ? ORDER BY send_at ASC')
+    .all(req.user.id);
+  res.json({ scheduled: rows.map((r) => serializeScheduled(r.id)) });
+});
+app.delete('/api/scheduled/:id', requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  const row = db.prepare('SELECT * FROM scheduled_messages WHERE id = ?').get(id);
+  if (!row || row.sender_id !== req.user.id) return res.status(404).json({ error: 'Not found' });
+  db.prepare('DELETE FROM scheduled_messages WHERE id = ?').run(id);
+  res.json({ ok: true });
+});
+
+/* ---------------- chat folders ---------------- */
+function folderRow(row) {
+  let filter = {};
+  try { filter = JSON.parse(row.filter_json) || {}; } catch (err) { filter = {}; }
+  return {
+    id: row.id,
+    title: row.title,
+    icon: row.icon || null,
+    filter,
+    position: row.position,
+    createdAt: row.created_at,
+  };
+}
+app.get('/api/folders', requireAuth, (req, res) => {
+  const rows = db
+    .prepare('SELECT * FROM chat_folders WHERE user_id = ? ORDER BY position ASC, id ASC')
+    .all(req.user.id);
+  res.json({ folders: rows.map(folderRow) });
+});
+app.post('/api/folders', requireAuth, (req, res) => {
+  const count = db.prepare('SELECT COUNT(*) AS c FROM chat_folders WHERE user_id = ?').get(req.user.id).c;
+  if (count >= 20) return res.status(400).json({ error: 'Maximum 20 folders' });
+  const title = cleanText(req.body && req.body.title, 32);
+  if (!title) return res.status(400).json({ error: 'Title is required' });
+  const filter = sanitiseFolderFilter(req.body && req.body.filter);
+  const info = db
+    .prepare('INSERT INTO chat_folders(user_id,title,icon,filter_json,position,created_at) VALUES(?,?,?,?,?,?)')
+    .run(req.user.id, title, cleanText(req.body && req.body.icon, 8) || null, JSON.stringify(filter), count, now());
+  const row = db.prepare('SELECT * FROM chat_folders WHERE id = ?').get(Number(info.lastInsertRowid));
+  res.json({ folder: folderRow(row) });
+});
+app.patch('/api/folders/:id', requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  const row = db.prepare('SELECT * FROM chat_folders WHERE id = ? AND user_id = ?').get(id, req.user.id);
+  if (!row) return res.status(404).json({ error: 'Folder not found' });
+  if (req.body && typeof req.body.title === 'string') {
+    const title = cleanText(req.body.title, 32);
+    if (!title) return res.status(400).json({ error: 'Title is required' });
+    db.prepare('UPDATE chat_folders SET title = ? WHERE id = ?').run(title, id);
+  }
+  if (req.body && req.body.icon !== undefined) {
+    db.prepare('UPDATE chat_folders SET icon = ? WHERE id = ?').run(cleanText(req.body.icon, 8) || null, id);
+  }
+  if (req.body && req.body.filter !== undefined) {
+    db.prepare('UPDATE chat_folders SET filter_json = ? WHERE id = ?')
+      .run(JSON.stringify(sanitiseFolderFilter(req.body.filter)), id);
+  }
+  if (req.body && Number.isFinite(Number(req.body.position))) {
+    db.prepare('UPDATE chat_folders SET position = ? WHERE id = ?').run(Number(req.body.position), id);
+  }
+  const fresh = db.prepare('SELECT * FROM chat_folders WHERE id = ?').get(id);
+  res.json({ folder: folderRow(fresh) });
+});
+app.delete('/api/folders/:id', requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  const row = db.prepare('SELECT * FROM chat_folders WHERE id = ? AND user_id = ?').get(id, req.user.id);
+  if (!row) return res.status(404).json({ error: 'Folder not found' });
+  db.prepare('DELETE FROM chat_folders WHERE id = ?').run(id);
+  res.json({ ok: true });
+});
+
+/* Only the keys the client understands survive; the chat list stays a fixed size because
+   include/exclude lists are capped. */
+function sanitiseFolderFilter(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const out = {};
+  if (Array.isArray(src.types)) {
+    out.types = src.types.map((t) => String(t)).filter((t) => ['dm', 'group', 'channel'].includes(t)).slice(0, 3);
+  }
+  for (const key of ['unread', 'muted', 'excludeMuted', 'excludeArchived']) {
+    if (src[key] !== undefined) out[key] = !!src[key];
+  }
+  for (const key of ['chatIds', 'excludeIds']) {
+    if (Array.isArray(src[key])) {
+      out[key] = src[key].map((id) => Number(id)).filter((id) => Number.isFinite(id) && id > 0).slice(0, 200);
+    }
+  }
+  return out;
+}
+
+app.patch('/api/messages/:id', requireAuth, (req, res) => {  const id = Number(req.params.id);
   const msg = db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
   if (!msg || msg.deleted_at) return res.status(404).json({ error: 'Message not found' });
   const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(msg.chat_id);
@@ -2161,7 +2532,11 @@ app.patch('/api/messages/:id', requireAuth, (req, res) => {
   }
   const text = cleanText(req.body.text, MAX_TEXT);
   if (msg.type === 'text' && !text) return res.status(400).json({ error: 'Message is empty' });
-  db.prepare('UPDATE messages SET text = ?, edited_at = ? WHERE id = ?').run(text || null, now(), id);
+  const entities = req.body && req.body.entities !== undefined
+    ? normaliseEntities(req.body.entities, text.length)
+    : null;
+  db.prepare('UPDATE messages SET text = ?, edited_at = ?, entities = ? WHERE id = ?')
+    .run(text || null, now(), entities ? JSON.stringify(entities) : null, id);
   const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
   emitMessage(msg.chat_id, 'message:updated', row);
   res.json({ message: serializeMessage(row, req.user.id) });
@@ -2206,7 +2581,16 @@ app.post('/api/messages/:id/react', requireAuth, (req, res) => {
   if (exists) {
     db.prepare('DELETE FROM reactions WHERE message_id = ? AND user_id = ? AND emoji = ?').run(id, req.user.id, emoji);
   } else {
-    /* one reaction per emoji per user, but allow several different emojis (Telegram behaviour) */
+    /* Telegram Premium allows three simultaneous reactions; the same limit applies free here.
+       A fourth tap replaces the oldest one instead of silently doing nothing, which reads as
+       a broken button on a phone. */
+    const mine = db
+      .prepare('SELECT emoji, created_at FROM reactions WHERE message_id = ? AND user_id = ? ORDER BY created_at ASC')
+      .all(id, req.user.id);
+    if (mine.length >= 3) {
+      db.prepare('DELETE FROM reactions WHERE message_id = ? AND user_id = ? AND emoji = ?')
+        .run(id, req.user.id, mine[0].emoji);
+    }
     db.prepare('INSERT INTO reactions(message_id,user_id,emoji,created_at) VALUES(?,?,?,?)').run(id, req.user.id, emoji, now());
   }
   const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
@@ -2225,13 +2609,26 @@ app.post('/api/messages/:id/pin', requireAuth, (req, res) => {
     return res.status(403).json({ error: 'Admins only' });
   }
   const pinned = db.prepare('SELECT 1 FROM pins WHERE message_id = ?').get(id);
-  if (pinned) db.prepare('DELETE FROM pins WHERE message_id = ?').run(id);
-  else db.prepare('INSERT INTO pins(chat_id,message_id,pinned_by,pinned_at) VALUES(?,?,?,?)').run(msg.chat_id, id, req.user.id, now());
+  if (pinned) {
+    db.prepare('DELETE FROM pins WHERE message_id = ?').run(id);
+  } else {
+    /* Ten pins per chat, the same limit Telegram Premium gives. The oldest one is evicted
+       rather than blocking the new pin, because a full board that refuses to accept anything
+       reads as a broken button. */
+    const count = db.prepare('SELECT COUNT(*) AS c FROM pins WHERE chat_id = ?').get(msg.chat_id).c;
+    if (count >= 10) {
+      const oldest = db
+        .prepare('SELECT message_id FROM pins WHERE chat_id = ? ORDER BY pinned_at ASC, message_id ASC LIMIT 1')
+        .get(msg.chat_id);
+      if (oldest) db.prepare('DELETE FROM pins WHERE message_id = ?').run(oldest.message_id);
+    }
+    db.prepare('INSERT INTO pins(chat_id,message_id,pinned_by,pinned_at) VALUES(?,?,?,?)').run(msg.chat_id, id, req.user.id, now());
+  }
 
   emitPins(msg.chat_id);
   res.json({
     pins: db
-      .prepare('SELECT message_id FROM pins WHERE chat_id = ? ORDER BY pinned_at DESC LIMIT 50')
+      .prepare('SELECT message_id FROM pins WHERE chat_id = ? ORDER BY pinned_at DESC LIMIT 10')
       .all(msg.chat_id)
       .map((p) => db.prepare('SELECT * FROM messages WHERE id = ?').get(p.message_id))
       .filter(Boolean)
@@ -2244,15 +2641,25 @@ app.post('/api/messages/:id/forward', requireAuth, (req, res) => {
   const msg = db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
   if (!msg || msg.deleted_at) return res.status(404).json({ error: 'Message not found' });
   if (!membership(msg.chat_id, req.user.id)) return res.status(403).json({ error: 'Not a member' });
+  const body = req.body || {};
+  const hideSender = !!body.hideSender;
+  /* "Strip caption" keeps the photo but drops the words. Media-only forwards keep their
+     original text only when the forwarder asks to; otherwise a meme re-sent without comment
+     still carries the joke, which is what people expect. */
+  const stripCaption = !!body.stripCaption;
   try {
     const result = createMessage({
-      chatId: Number(req.body.chatId),
+      chatId: Number(body.chatId),
       user: req.user,
       type: msg.type === 'system' ? 'text' : msg.type,
-      text: msg.text,
+      text: stripCaption ? '' : msg.text,
+      entities: stripCaption ? null : (() => {
+        try { return msg.entities ? JSON.parse(msg.entities) : null; } catch (err) { return null; }
+      })(),
       mediaId: msg.media_id,
       replyTo: null,
-      forwardedFrom: msg.sender_id,
+      forwardedFrom: hideSender ? null : msg.sender_id,
+      hiddenSender: hideSender,
       clientId: crypto.randomUUID(),
     });
     res.json(result);
@@ -2816,6 +3223,14 @@ io.on('connection', (socket) => {
         pollOptions: payload && payload.pollOptions,
         pollMultiple: payload && payload.multiple,
         pollAnonymous: payload && payload.anonymous,
+        entities: payload && payload.entities,
+        effect: payload && payload.effect,
+        silent: payload && payload.silent,
+        hiddenSender: payload && payload.hiddenSender,
+        quoteText: payload && payload.quoteText,
+        albumId: payload && payload.albumId,
+        viewOnce: payload && payload.viewOnce,
+        scheduledAt: payload && payload.scheduledAt,
       });
       if (typeof ack === 'function') ack({ ok: true, message: result.message });
     } catch (err) {
@@ -3299,4 +3714,54 @@ server.listen(PORT, HOST, () => {
     try { db.exec('PRAGMA optimize'); } catch (err) { /* ignore */ }
   }, 30 * 60 * 1000);
   optimizeTimer.unref();
+
+  /* Scheduled messages. One timer for the whole process: the row is the source of truth, so a
+     restart does not lose a message that was due during the outage, it sends it on boot. */
+  flushScheduled();
+  const scheduledTimer = setInterval(flushScheduled, 20 * 1000);
+  scheduledTimer.unref();
 });
+
+/* Deliver everything whose time has come. Each row is re-checked against its chat before the
+   send, because the chat can be gone or the author removed while it waited. */
+function flushScheduled() {
+  let due;
+  try {
+    due = db.prepare('SELECT * FROM scheduled_messages WHERE send_at <= ? ORDER BY send_at ASC LIMIT 50').all(now());
+  } catch (err) {
+    return;
+  }
+  for (const row of due) {
+    try {
+      const user = userById(row.sender_id);
+      const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(row.chat_id);
+      if (!user || !chat) throw new Error('gone');
+      /* The author can be removed, or the channel closed to them, during the wait. Dropping
+         the row is the only honest answer: re-creating it would loop forever. */
+      const mem = membership(row.chat_id, row.sender_id);
+      if (!mem || !canPost(chat, mem)) throw new Error('author can no longer post');
+      db.prepare('DELETE FROM scheduled_messages WHERE id = ?').run(row.id);
+      let entities = null;
+      if (row.entities) {
+        try { entities = JSON.parse(row.entities); } catch (err) { entities = null; }
+      }
+      createMessage({
+        chatId: row.chat_id,
+        user,
+        type: row.type,
+        text: row.text,
+        mediaId: row.media_id,
+        replyTo: row.reply_to,
+        clientId: row.client_id,
+        silent: !!row.silent,
+        effect: row.effect,
+        entities,
+        quoteText: row.quote_text,
+        scheduledAt: null,
+      });
+    } catch (err) {
+      db.prepare('DELETE FROM scheduled_messages WHERE id = ?').run(row.id);
+      console.warn('[scheduled] dropped', row.id, err.message);
+    }
+  }
+}

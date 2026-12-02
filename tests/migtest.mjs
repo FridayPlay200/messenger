@@ -49,5 +49,46 @@ ok('the archive flag persisted', after && after.archived === true);
 const calls = await fetch(R + '/api/config').then((r) => r.json());
 ok('config still answers', !!calls.limits, JSON.stringify(calls.limits || {}).slice(0, 60));
 
+/* v6: old messages must read as plain text, with no formatting, no silence, no effect.
+   That is the whole promise of an additive migration — the old rows keep working unchanged. */
+const oldRow = hist.d.messages.find((m) => m.text === 'old message 1');
+ok('an old message reads as plain text', oldRow && oldRow.entities === null, String(oldRow && oldRow.entities));
+ok('an old message is not silent', oldRow && oldRow.silent === false, String(oldRow && oldRow.silent));
+ok('an old message has no effect', oldRow && oldRow.effect === null, String(oldRow && oldRow.effect));
+ok('an old message is not view-once', oldRow && oldRow.viewOnce === false, String(oldRow && oldRow.viewOnce));
+
+/* The new tables accept writes on a database created before they existed. */
+const folder = await post('/api/folders', { title: 'After upgrade', filter: { types: ['group'] } });
+ok('a folder can be created on an old DB', folder.s === 200 && folder.d.folder.title === 'After upgrade', JSON.stringify(folder.d).slice(0, 80));
+const draft = await fetch(R + '/api/chats/' + dm.id + '/draft', {
+  method: 'PUT',
+  headers: { ...H, 'Content-Type': 'application/json' },
+  body: JSON.stringify({ text: 'draft on an upgraded db' }),
+});
+ok('a draft can be stored on an old DB', draft.status === 200, 'status ' + draft.status);
+const scheduled = await post('/api/chats/' + dm.id + '/messages', { text: 'later', scheduledAt: Date.now() + 3600e3 });
+ok('a message can be scheduled on an old DB', scheduled.s === 200 && !!scheduled.d.scheduled, JSON.stringify(scheduled.d).slice(0, 80));
+const richScheduled = await post('/api/chats/' + dm.id + '/messages', {
+  text: 'later and bold',
+  entities: [{ type: 'bold', offset: 0, length: 5 }],
+  quoteText: 'quoted',
+  silent: true,
+  scheduledAt: Date.now() + 7200e3,
+});
+ok('a *rich* message can be scheduled on an old DB', richScheduled.s === 200 && !!richScheduled.d.scheduled,
+  JSON.stringify(richScheduled.d).slice(0, 100));
+ok('the parked row kept its spans on an old DB',
+  richScheduled.s === 200 && Array.isArray(richScheduled.d.scheduled.entities) && richScheduled.d.scheduled.entities[0].type === 'bold',
+  JSON.stringify(richScheduled.d.scheduled && richScheduled.d.scheduled.entities));
+ok('the parked row kept its quote on an old DB',
+  richScheduled.s === 200 && richScheduled.d.scheduled.quoteText === 'quoted',
+  String(richScheduled.d.scheduled && richScheduled.d.scheduled.quoteText));
+const rich = await post('/api/chats/' + dm.id + '/messages', {
+  text: 'bold word', entities: [{ type: 'bold', offset: 0, length: 4 }], silent: true, effect: 'party',
+});
+ok('the new columns accept writes on an old DB',
+  rich.s === 200 && rich.d.message.entities && rich.d.message.entities.length === 1 && rich.d.message.silent === true && rich.d.message.effect === 'party',
+  JSON.stringify(rich.d.message && { e: rich.d.message.entities, s: rich.d.message.silent, x: rich.d.message.effect }));
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
