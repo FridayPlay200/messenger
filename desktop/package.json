@@ -1,6 +1,6 @@
 {
   "name": "nest-desktop",
-  "version": "4.1.0",
+  "version": "4.2.0",
   "private": true,
   "description": "Electron wrapper for Nest: tray icon, OS permission handling for mic/camera, and native builds for Windows and Linux.",
   "homepage": "https://newvisual.ru",

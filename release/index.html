@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Nest 4.1.0 — установка</title>
+<title>Nest 4.2.0 — установка</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -34,9 +34,12 @@
 </head>
 <body>
 <div class="wrap">
-  <h1><span>●</span> Nest 4.1.0</h1>
+  <h1><span>●</span> Nest 4.2.0</h1>
   <p class="sub">Собранные приложения. Приложение — тонкая оболочка: оно открывает ваш сервер,
      поэтому обновление сервера подхватывают все уже установленные копии.</p>
+  <p class="note">Версия оболочки <b>4.2.0</b>; сервер, к которому она подключается — <b>6.2.0</b>.
+     Номер у оболочки свой, потому что править её нужно только при смене нативного кода:
+     всё остальное приезжает с сервера.</p>
 
   <div class="card">
     <h2>Адрес сервера</h2>
@@ -54,24 +57,24 @@
     <h2>Android</h2>
     <p>APK для телефона. Открывает адрес выше сразу; если сервер не ответит — покажет экран,
        где адрес можно вписать или поправить.</p>
-    <a class="dl" href="Nest-4.1.0-android.apk">Скачать APK · 4.9 МБ</a>
-    <div class="meta"><span>ru.newvisual.nest · 4.1.0 (40100) · minSdk 22 · targetSdk 34</span><span>debug-подпись</span></div>
+    <a class="dl" href="Nest-4.2.0-android.apk">Скачать APK · 4.9 МБ</a>
+    <div class="meta"><span>ru.newvisual.nest · 4.2.0 (40200) · minSdk 22 · targetSdk 34</span><span>debug-подпись</span></div>
   </div>
 
   <div class="card">
     <h2>Linux — AppImage</h2>
     <p>Один файл, ничего ставить не нужно. Адрес уже внутри.</p>
-    <a class="dl" href="Nest-4.1.0-linux-x86_64.AppImage">Скачать AppImage · 104 МБ</a>
+    <a class="dl" href="Nest-4.2.0-linux-x86_64.AppImage">Скачать AppImage · 104 МБ</a>
     <div class="meta"><span>x86_64 · Electron 31.7.7</span><span>микрофон и камера разрешены</span></div>
-    <pre>chmod +x Nest-4.1.0-linux-x86_64.AppImage
-./Nest-4.1.0-linux-x86_64.AppImage</pre>
+    <pre>chmod +x Nest-4.2.0-linux-x86_64.AppImage
+./Nest-4.2.0-linux-x86_64.AppImage</pre>
   </div>
 
   <div class="card">
     <h2>Linux — .deb</h2>
     <p>Для Debian / Ubuntu / Mint, ставится в меню приложений и в трей.</p>
-    <a class="dl" href="Nest-4.1.0-linux-amd64.deb">Скачать .deb · 72 МБ</a>
-    <pre>sudo apt install ./Nest-4.1.0-linux-amd64.deb</pre>
+    <a class="dl" href="Nest-4.2.0-linux-amd64.deb">Скачать .deb · 72 МБ</a>
+    <pre>sudo apt install ./Nest-4.2.0-linux-amd64.deb</pre>
   </div>
 
   <div class="card">
@@ -97,7 +100,7 @@
 
   <div class="card">
     <h2>Android через adb</h2>
-    <pre>adb install -r Nest-4.1.0-android.apk</pre>
+    <pre>adb install -r Nest-4.2.0-android.apk</pre>
     <p class="note">Если ставите вручную: разрешите файловому менеджеру установку из неизвестных
       источников. Debug-подпись годится для личного использования; при переходе на release
       нужен свой keystore.</p>

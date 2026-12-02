@@ -1,7 +1,7 @@
 {
   "appId": "ru.newvisual.nest",
   "appName": "Nest",
-  "overrideUserAgent": "Nest/4.1.0 (Android; +https://merry-squid-2022.a.tuna.free)",
+  "overrideUserAgent": "Nest/4.2.0 (Android; +https://merry-squid-2022.a.tuna.free)",
   "webDir": "www",
   "android": {
     "allowMixedContent": true,

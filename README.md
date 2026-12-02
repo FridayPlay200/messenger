@@ -340,8 +340,15 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 
 `npm run apk:debug` runs `apply-native.sh`, which copies the manifest and the checked-in
 icons into the generated project — `npx cap add android` resets both to Capacitor defaults —
-and stamps the version from `package.json` into `build.gradle`, so the APK reports `4.0.0`
+and stamps `mobile/package.json`'s version into `build.gradle`, so the APK reports `4.2.0`
 instead of Gradle's default `1.0`.
+
+There are two version numbers and they are allowed to differ: `package.json` at the root is
+the **server**, `mobile/package.json` and `desktop/package.json` are the **shells**. A shell
+only needs a rebuild when native code changes — the web app it shows comes from the server —
+so the pair moves independently. `tools/pack-apps.sh` names each artifact after the shell
+that produced it and prints both numbers, which is why a release is `Nest-4.2.0-*.apk`
+against a `6.2.0` server.
 Android builds need a JDK 17 and the Android SDK, so do this on a computer, not in Termux.
 Set `server.url` in `mobile/capacitor.config.json` to your public address first. Details:
 [`mobile/README.md`](mobile/README.md).
@@ -369,7 +376,7 @@ The three installers are also committed nowhere but collected by one script, bec
 build folders are wiped on every rebuild:
 
 ```bash
-./tools/pack-apps.sh     # -> release/Nest-<version>-{android.apk,linux-x86_64.AppImage,linux-amd64.deb}
+./tools/pack-apps.sh     # -> release/Nest-<shell-version>-{android.apk,linux-x86_64.AppImage,linux-amd64.deb}
 ```
 
 It copies what is already built, writes `release/SHA256SUMS.txt` and prints the sums; it does

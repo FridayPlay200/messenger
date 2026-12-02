@@ -58,8 +58,10 @@ import java.util.List;
 @CapacitorPlugin(
     name = "NestNative",
     permissions = {
-        @Permission(alias = "notifications", name = "android.permission.POST_NOTIFICATIONS"),
-        @Permission(alias = "bluetooth", name = "android.permission.BLUETOOTH_CONNECT"),
+        /* `strings`, not `name`: Capacitor's annotation takes String[] and an optional alias,
+           and the alias is what `requestPermissionForAlias` above looks up. */
+        @Permission(alias = "notifications", strings = { "android.permission.POST_NOTIFICATIONS" }),
+        @Permission(alias = "bluetooth", strings = { "android.permission.BLUETOOTH_CONNECT" }),
     }
 )
 public class NestNativePlugin extends Plugin {
