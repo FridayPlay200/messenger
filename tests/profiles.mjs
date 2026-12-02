@@ -529,6 +529,45 @@ console.log('\n== an extreme avatar fills its circle at every size ==');
     sheetAvatar.display === 'absolute', JSON.stringify(sheetAvatar));
 }
 
+/* A name and a bio are user text. The server allows 64 and 300 characters; a long
+   transliterated surname or a pasted URL is one unbroken word. Before `overflow-wrap` the
+   text kept its intrinsic width and was clipped by the card, so a real name looked like a
+   rendering bug. Measured as "the text box does not scroll horizontally and the block grew
+   taller than one line". */
+console.log('\n== a long unbroken name and bio wrap instead of being clipped ==');
+{
+  const longName = 'W'.repeat(64);
+  const longBio = 'W'.repeat(120);
+  const saved = await call('PATCH', '/api/me', { displayName: longName, bio: longBio }, B.token);
+  ok('the server stores the 64-character name', saved.s === 200 && saved.d.user.displayName === longName,
+    JSON.stringify(saved.d.user && saved.d.user.displayName && saved.d.user.displayName.length));
+
+  /* Reopen the sheet so it fetches the new text; the open sheet keeps the data it was built
+     with, which is the same reason a photo change refreshes the strip in place. */
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(400);
+  await page.evaluate((chatId) => {
+    const item = Array.from(document.querySelectorAll('.chat-item')).find((x) => x.dataset.chat === String(chatId));
+    if (item) item.click();
+  }, String(dm.id));
+  await page.waitForTimeout(700);
+  await page.evaluate(() => { const head = document.getElementById('chatAvatar'); if (head) head.click(); });
+  await page.waitForSelector('#modal .profile-name', { timeout: 15000 });
+  const wrap = await page.evaluate(() => {
+    const name = document.querySelector('#modal .profile-name');
+    const bio = document.querySelector('#modal .profile-bio');
+    const read = (el) => el && {
+      clientW: el.clientWidth, scrollW: el.scrollWidth, height: Math.round(el.getBoundingClientRect().height),
+      text: (el.textContent || '').length,
+    };
+    return { name: read(name), bio: read(bio) };
+  });
+  ok('the long name wraps inside the card', wrap.name && wrap.name.scrollW <= wrap.name.clientW + 1 && wrap.name.height > 24,
+    JSON.stringify(wrap.name));
+  ok('the long bio wraps inside the card', wrap.bio && wrap.bio.scrollW <= wrap.bio.clientW + 1 && wrap.bio.height > 20,
+    JSON.stringify(wrap.bio));
+}
+
 console.log('\n== errors ==');
 ok('no uncaught page errors', errors.length === 0, errors.slice(0, 3).join(' | '));
 

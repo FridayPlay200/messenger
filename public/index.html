@@ -1402,7 +1402,14 @@
   }
   .sticker-cell:hover { background: rgba(11,17,24,.7); }
   .sticker-cell:active { transform: scale(.93); }
-  .sticker-cell img, .sticker-cell video { width: 100%; height: 100%; object-fit: contain; }
+  /* `.sticker-cell` is a `display: grid; place-items: center` box, exactly like `.avatar`.
+     A percentage height on a child resolves against the indefinite auto row, computes to
+     `auto`, and the picture's own aspect ratio wins: a 300×600 sticker measured 67×134 in a
+     75 px cell and was clipped. Positioning against the padding box has no such dependency. */
+  .sticker-cell img, .sticker-cell video {
+    position: absolute; inset: 0;
+    width: 100%; height: 100%; object-fit: contain;
+  }
   .sticker-cell .del {
     position: absolute; right: 3px; top: 3px; width: 20px; height: 20px;
     border: 0; border-radius: 50%; display: grid; place-items: center;
@@ -1630,13 +1637,18 @@
   .zoom-row { display: flex; align-items: center; gap: 10px; margin: 0 2px 6px; color: var(--muted); }
   .zoom-row input[type="range"] { flex: 1; accent-color: var(--accent); }
   .avatar-hint { margin: 0; text-align: center; font-size: 12px; }
-  .profile-meta { min-width: 0; }
-  .profile-name { font-size: 19px; font-weight: 700; }
+  .profile-meta { min-width: 0; overflow-wrap: anywhere; }
+  /* A name is a name: the server allows 64 characters, and a long transliterated surname is
+     one unbroken word. Without `anywhere` the text runs past the card and is clipped, so a
+     real name looked like a rendering bug. `overflow-wrap` is inherited, so the meta column
+     covers the @username below it too. */
+  .profile-name { font-size: 19px; font-weight: 700; overflow-wrap: anywhere; }
   .profile-status { margin-top: 3px; font-size: 12.5px; color: var(--muted); }
   .profile-status.on { color: #52d98a; }
   .profile-bio {
     margin: 0 0 14px; padding: 10px 12px; border-radius: 12px;
     background: var(--panel-2); font-size: 14px; white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
   .profile-actions { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 14px; }
   .profile-act {
@@ -1801,8 +1813,17 @@
   .preview-thumb {
     width: 58px; height: 58px; flex: none; border-radius: 9px; overflow: hidden;
     background: #0b1219; display: grid; place-items: center; color: var(--muted);
+    /* The image is absolutely positioned to escape the indefinite grid row, so the box has to
+       be its containing block; without this `inset: 0` resolved against the modal. */
+    position: relative;
   }
-  .preview-thumb img, .preview-thumb video { width: 100%; height: 100%; object-fit: cover; display: block; }
+  /* Same grid-host problem as the avatar and the sticker cell: the attachment thumbnail is a
+     `display: grid` box, so a 500×900 photo measured 58×104 inside the 58 px square and the
+     bottom was cut off. Absolute positioning makes the crop exact and centred. */
+  .preview-thumb img, .preview-thumb video {
+    position: absolute; inset: 0;
+    width: 100%; height: 100%; object-fit: cover; display: block;
+  }
   .preview-info { flex: 1; min-width: 0; }
   .preview-name { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .preview-size { font-size: 11px; color: var(--muted); }

@@ -1,4 +1,8 @@
 import { firefox } from 'playwright';
+import { createRequire } from 'node:module';
+
+/* The preview and sticker checks build a tall PNG by hand, so the suite needs zlib. */
+const require = createRequire(import.meta.url);
 
 /* Two reported defects, both verified here rather than asserted.
 
@@ -504,6 +508,119 @@ console.log('\n== a call interrupts a story instead of hiding behind it ==');
     JSON.stringify(afterRing));
   await ctxB2.close();
   await stack.close();
+}
+
+/* ------------------------------------------------------------------ */
+/* 7. images in grid hosts fill their box (preview + sticker)          */
+/* ------------------------------------------------------------------ */
+console.log('\n== an attachment preview and a sticker crop to their box ==');
+{
+  /* Both hosts are `display: grid; place-items: center`, the same shape that squashed the
+     avatar: a percentage height resolves against the indefinite auto row, so the picture fell
+     back to its intrinsic aspect ratio and was clipped. A 500×900 photo measured 58×104 in the
+     58 px preview, and a 300×600 sticker measured 67×134 in a 75 px cell. */
+  const zlib = require('node:zlib');
+  const png = (w, h) => {
+    const raw = Buffer.concat(Array.from({ length: h }, () => Buffer.concat([Buffer.from([0]), Buffer.alloc(w * 3, 0x5a)])));
+    const chunk = (type, data) => {
+      const len = Buffer.alloc(4); len.writeUInt32BE(data.length);
+      const body = Buffer.concat([Buffer.from(type, 'latin1'), data]);
+      const crc = Buffer.alloc(4); crc.writeUInt32BE(zlib.crc32(body));
+      return Buffer.concat([len, body, crc]);
+    };
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4);
+    ihdr[8] = 8; ihdr[9] = 2;
+    return Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0)),
+    ]);
+  };
+
+  /* A sticker pack with a portrait picture, so the cell has an extreme aspect ratio to clip. */
+  const pack = (await call('POST', '/api/stickers/packs', { title: 'Tall ' + tag }, A.token)).d.pack;
+  const up = await fetch(R + '/api/chats/' + dm.id + '/upload?kind=sticker&name=tall.png', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + A.token, 'Content-Type': 'image/png' },
+    body: png(300, 600),
+  });
+  const upBody = await up.json();
+  ok('a tall sticker uploads', up.status === 200 && !!upBody.media, 'status ' + up.status);
+  const added = await call('POST', '/api/stickers/packs/' + pack.id + '/stickers',
+    { mediaId: upBody.media.id, emoji: '🙂' }, A.token);
+  ok('it joins the pack', added.s === 200, 'status ' + added.s);
+
+  const page = await browser.newPage({ viewport: { width: 420, height: 880 } });
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e).slice(0, 140)));
+  await page.goto(R + '/', { waitUntil: 'domcontentloaded' });
+  await page.evaluate((t) => localStorage.setItem('nest_token', t), A.token);
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('.chat-item', { timeout: 20000 });
+  await page.waitForTimeout(700);
+  await page.evaluate((id) => {
+    const item = Array.from(document.querySelectorAll('.chat-item')).find((x) => x.dataset.chat === String(id));
+    if (item) item.click();
+  }, dm.id);
+  await page.waitForTimeout(700);
+
+  /* The composer preview is what the sender sees before pressing send. */
+  await page.setInputFiles('#photoInput', { name: 'tall.png', mimeType: 'image/png', buffer: png(500, 900) });
+  await page.waitForSelector('.preview-thumb img', { timeout: 15000 });
+  await page.waitForTimeout(400);
+  const preview = await page.evaluate(() => {
+    const host = document.querySelector('.preview-thumb');
+    const img = host && host.querySelector('img');
+    if (!host || !img) return { missing: 'thumb' };
+    const b = host.getBoundingClientRect(), r = img.getBoundingClientRect();
+    return {
+      box: [Math.round(b.width), Math.round(b.height)], img: [Math.round(r.width), Math.round(r.height)],
+      position: getComputedStyle(img).position,
+      overflow: r.bottom > b.bottom + 1 || r.right > b.right + 1,
+    };
+  });
+  ok('the attachment preview image fills its square',
+    !preview.missing && preview.box[0] === preview.img[0] && preview.box[1] === preview.img[1] && !preview.overflow,
+    JSON.stringify(preview));
+  ok('the preview image is positioned, not percentage-sized in a grid host',
+    preview.position === 'absolute', JSON.stringify(preview));
+
+  /* Close the preview without sending, then open the sticker picker. */
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(400);
+  await page.evaluate(() => document.getElementById('emojiBtn').click());
+  await page.waitForTimeout(700);
+  await page.evaluate(() => {
+    const tab = Array.from(document.querySelectorAll('button')).find((x) => /^Stickers?$/i.test((x.textContent || '').trim()));
+    if (tab) tab.click();
+  });
+  await page.waitForTimeout(700);
+  const picked = await page.evaluate((title) => {
+    const b = document.querySelector('#stickerPacks button[title="' + title + '"]');
+    if (!b) return false;
+    b.click();
+    return true;
+  }, pack.title);
+  await page.waitForTimeout(600);
+  const cell = await page.evaluate(() => {
+    const host = document.querySelector('.sticker-cell');
+    const img = host && host.querySelector('img');
+    if (!host || !img) return { missing: 'cell' };
+    const b = host.getBoundingClientRect(), r = img.getBoundingClientRect();
+    return {
+      box: [Math.round(b.width), Math.round(b.height)], img: [Math.round(r.width), Math.round(r.height)],
+      position: getComputedStyle(img).position,
+      overflow: r.bottom > b.bottom + 1 || r.right > b.right + 1,
+    };
+  });
+  ok('the tall sticker pack can be opened', picked, String(picked));
+  ok('the sticker image fits its cell',
+    !cell.missing && cell.box[0] === cell.img[0] && cell.box[1] === cell.img[1] && !cell.overflow,
+    JSON.stringify(cell));
+  ok('the sticker image is positioned, not percentage-sized in a grid host',
+    cell.position === 'absolute', JSON.stringify(cell));
+  ok('no page errors while previewing media', errors.length === 0, errors.slice(0, 2).join(' | '));
+  await page.close();
 }
 
 await browser.close();
