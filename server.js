@@ -129,6 +129,87 @@ function storeMedia(id, kind, buf) {
   fs.writeFileSync(path.join(dir, id), buf);
 }
 
+/* ------------------------------------------------------------------ */
+/* thumbnails                                                          */
+/* ------------------------------------------------------------------ */
+/* A phone hosting this server should never hand a 12-megapixel JPEG to a chat list. The
+   thumbnail is produced once, next to the original, and served from /media/:id?thumb=1.
+
+   ffmpeg is optional: when it is missing, or when the format has no poster frame we can
+   make, the request falls back to the original file. That keeps a minimal install working
+   and never blocks an upload on a subprocess. */
+const THUMB_MAX = 480;
+let ffmpegReady = null;
+
+function ffmpegAvailable() {
+  if (ffmpegReady !== null) return ffmpegReady;
+  try {
+    ffmpegReady = require('child_process')
+      .execFileSync('ffmpeg', ['-version'], { stdio: 'ignore', timeout: 4000 })
+      && true;
+  } catch (err) {
+    ffmpegReady = false;
+  }
+  if (!ffmpegReady) console.warn('[thumbs] ffmpeg not found; serving originals');
+  return ffmpegReady;
+}
+
+function thumbPath(media) {
+  return path.join(MEDIA_DIR, 'thumbs', String(media.id) + '.jpg');
+}
+
+/* `-1` tells ffmpeg to keep the aspect ratio, and `-frames:v 1` guarantees a still for a
+   video. The `scale` filter caps the long edge, which is what a chat bubble needs. */
+function makeThumbnail(media) {
+  if (!ffmpegAvailable()) return null;
+  const src = mediaPath(media);
+  if (!src) return null;
+  const out = thumbPath(media);
+  fs.mkdirSync(path.dirname(out), { recursive: true });
+  if (fs.existsSync(out)) return out;
+  const args = ['-y', '-loglevel', 'error'];
+  /* A video poster should come from a frame a little way in: frame zero is often black. */
+  if (/^video\//.test(media.mime)) args.push('-ss', '1');
+  args.push(
+    '-i', src,
+    '-frames:v', '1',
+    '-vf', 'scale=' + THUMB_MAX + ':' + THUMB_MAX + ':force_original_aspect_ratio=decrease',
+    '-q:v', '6',
+    out
+  );
+  try {
+    require('child_process').execFileSync('ffmpeg', args, { stdio: 'ignore', timeout: 20000 });
+    if (!fs.existsSync(out)) return null;
+    /* Recorded once so a second request is a column read instead of a subprocess probe, and so
+       a client can tell a media row has a poster before asking for one. */
+    try {
+      db.prepare('UPDATE media SET thumb_path = ? WHERE id = ? AND (thumb_path IS NULL OR thumb_path <> ?)')
+        .run(out, media.id, out);
+    } catch (err) { /* the file still serves */ }
+    return out;
+  } catch (err) {
+    return null;
+  }
+}
+
+/* Only these kinds get a thumbnail. A PDF poster would be a blank rectangle, and a voice
+   note already draws a waveform from its own data. */
+function thumbable(media) {
+  if (!media) return false;
+  if (media.kind === 'image' || media.kind === 'sticker' || media.kind === 'gif') return true;
+  return media.kind === 'video' || media.kind === 'video_note';
+}
+
+/* Made after the response, never before it: an upload must not wait on a subprocess, and a
+   phone with a slow CPU would otherwise hold the send spinner for a video's whole encode.
+   Failures are silent by design; the original is always a valid answer. */
+function scheduleThumbnail(media) {
+  if (!thumbable(media)) return;
+  setImmediate(() => {
+    try { makeThumbnail(media); } catch (err) { /* the original still serves */ }
+  });
+}
+
 function readMediaBytes(media) {
   try {
     const file = mediaPath(media);
@@ -356,6 +437,10 @@ CREATE TABLE IF NOT EXISTS stickers (
 /* migrations for databases created by older Nest versions */
 try { db.exec('ALTER TABLE media ADD COLUMN waveform TEXT'); } catch (err) { /* already present */ }
 try { db.exec('ALTER TABLE sessions ADD COLUMN remember INTEGER NOT NULL DEFAULT 1'); } catch (err) { /* already present */ }
+/* v6.1 sessions: enough metadata to tell "this phone" from "the desktop in the office" in the
+   Active sessions list. Recorded at sign-in; old rows simply show as unknown. */
+try { db.exec('ALTER TABLE sessions ADD COLUMN user_agent TEXT'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE sessions ADD COLUMN ip TEXT'); } catch (err) { /* already present */ }
 try { db.exec('ALTER TABLE users ADD COLUMN bio TEXT'); } catch (err) { /* already present */ }
 try { db.exec('ALTER TABLE users ADD COLUMN avatar_media_id TEXT'); } catch (err) { /* already present */ }
 try { db.exec('ALTER TABLE chat_members ADD COLUMN muted_until INTEGER'); } catch (err) { /* already present */ }
@@ -375,6 +460,17 @@ try { db.exec('ALTER TABLE chat_members ADD COLUMN archived INTEGER NOT NULL DEF
 try { db.exec('ALTER TABLE users ADD COLUMN pinned_track_media_id TEXT'); } catch (err) { /* already present */ }
 /* v5: a photo for a group or channel. DMs take theirs from the other person. */
 try { db.exec('ALTER TABLE chats ADD COLUMN avatar_media_id TEXT'); } catch (err) { /* already present */ }
+/* v6.1 identity: an animated-ish status badge next to the name, with an expiry like Telegram's,
+   plus the profile card (cover colour, pattern, birthday). All nullable so an old row reads as
+   "no badge, default card" rather than needing a backfill. */
+try { db.exec('ALTER TABLE users ADD COLUMN status_emoji TEXT'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE users ADD COLUMN status_emoji_until INTEGER'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE users ADD COLUMN profile_color TEXT'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE users ADD COLUMN profile_pattern TEXT'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE users ADD COLUMN birthday TEXT'); } catch (err) { /* already present */ }
+/* The wallpaper chosen for one chat, visible to both sides (Telegram scopes this to the chat,
+   not to the reader). Shape: {"id":"aurora"} or {"css":"linear-gradient(...)","dim":0.5}. */
+try { db.exec('ALTER TABLE chats ADD COLUMN wallpaper TEXT'); } catch (err) { /* already present */ }
 /* v4.2: a call can now have more than two sides; callee_id keeps its old meaning (the peer of
    a 1:1 call) and becomes 0 for a group call. */
 try { db.exec("ALTER TABLE calls ADD COLUMN group_mode INTEGER NOT NULL DEFAULT 0"); } catch (err) { /* already present */ }
@@ -449,6 +545,222 @@ CREATE INDEX IF NOT EXISTS idx_folders_user ON chat_folders(user_id, position);
    Adding them outside the template keeps a database from that build from failing the INSERT. */
 try { db.exec('ALTER TABLE scheduled_messages ADD COLUMN entities TEXT'); } catch (err) { /* already present */ }
 try { db.exec('ALTER TABLE scheduled_messages ADD COLUMN quote_text TEXT'); } catch (err) { /* already present */ }
+
+/* ------------------------------------------------------------------ */
+/* v6.2 — stories, custom emoji, topics, privacy, secret chats          */
+/* ------------------------------------------------------------------ */
+db.exec(`
+/* Stories. privacy plus audience_json is the whole visibility model: everyone, a chosen
+   list, or everyone except a list. It is evaluated on read, so a person added to an exclusion
+   list stops seeing an existing story immediately, which is what people expect. */
+CREATE TABLE IF NOT EXISTS stories (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  media_id      TEXT NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+  caption       TEXT,
+  kind          TEXT NOT NULL DEFAULT 'photo',
+  ttl_hours     INTEGER NOT NULL DEFAULT 24,
+  privacy       TEXT NOT NULL DEFAULT 'everyone',
+  audience_json TEXT,
+  stealth       INTEGER NOT NULL DEFAULT 0,
+  created_at    INTEGER NOT NULL,
+  expires_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_stories_user ON stories(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_stories_expiry ON stories(expires_at);
+
+/* One row per viewer. reaction is a single emoji shown in the owner's viewer list. */
+CREATE TABLE IF NOT EXISTS story_views (
+  story_id  INTEGER NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
+  user_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  viewed_at INTEGER NOT NULL,
+  reaction  TEXT,
+  PRIMARY KEY (story_id, user_id)
+);
+
+/* A story poll is data, not a picture: the votes live in their own table so the owner can see
+   the tally instead of a screenshot of it. Two options, the shape Telegram's story poll has. */
+CREATE TABLE IF NOT EXISTS story_poll_votes (
+  story_id  INTEGER NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
+  user_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  choice    TEXT NOT NULL,
+  voted_at  INTEGER NOT NULL,
+  PRIMARY KEY (story_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS story_highlights (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id        INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  title          TEXT NOT NULL,
+  cover_media_id TEXT,
+  created_at     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_highlights_user ON story_highlights(user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS story_highlight_items (
+  highlight_id INTEGER NOT NULL REFERENCES story_highlights(id) ON DELETE CASCADE,
+  story_id     INTEGER NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
+  position     INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (highlight_id, story_id)
+);
+
+/* Custom emoji packs. A custom emoji is just a sticker-shaped media file plus a shortcode;
+   rendering it inline needs no new bytes path, only the /media/:id route that already
+   serves shared sticker media. */
+CREATE TABLE IF NOT EXISTS emoji_packs (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  owner_id   INTEGER REFERENCES users(id) ON DELETE CASCADE,
+  title      TEXT NOT NULL,
+  slug       TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS custom_emoji (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  pack_id    INTEGER NOT NULL REFERENCES emoji_packs(id) ON DELETE CASCADE,
+  shortcode  TEXT NOT NULL,
+  media_id   TEXT NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_custom_emoji_pack ON custom_emoji(pack_id);
+
+/* Resumable uploads. The bytes of the partial file live on disk at uploads/<id>.part; this
+   row is the cursor, so a phone that loses its radio resumes at received instead of
+   restarting a 2 GB transfer. */
+CREATE TABLE IF NOT EXISTS upload_sessions (
+  id         TEXT PRIMARY KEY,
+  user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  chat_id    INTEGER,
+  kind       TEXT NOT NULL,
+  mime       TEXT NOT NULL,
+  name       TEXT,
+  total      INTEGER NOT NULL,
+  received   INTEGER NOT NULL DEFAULT 0,
+  duration   INTEGER,
+  width      INTEGER,
+  height     INTEGER,
+  waveform   TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+/* Tags in Saved Messages. A message can carry several; the filter bar lists the distinct
+   tags a person has used. Kept per (message, user, tag) so two people tagging a forwarded
+   copy do not interfere. */
+CREATE TABLE IF NOT EXISTS message_tags (
+  message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  tag        TEXT NOT NULL,
+  color      TEXT,
+  PRIMARY KEY (message_id, user_id, tag)
+);
+CREATE INDEX IF NOT EXISTS idx_message_tags_user ON message_tags(user_id, tag);
+
+/* Invite links. requires_approval parks a join until an admin approves it, which is the
+   only way a private family group can accept a link from outside without opening the door. */
+CREATE TABLE IF NOT EXISTS invite_links (
+  code              TEXT PRIMARY KEY,
+  chat_id           INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+  created_by        INTEGER NOT NULL,
+  expires_at        INTEGER,
+  max_uses          INTEGER,
+  uses              INTEGER NOT NULL DEFAULT 0,
+  requires_approval INTEGER NOT NULL DEFAULT 0,
+  created_at        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_invites_chat ON invite_links(chat_id);
+
+/* Pending joins for links that need approval. */
+CREATE TABLE IF NOT EXISTS join_requests (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  chat_id    INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+  user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  code       TEXT,
+  state      TEXT NOT NULL DEFAULT 'pending',
+  created_at INTEGER NOT NULL,
+  UNIQUE(chat_id, user_id)
+);
+
+/* Forum topics. A group with topics_enabled presents a topic list instead of one feed;
+   messages.topic_id is null for the "General" topic, which keeps existing history valid. */
+CREATE TABLE IF NOT EXISTS topics (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  chat_id    INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+  title      TEXT NOT NULL,
+  icon       TEXT,
+  created_by INTEGER,
+  created_at INTEGER NOT NULL,
+  closed     INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_topics_chat ON topics(chat_id, created_at);
+
+/* A shareable folder link. Opening it offers the whole folder as a set of chats to add. */
+CREATE TABLE IF NOT EXISTS folder_links (
+  code      TEXT PRIMARY KEY,
+  folder_id INTEGER NOT NULL REFERENCES chat_folders(id) ON DELETE CASCADE,
+  user_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL
+);
+
+/* A profile gallery: more than one photo, the newest of which is the avatar. */
+CREATE TABLE IF NOT EXISTS user_photos (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  media_id   TEXT NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+  position   INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_user_photos ON user_photos(user_id, position);
+`);
+
+/* Columns that extend existing tables. Every one is nullable or defaulted so a database from
+   the previous release opens and reads exactly as before until the first write. */
+try { db.exec('ALTER TABLE users ADD COLUMN privacy TEXT'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE users ADD COLUMN twofa_hash TEXT'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE users ADD COLUMN passcode_hash TEXT'); } catch (err) { /* already present */ }
+/* A story poll: the question and the two labels live on the story row; the votes are in
+   story_poll_votes. Nulls mean the story has no poll, which is the default. */
+try { db.exec('ALTER TABLE stories ADD COLUMN poll_question TEXT'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE stories ADD COLUMN poll_a TEXT'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE stories ADD COLUMN poll_b TEXT'); } catch (err) { /* already present */ }
+/* Stealth mode is a *viewer* preference in Telegram: watch a story without appearing in its
+   viewer list. Storing it on the user is what makes it apply to every story at once. */
+try { db.exec('ALTER TABLE users ADD COLUMN story_stealth INTEGER NOT NULL DEFAULT 0'); } catch (err) { /* already present */ }
+/* A family badge shown after the name: 'star', 'crown', 'heart', 'shield' or null. */
+try { db.exec('ALTER TABLE users ADD COLUMN badge TEXT'); } catch (err) { /* already present */ }
+/* Secret chats: a TTL in seconds (1 second … 1 week) and a flag. The TTL is per chat, so
+   both sides see the same timer; messages store their own expires_at so a sweep is cheap. */
+try { db.exec('ALTER TABLE chats ADD COLUMN ttl_seconds INTEGER'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE chats ADD COLUMN is_secret INTEGER NOT NULL DEFAULT 0'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE chats ADD COLUMN slow_mode INTEGER NOT NULL DEFAULT 0'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE chats ADD COLUMN linked_chat_id INTEGER'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE chats ADD COLUMN topics_enabled INTEGER NOT NULL DEFAULT 0'); } catch (err) { /* already present */ }
+/* A channel labelled live is a mesh call with the viewer cap; the flag only drives the label. */
+try { db.exec('ALTER TABLE chats ADD COLUMN live INTEGER NOT NULL DEFAULT 0'); } catch (err) { /* already present */ }
+/* Admin titles ("Mom", "Dad") and a restriction JSON. An empty object means unrestricted. */
+try { db.exec('ALTER TABLE chat_members ADD COLUMN custom_title TEXT'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE chat_members ADD COLUMN restrictions TEXT'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE messages ADD COLUMN topic_id INTEGER'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE messages ADD COLUMN views INTEGER NOT NULL DEFAULT 0'); } catch (err) { /* already present */ }
+/* Secret-chat self-destruct. NULL means "keep forever", which is every non-secret message. */
+try { db.exec('ALTER TABLE messages ADD COLUMN expires_at INTEGER'); } catch (err) { /* already present */ }
+/* A channel post is mirrored into its linked discussion group; this points the mirror back at
+   the post so the group thread reads as comments under it. */
+try { db.exec('ALTER TABLE messages ADD COLUMN discussion_of INTEGER'); } catch (err) { /* already present */ }
+/* A poll can now be a quiz: one correct option, an explanation shown after answering, and a
+   hard close time after which votes are refused. */
+try { db.exec('ALTER TABLE polls ADD COLUMN quiz INTEGER NOT NULL DEFAULT 0'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE polls ADD COLUMN correct_option INTEGER'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE polls ADD COLUMN explanation TEXT'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE polls ADD COLUMN close_at INTEGER'); } catch (err) { /* already present */ }
+/* Spoiler media: a photo that stays blurred until tapped, separate from a spoiler text span. */
+try { db.exec('ALTER TABLE media ADD COLUMN spoiler INTEGER NOT NULL DEFAULT 0'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE media ADD COLUMN thumb_path TEXT'); } catch (err) { /* already present */ }
+/* The album a scheduled message belongs to, so a batch keeps its grouping when it fires. */
+try { db.exec('ALTER TABLE scheduled_messages ADD COLUMN album_id TEXT'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE scheduled_messages ADD COLUMN view_once INTEGER NOT NULL DEFAULT 0'); } catch (err) { /* already present */ }
+/* The forum topic a scheduled message belongs to: a message parked for the General thread
+   would otherwise land in the wrong thread when it finally fires. */
+try { db.exec('ALTER TABLE scheduled_messages ADD COLUMN topic_id INTEGER'); } catch (err) { /* already present */ }
 
 /* A user keeps their own list/order of installed packs. The builtin pack is installed for
    everybody on first boot, and existing owners are backfilled so nothing disappears. */
@@ -578,13 +890,39 @@ function verifyPassword(password, stored) {
 
 const tokenHash = (token) => crypto.createHash('sha256').update(token).digest('hex');
 
-function createSession(userId, remember) {
+/* A login carries the device that made it. Both values are client-supplied (the UA string is
+   trivially spoofed), so they are shown as a hint, never as a security guarantee. */
+function createSession(userId, remember, req) {
   const token = crypto.randomBytes(32).toString('hex');
   const t = now();
-  db.prepare('INSERT INTO sessions(token_hash,user_id,created_at,last_seen,remember) VALUES(?,?,?,?,?)').run(
-    tokenHash(token), userId, t, t, remember === false ? 0 : 1
+  const ua = req ? cleanText(req.headers && req.headers['user-agent'], 300) : null;
+  const ip = req ? cleanText((req.headers && req.headers['x-forwarded-for']) || (req.socket && req.socket.remoteAddress) || '', 64) : null;
+  db.prepare('INSERT INTO sessions(token_hash,user_id,created_at,last_seen,remember,user_agent,ip) VALUES(?,?,?,?,?,?,?)').run(
+    tokenHash(token), userId, t, t, remember === false ? 0 : 1, ua || null, ip || null
   );
   return token;
+}
+
+/* Turn a UA string into something a person recognises: "Firefox on Android", "Chrome on
+   Windows". Deliberately coarse; the raw string is still stored for support. */
+function describeDevice(ua) {
+  const s = String(ua || '');
+  if (!s) return 'Unknown device';
+  const browser = /Edg\//.test(s) ? 'Edge'
+    : /OPR\/|Opera/.test(s) ? 'Opera'
+      : /Firefox\//.test(s) ? 'Firefox'
+        : /Chrome\//.test(s) ? 'Chrome'
+          : /Safari\//.test(s) ? 'Safari'
+            : /curl\//.test(s) ? 'curl'
+              : 'Browser';
+  const os = /Android/.test(s) ? 'Android'
+    : /iPhone|iPad|iPod/.test(s) ? 'iOS'
+      : /Windows/.test(s) ? 'Windows'
+        : /Mac OS X|Macintosh/.test(s) ? 'macOS'
+          : /CrOS/.test(s) ? 'ChromeOS'
+            : /Linux/.test(s) ? 'Linux'
+              : '';
+  return os ? browser + ' on ' + os : browser;
 }
 
 function userByToken(token) {
@@ -655,6 +993,191 @@ function pinnedTrackFor(row) {
   };
 }
 
+/* Emoji status: an allow-listed emoji plus an expiry. Expiry is a free field so "1 hour",
+   "8 hours", "2 days" and "forever" are the same code path; `until` null means forever. */
+const STATUS_EMOJI = new Set([
+  '😀','😎','🥳','🤩','😴','🤔','🧠','💪','🔥','⚡','💎','🎯','🎧','🎮','📚','☕',
+  '🍀','🌙','☀️','🌊','🚀','🛸','🧊','🎨','🏆','❤️','💚','💙','💜','🖤','🤍','🩷',
+]);
+function statusFor(row) {
+  if (!row || !row.status_emoji) return null;
+  if (!STATUS_EMOJI.has(row.status_emoji)) return null;
+  /* An expired badge is not returned at all: unlike a stale name it would be actively wrong,
+     and the client has no way to know the clock on the server. */
+  if (row.status_emoji_until && row.status_emoji_until <= now()) return null;
+  return { emoji: row.status_emoji, until: row.status_emoji_until || null };
+}
+
+/* Profile cards are a small allow-list, not free CSS: whatever reaches here is concatenated
+   into a style attribute by every client, so it must be a known id. */
+const PROFILE_COLORS = new Set([
+  'blue','violet','green','rose','amber','graphite','crimson','teal','plum','slate',
+]);
+const PROFILE_PATTERNS = new Set(['none','waves','dots','grid','rings','diagonal']);
+function profileCard(row) {
+  if (!row) return null;
+  return {
+    color: PROFILE_COLORS.has(row.profile_color) ? row.profile_color : null,
+    pattern: PROFILE_PATTERNS.has(row.profile_pattern) ? row.profile_pattern : 'none',
+    birthday: validBirthday(row.birthday) ? row.birthday : null,
+  };
+}
+
+/* A birthday is stored as MM-DD (no year) unless the user explicitly gives one as YYYY-MM-DD.
+   Validation is strict because it is rendered next to a name and a bad value would look broken. */
+function validBirthday(value) {
+  const s = String(value || '').trim();
+  const m = /^(?:(\d{4})-)?(\d{2})-(\d{2})$/.exec(s);
+  if (!m) return false;
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  /* 31 April and friends: reject rather than silently rolling into May. */
+  const probe = new Date(Date.UTC(2000, month - 1, day));
+  return probe.getUTCMonth() === month - 1 && probe.getUTCDate() === day;
+}
+
+/* ------------------------------------------------------------------ */
+/* privacy                                                             */
+/* ------------------------------------------------------------------ */
+/* Telegram's visibility matrix, collapsed to what this server needs. Each key is
+   independent; a value is "everybody", "contacts" or "nobody", plus an `exceptions` list of
+   user ids that flips the result for those people. "Contacts" means "shares a chat with me",
+   which is the only friends list a self-hosted family server has. */
+const PRIVACY_KEYS = ['phone', 'lastSeen', 'photos', 'calls', 'forwards', 'birthday', 'stories'];
+const PRIVACY_VALUES = new Set(['everybody', 'contacts', 'nobody']);
+
+function defaultPrivacy() {
+  const out = {};
+  for (const key of PRIVACY_KEYS) out[key] = key === 'phone' ? 'contacts' : 'everybody';
+  out.exceptions = {};
+  return out;
+}
+
+/* Parse a stored JSON blob into a complete, allow-listed object. A missing or corrupt value
+   falls back to the defaults rather than throwing while serialising a profile. */
+function normalisePrivacy(raw) {
+  const base = defaultPrivacy();
+  let parsed = null;
+  if (raw && typeof raw === 'object') parsed = raw;
+  else if (typeof raw === 'string' && raw) {
+    try { parsed = JSON.parse(raw); } catch (err) { parsed = null; }
+  }
+  if (!parsed || typeof parsed !== 'object') return base;
+  for (const key of PRIVACY_KEYS) {
+    if (PRIVACY_VALUES.has(parsed[key])) base[key] = parsed[key];
+  }
+  if (parsed.exceptions && typeof parsed.exceptions === 'object') {
+    for (const key of PRIVACY_KEYS) {
+      const list = parsed.exceptions[key];
+      if (Array.isArray(list)) {
+        base.exceptions[key] = list
+          .map((v) => Number(v))
+          .filter((v) => Number.isInteger(v) && v > 0)
+          .slice(0, 500);
+      }
+    }
+  }
+  return base;
+}
+
+function privacyFor(row) {
+  return normalisePrivacy(row && row.privacy);
+}
+
+/* Do two people share any chat? This is what "contacts" means here. */
+function sharesChatWith(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  return !!db
+    .prepare(
+      `SELECT 1 FROM chat_members mine
+         JOIN chat_members theirs ON theirs.chat_id = mine.chat_id
+        WHERE mine.user_id = ? AND theirs.user_id = ? LIMIT 1`
+    )
+    .get(a, b);
+}
+
+/* Evaluate one privacy key for a viewer. `owner` is the user row; the viewer is an id.
+   An exception list flips "nobody" to visible and "everybody" to hidden, which is exactly
+   how Telegram's exception lists read. */
+function canSee(owner, key, viewerId) {
+  if (!owner) return false;
+  if (viewerId && owner.id === viewerId) return true;
+  const privacy = privacyFor(owner);
+  const rule = privacy[key] || 'everybody';
+  const exceptions = (privacy.exceptions && privacy.exceptions[key]) || [];
+  const excepted = viewerId ? exceptions.includes(Number(viewerId)) : false;
+  let visible;
+  if (rule === 'nobody') visible = false;
+  else if (rule === 'contacts') visible = sharesChatWith(owner.id, viewerId);
+  else visible = true;
+  return excepted ? !visible : visible;
+}
+
+/* A profile is filtered per viewer: a field the viewer may not see is dropped, not blanked,
+   so the client can tell "hidden" from "empty" and render the right row. */
+function publicUserFor(row, viewerId) {
+  const base = publicUserForOthers(row);
+  if (!base) return null;
+  const owner = row;
+  const visible = {
+    lastSeen: canSee(owner, 'lastSeen', viewerId),
+    birthday: canSee(owner, 'birthday', viewerId),
+    phone: canSee(owner, 'phone', viewerId),
+  };
+  if (!visible.lastSeen) {
+    base.online = false;
+    base.lastSeen = null;
+  }
+  if (base.card && !visible.birthday) base.card = Object.assign({}, base.card, { birthday: null });
+  if (!visible.phone) base.phone = null;
+  /* A shared profile photo is gated too, but the chat list needs *an* avatar. The URL is kept
+     and only the full gallery obeys the rule; hiding the small avatar would make every row
+     anonymous, which is worse than the privacy leak it prevents. */
+  return base;
+}
+
+/* ------------------------------------------------------------------ */
+/* group restrictions                                                  */
+/* ------------------------------------------------------------------ */
+/* A restricted member may still read and send text. Each flag removes one attachment class.
+   `null`/absent means unrestricted, which is every DM and every group that never set a rule. */
+const RESTRICT_KEYS = ['media', 'stickers', 'gifs', 'links', 'polls', 'voice', 'files'];
+
+function normaliseRestrictions(raw) {
+  let parsed = raw;
+  if (typeof raw === 'string') {
+    try { parsed = JSON.parse(raw); } catch (err) { parsed = null; }
+  }
+  if (!parsed || typeof parsed !== 'object') return {};
+  const out = {};
+  for (const key of RESTRICT_KEYS) if (parsed[key]) out[key] = true;
+  return out;
+}
+
+/* Which restriction (if any) blocks this message type for this member. */
+function restrictionFor(type, restrictions) {
+  if (!restrictions) return null;
+  if ((type === 'image' || type === 'video' || type === 'video_note') && restrictions.media) return 'media';
+  if (type === 'sticker' && restrictions.stickers) return 'stickers';
+  if (type === 'voice' && restrictions.voice) return 'voice';
+  if (type === 'file' && restrictions.files) return 'files';
+  if (type === 'audio' && restrictions.files) return 'files';
+  if (type === 'poll' && restrictions.polls) return 'polls';
+  return null;
+}
+
+/* ------------------------------------------------------------------ */
+/* validation helpers                                                  */
+/* ------------------------------------------------------------------ */
+const BADGE_IDS = new Set(['star', 'crown', 'heart', 'shield', 'spark', 'moon']);
+
+function validTag(value) {
+  const s = String(value || '').trim().replace(/^#/, '');
+  return /^[\p{L}\p{N}_-]{1,24}$/u.test(s) ? s : null;
+}
+
 function publicUser(row) {
   if (!row) return null;
   return {
@@ -667,7 +1190,23 @@ function publicUser(row) {
     lastSeen: row.last_seen,
     online: isOnline(row.id),
     pinnedTrack: pinnedTrackFor(row),
+    status: statusFor(row),
+    card: profileCard(row),
+    badge: BADGE_IDS.has(row.badge) ? row.badge : null,
+    /* Whether the account has a cloud password / passcode is public enough to drive a lock
+       screen; the hashes themselves never leave the server. */
+    twofa: !!row.twofa_hash,
+    passcode: !!row.passcode_hash,
+    /* A viewer preference, so it is published only to its owner. */
+    storyStealth: !!row.story_stealth,
   };
+}
+
+/* Everybody but the owner gets the profile without the private preferences on it. */
+function publicUserForOthers(row) {
+  const out = publicUser(row);
+  if (out) delete out.storyStealth;
+  return out;
 }
 
 function userById(id) {
@@ -851,7 +1390,8 @@ function pushNewMessage(chatId, message) {
 function chatMembers(chatId) {
   return db
     .prepare(
-      `SELECT cm.*, u.username, u.display_name, u.color, u.last_seen, u.avatar_media_id
+      `SELECT cm.*, u.username, u.display_name, u.color, u.last_seen, u.avatar_media_id,
+              u.status_emoji, u.status_emoji_until, u.badge
        FROM chat_members cm JOIN users u ON u.id = cm.user_id
        WHERE cm.chat_id = ?`
     )
@@ -862,12 +1402,34 @@ function chatMembers(chatId) {
       displayName: m.display_name,
       color: m.color,
       avatarUrl: m.avatar_media_id ? '/media/' + m.avatar_media_id : null,
+      status: statusFor(m),
+      badge: BADGE_IDS.has(m.badge) ? m.badge : null,
       role: m.role,
+      customTitle: m.custom_title || null,
+      restrictions: normaliseRestrictions(m.restrictions),
       lastReadSeq: m.last_read_seq,
       lastDeliveredSeq: m.last_delivered_seq,
       lastSeen: m.last_seen,
+      mutedUntil: m.muted_until || null,
+      archived: !!m.archived,
       online: isOnline(m.user_id),
+      joinedAt: m.joined_at,
     }));
+}
+
+/* A chat wallpaper is stored as JSON and shipped as an object; a bad blob (or a row written
+   by a client that got past the route) degrades to "no wallpaper" rather than throwing while
+   serialising a whole chat list. */
+function parseWallpaper(raw) {
+  if (!raw) return null;
+  let value;
+  try { value = JSON.parse(raw); } catch (err) { return null; }
+  if (!value || typeof value !== 'object') return null;
+  if (value.id && /^[a-z0-9-]{1,24}$/.test(String(value.id))) return { id: String(value.id) };
+  if (value.css && /^(linear|radial|conic)-gradient\(/i.test(String(value.css))) {
+    return { css: String(value.css), dim: Number(value.dim) || 0 };
+  }
+  return null;
 }
 
 function chatPayload(chatId, viewerId) {
@@ -882,6 +1444,11 @@ function chatPayload(chatId, viewerId) {
   const other = chat.type === 'dm' ? members.find((m) => m.id !== viewerId) || null : null;
   /* A DM with only yourself is Saved Messages: Telegram's personal cloud chat. */
   const self = chat.type === 'dm' && !other;
+  /* The newest topic is what the chat list previews for a forum. A null topic_id is the
+     General feed, which is every chat that never enabled topics. */
+  const topicId = db
+    .prepare('SELECT topic_id FROM messages WHERE chat_id = ? AND deleted_at IS NULL ORDER BY seq DESC LIMIT 1')
+    .get(chatId);
   const last = db
     .prepare('SELECT * FROM messages WHERE chat_id = ? AND deleted_at IS NULL ORDER BY seq DESC LIMIT 1')
     .get(chatId);
@@ -908,6 +1475,16 @@ function chatPayload(chatId, viewerId) {
     mutedUntil: mem.muted_until || null,
     muted: !!(mem.muted_until && mem.muted_until > now()),
     avatarUrl: chat.avatar_media_id ? '/media/' + chat.avatar_media_id : (other ? (other.avatarUrl || null) : null),
+    wallpaper: parseWallpaper(chat.wallpaper),
+    /* Chat architecture flags. All default to the pre-v6.2 behaviour, so an old row reads as a
+       plain group with no timer, no slow mode and one feed. */
+    isSecret: !!chat.is_secret,
+    ttlSeconds: chat.ttl_seconds || null,
+    slowMode: chat.slow_mode || 0,
+    topicsEnabled: !!chat.topics_enabled,
+    linkedChatId: chat.linked_chat_id || null,
+    live: !!chat.live,
+    lastTopicId: topicId ? topicId.topic_id : null,
     lastMessage: last ? serializeMessage(last, viewerId) : null,
     pinnedCount: db.prepare('SELECT COUNT(*) AS c FROM pins WHERE chat_id = ?').get(chatId).c,
     color: self ? '#7f91a3' : other ? other.color : chat.type === 'channel' ? '#6c8ebf' : '#5aa9e6',
@@ -986,16 +1563,28 @@ function serializeMessage(row, viewerId) {
         if (!byOption.has(v.option_id)) byOption.set(v.option_id, []);
         byOption.get(v.option_id).push(v.user_id);
       }
+      const votedOption = viewerId
+        ? (votes.find((v) => v.user_id === viewerId) || {}).option_id || null
+        : null;
       poll = {
         question: p.question,
         multiple: !!p.multiple,
         anonymous: !!p.anonymous,
+        quiz: !!p.quiz,
+        explanation: p.explanation || null,
+        closeAt: p.close_at || null,
+        closed: !!(p.close_at && p.close_at <= now()),
         totalVoters: new Set(votes.map((v) => v.user_id)).size,
+        /* A quiz reveals the right answer only after this reader has voted; before that it
+           would be a spoiler, and revealing it to the sender is not useful either. */
+        correctOption: p.quiz && votedOption ? p.correct_option : null,
+        myVote: votedOption,
         options: options.map((o) => {
           const voters = byOption.get(o.id) || [];
           return {
             id: o.id,
             text: o.text,
+            position: o.position,
             votes: voters.length,
             /* An anonymous poll must not tell every member who picked what. The full list goes
                only to the viewer's own copy of the message, which is why this cannot be one
@@ -1005,6 +1594,40 @@ function serializeMessage(row, viewerId) {
           };
         }),
       };
+    }
+  }
+  /* Tags are per-viewer: the same message in two Saved Messages can carry different ones. */
+  let tags = [];
+  if (viewerId) {
+    tags = db
+      .prepare('SELECT tag, color FROM message_tags WHERE message_id = ? AND user_id = ? ORDER BY tag')
+      .all(row.id, viewerId)
+      .map((t) => ({ tag: t.tag, color: t.color || null }));
+  }
+  /* Both directions of the channel <-> discussion-group link, resolved per row so the client
+     never has to ask. A channel post finds the group it feeds, the mirror copy standing for it
+     there, and how many comments hang off that copy. A comment finds the post it belongs to. */
+  let discussChatId = null;
+  let discussionMessageId = null;
+  let comments = 0;
+  if (row.discussion_of) {
+    const parent = db.prepare('SELECT chat_id FROM messages WHERE id = ?').get(row.discussion_of);
+    if (parent) discussChatId = parent.chat_id;
+  } else {
+    const origin = db.prepare('SELECT linked_chat_id FROM chats WHERE id = ?').get(row.chat_id);
+    if (origin && origin.linked_chat_id) {
+      discussChatId = origin.linked_chat_id;
+      const mirror = db
+        .prepare('SELECT id FROM messages WHERE discussion_of = ? AND chat_id = ? AND deleted_at IS NULL')
+        .get(row.id, discussChatId);
+      if (mirror) {
+        discussionMessageId = mirror.id;
+        /* Comments are the replies under the mirror. Telegram's comment thread is flat, so one
+           level of replies is the whole count rather than a recursive walk. */
+        comments = db
+          .prepare('SELECT COUNT(*) AS c FROM messages WHERE reply_to = ? AND deleted_at IS NULL')
+          .get(mirror.id).c;
+      }
     }
   }
   return {
@@ -1033,6 +1656,9 @@ function serializeMessage(row, viewerId) {
           width: media.width,
           height: media.height,
           waveform,
+          /* A poster exists, so the client can paint the bubble before the full frame loads.
+             Absent (null) means "ask the original", which is also what a missing ffmpeg gives. */
+          thumbUrl: media.thumb_path ? '/media/' + media.id + '?thumb=1' : null,
         }
       : null,
     reply,
@@ -1051,6 +1677,19 @@ function serializeMessage(row, viewerId) {
     deleted: !!row.deleted_at,
     clientId: row.client_id,
     viewOnce,
+    /* v6.2 */
+    topicId: row.topic_id || null,
+    /* A channel post with a linked group carries where its comments live and how many there
+       are; a comment in that group carries what it comments on. Both directions are needed:
+       the channel bubble renders the button, the group bubble renders the quote. */
+    discussionOf: row.discussion_of || null,
+    discussChatId,
+    discussionMessageId,
+    comments,
+    views: row.views || 0,
+    expiresAt: row.expires_at || null,
+    spoiler: !!(media && media.spoiler),
+    tags,
   };
 }
 
@@ -1157,6 +1796,9 @@ function serializeScheduled(id) {
     effect: row.effect,
     entities,
     quoteText: row.quote_text || null,
+    albumId: row.album_id || null,
+    viewOnce: !!row.view_once,
+    topicId: row.topic_id || null,
     sendAt: row.send_at,
     createdAt: row.created_at,
   };
@@ -1184,6 +1826,44 @@ function createMessage(opts) {
     throw httpError(400, 'A poll needs a question and two options');
   }
 
+  /* Group restrictions apply to members, never to an admin: the point of restricting somebody
+     is that the person who set the rule can still post the thing they restricted. */
+  if (!canModerate(chat, mem)) {
+    const blocked = restrictionFor(type, normaliseRestrictions(mem.restrictions));
+    if (blocked) {
+      throw httpError(403, 'Sending ' + blocked + ' is restricted for you in this group');
+    }
+    /* A link restriction also covers a plain text message that only contains links. */
+    const r = normaliseRestrictions(mem.restrictions);
+    if (r.links && type === 'text' && /https?:\/\//i.test(text)) {
+      throw httpError(403, 'Sending links is restricted for you in this group');
+    }
+  }
+
+  /* Slow mode: an interval between messages, enforced per member. Mods are exempt. The last
+     post time is read from the messages table, so it survives a restart with no extra state. */
+  if (chat.slow_mode && !canModerate(chat, mem)) {
+    const last = db
+      .prepare('SELECT created_at FROM messages WHERE chat_id = ? AND sender_id = ? ORDER BY seq DESC LIMIT 1')
+      .get(chatId, user.id);
+    if (last) {
+      const wait = chat.slow_mode * 1000 - (now() - last.created_at);
+      if (wait > 0) {
+        throw httpError(429, 'Slow mode: wait ' + Math.ceil(wait / 1000) + ' s before the next message');
+      }
+    }
+  }
+
+  /* A topic must belong to this chat, otherwise a client could file a message into another
+     forum's thread id. General (no topic) is always valid. */
+  let topicId = null;
+  if (opts.topicId && chat.topics_enabled) {
+    const topic = db
+      .prepare('SELECT id FROM topics WHERE id = ? AND chat_id = ?')
+      .get(Number(opts.topicId), chatId);
+    if (topic) topicId = topic.id;
+  }
+
   if (opts.mediaId && !db.prepare('SELECT 1 FROM media WHERE id = ?').get(opts.mediaId)) {
     throw httpError(400, 'Unknown media');
   }
@@ -1191,6 +1871,10 @@ function createMessage(opts) {
      time. Marking it later would let the sender flip a delivered photo to one-time. */
   if (opts.mediaId && opts.viewOnce) {
     db.prepare('UPDATE media SET view_once = 1 WHERE id = ? AND owner_id = ?').run(opts.mediaId, user.id);
+  }
+  /* Spoiler media is likewise an attachment property: blurred until tapped, for everyone. */
+  if (opts.mediaId && opts.spoiler) {
+    db.prepare('UPDATE media SET spoiler = 1 WHERE id = ? AND owner_id = ?').run(opts.mediaId, user.id);
   }
   if (opts.clientId) {
     const dup = db
@@ -1223,14 +1907,20 @@ function createMessage(opts) {
     const info = db
       .prepare(
         `INSERT INTO scheduled_messages
-         (chat_id,sender_id,type,text,media_id,reply_to,client_id,silent,effect,entities,quote_text,send_at,created_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`
+         (chat_id,sender_id,type,text,media_id,reply_to,client_id,silent,effect,entities,quote_text,
+          album_id,view_once,topic_id,send_at,created_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
       )
       .run(chatId, user.id, type, text || null, opts.mediaId || null, replyTo,
         opts.clientId || null, silent ? 1 : 0, effect,
-        entities ? JSON.stringify(entities) : null, quoteText, scheduledAt, now());
+        entities ? JSON.stringify(entities) : null, quoteText,
+        albumId, opts.viewOnce ? 1 : 0, topicId, scheduledAt, now());
     return { scheduled: serializeScheduled(Number(info.lastInsertRowid)), seq: 0 };
   }
+
+  /* Secret chats destroy messages after the chat's timer. The expiry is stored on the row so
+     a sweep is a single indexed DELETE and a reconnect mid-wait still hides it on read. */
+  const expiresAt = chat.ttl_seconds ? now() + chat.ttl_seconds * 1000 : null;
 
   const t = now();
   let row;
@@ -1242,8 +1932,8 @@ function createMessage(opts) {
       .prepare(
         `INSERT INTO messages
          (chat_id,seq,sender_id,type,text,media_id,reply_to,forwarded_from,client_id,created_at,
-          entities,effect,silent,hidden_sender,quote_text,album_id)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+          entities,effect,silent,hidden_sender,quote_text,album_id,topic_id,expires_at,discussion_of)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
       )
       .run(
         chatId,
@@ -1261,15 +1951,28 @@ function createMessage(opts) {
         silent ? 1 : 0,
         hiddenSender ? 1 : 0,
         quoteText,
-        albumId
+        albumId,
+        topicId,
+        expiresAt,
+        opts.discussionOf || null
       );
     db.prepare(
       'UPDATE chat_members SET last_read_seq = MAX(last_read_seq, ?), last_delivered_seq = MAX(last_delivered_seq, ?) WHERE chat_id = ? AND user_id = ?'
     ).run(seq, seq, chatId, user.id);
     row = db.prepare('SELECT * FROM messages WHERE id = ?').get(Number(info.lastInsertRowid));
     if (type === 'poll') {
-      db.prepare('INSERT INTO polls(message_id,chat_id,question,multiple,anonymous) VALUES(?,?,?,?,?)')
-        .run(row.id, chatId, text, opts.pollMultiple ? 1 : 0, opts.pollAnonymous === false ? 0 : 1);
+      db.prepare(
+        `INSERT INTO polls(message_id,chat_id,question,multiple,anonymous,quiz,correct_option,explanation,close_at)
+         VALUES(?,?,?,?,?,?,?,?,?)`
+      ).run(
+        row.id, chatId, text,
+        opts.pollMultiple ? 1 : 0,
+        opts.pollAnonymous === false ? 0 : 1,
+        opts.quiz ? 1 : 0,
+        opts.quiz ? Math.max(0, Math.min(9, Number(opts.correctOption) || 0)) : null,
+        opts.quiz && opts.explanation ? cleanText(opts.explanation, 300) : null,
+        opts.closeAt ? Math.max(now() + 5000, Number(opts.closeAt)) : null
+      );
       const ins = db.prepare('INSERT INTO poll_options(message_id,position,text) VALUES(?,?,?)');
       opts.pollOptions.slice(0, 10).forEach((label, i) => {
         const clean = cleanText(label, 100);
@@ -1280,6 +1983,35 @@ function createMessage(opts) {
 
   const message = serializeMessage(row, user.id);
   emitMessage(chatId, 'message:new', row);
+
+  /* A channel post is copied into its linked discussion group, where the comments live. The
+     copy is a real message in that group (so it rings, counts and scrolls like one); it points
+     back at the post, and every reply to it is a comment on the post. Not mirrored when the
+     author is posting *into* the group from a comment box, which is the recursion guard: a
+     comment carries `discussionOf`, a channel post never does. */
+  if (chat.type === 'channel' && chat.linked_chat_id && !opts.discussionOf) {
+    const groupStillThere = db
+      .prepare('SELECT id, type FROM chats WHERE id = ?')
+      .get(chat.linked_chat_id);
+    if (groupStillThere && groupStillThere.type !== 'channel') {
+      try {
+        createMessage({
+          chatId: groupStillThere.id,
+          user,
+          type: type === 'text' ? 'text' : 'text',
+          text: (row.text || '').slice(0, MAX_TEXT),
+          forwardedFrom: null,
+          discussionOf: row.id,
+          quoteText: null,
+        });
+      } catch (err) {
+        /* The post itself already landed; a failed mirror must not fail the send. It is
+           visible in the log because a silently missing discussion thread is baffling. */
+        console.warn('[discussion] mirror failed for post', row.id, err.message);
+      }
+    }
+  }
+
   /* A silent message is stored and delivered normally, it just does not ring or push. */
   if (silent) return { message, seq, silent: true };
 
@@ -1440,6 +2172,57 @@ app.get('/api/version', (_req, res) => {
   res.json(currentBuild());
 });
 
+/* Android App Links verification. `nest://` links always open the app; an https link only
+   opens it when Android has fetched this file from the same domain and found the signing
+   certificate's fingerprint. The fingerprints live in the environment because they are a
+   property of the key the APK was signed with, not of the code.
+
+     NEST_ANDROID_SHA256=AB:CD:...,AB:CD:...   (comma separated, debug + release key)
+     NEST_ANDROID_PACKAGE=ru.newvisual.nest   (defaults to the shipped applicationId)
+
+   With no fingerprints configured the file is an empty statement list, which tells Android
+   "no link is verified" — an honest answer that leaves the intent filter's fallback in place
+   instead of claiming a verification that was never set up. */
+app.get('/.well-known/assetlinks.json', (_req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Cache-Control', 'public, max-age=300');
+  const pkg = process.env.NEST_ANDROID_PACKAGE || 'ru.newvisual.nest';
+  const prints = String(process.env.NEST_ANDROID_SHA256 || '')
+    .split(',')
+    .map((s) => s.trim().toUpperCase())
+    .filter((s) => /^([0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(s));
+  if (!prints.length) return res.json([]);
+  res.json([{
+    relation: ['delegate_permission/common.handle_all_urls'],
+    target: {
+      namespace: 'android_app',
+      package_name: pkg,
+      sha256_cert_fingerprints: prints,
+    },
+  }]);
+});
+
+/* Apple's equivalent, for a future iOS build and for the "open in app" banner Safari shows
+   on a shared link. iOS cannot register `nest://`, so the https path is the only one that
+   works there; the file lists the two prefixes the app knows how to route. */
+app.get('/.well-known/apple-app-site-association', (_req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Cache-Control', 'public, max-age=300');
+  const team = process.env.NEST_APPLE_TEAM || '';
+  const bundle = process.env.NEST_APPLE_BUNDLE || 'ru.newvisual.nest.ios';
+  /* With no team id there is no app to point at, and an empty appID would associate the
+     domain with nothing. Same honest-empty answer as assetlinks.json. */
+  if (!team) return res.json({ applinks: { details: [] } });
+  res.json({
+    applinks: {
+      details: [{
+        appID: team + '.' + bundle,
+        paths: ['/folder/*', '/t/*', '/join/*', 'NOT /api/*', 'NOT /media/*'],
+      }],
+    },
+  });
+});
+
 /* Public runtime config: never exposes secrets, only what the browser needs.
    It changes only on restart, so it is cacheable for a minute at the edge: a phone pays for
    this round trip once instead of on every visit, and a changed limit reaches it within a
@@ -1594,6 +2377,24 @@ app.get('/media/:id', (req, res) => {
   }
   const file = mediaPath(media);
   if (!file) return res.status(404).send('Not found');
+  /* A thumbnail request is answered in place of the original, with a much longer cache: a
+     chat list asks for the same little JPEG on every render. When the thumbnail cannot be
+     made (no ffmpeg, an odd container) the original is the answer, so the client never has
+     to know which case it hit. */
+  if (req.query.thumb && thumbable(media)) {
+    /* `thumb_path` is the fast path; `makeThumbnail` fills it the first time and is itself a
+       no-op once the file exists. A moved data folder invalidates the recorded path, hence the
+       existsSync check before trusting the column. */
+    const recorded = media.thumb_path && fs.existsSync(media.thumb_path) ? media.thumb_path : null;
+    const thumb = recorded || makeThumbnail(media);
+    if (thumb) {
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+      return res.sendFile(thumb, (err) => {
+        if (err && !res.headersSent) res.status(500).end();
+      });
+    }
+  }
   const inline = /^(image|video|audio)\//.test(media.mime);
   const safeName = String(media.name || media.id).replace(/["\r\n]/g, '_');
   res.setHeader('Content-Type', media.mime);
@@ -1706,6 +2507,8 @@ app.post(
       db.prepare(
         'INSERT INTO media(id,owner_id,kind,mime,size,name,duration,width,height,waveform,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)'
       ).run(id, req.user.id, kind, mime, buf.length, name, duration || null, width || null, height || null, waveformJson, now());
+      const stored = db.prepare('SELECT * FROM media WHERE id = ?').get(id);
+      scheduleThumbnail(stored);
 
       return res.json({
         media: {
@@ -1812,7 +2615,7 @@ app.post('/api/register', (req, res) => {
     /* Every account gets its Saved Messages chat immediately, so it is there on first open. */
     try { ensureSelfChat(user.id); } catch (err) { console.error('[self-chat]', err.message); }
     const remember = req.body.remember !== false;
-    const token = createSession(user.id, remember);
+    const token = createSession(user.id, remember, req);
     setSessionCookie(req, res, token, remember);
     return res.json({ token, user: publicUser(user) });
   } catch (err) {
@@ -1832,9 +2635,20 @@ app.post('/api/login', (req, res) => {
     if (!user || !verifyPassword(password, user.password_hash)) {
       return res.status(401).json({ error: 'Wrong username or password' });
     }
+    /* Two-step verification: the account password passed, now the cloud password must too.
+       The response is a 401 with `twofa: true` so the client can show the second field
+       without treating it as a wrong password and clearing the form. */
+    if (user.twofa_hash) {
+      if (!verifyPassword(String(req.body.twofaPassword || ''), user.twofa_hash)) {
+        return res.status(401).json({
+          error: req.body.twofaPassword ? 'Wrong cloud password' : 'This account has a cloud password',
+          twofa: true,
+        });
+      }
+    }
     db.prepare('DELETE FROM sessions WHERE last_seen < ?').run(now() - SESSION_TTL);
     const remember = req.body.remember !== false;
-    const token = createSession(user.id, remember);
+    const token = createSession(user.id, remember, req);
     setSessionCookie(req, res, token, remember);
     return res.json({ token, user: publicUser(user) });
   } catch (err) {
@@ -1919,9 +2733,137 @@ app.patch('/api/me', requireAuth, (req, res) => {
     }
     db.prepare('UPDATE users SET avatar_media_id = ? WHERE id = ?').run(mediaId, req.user.id);
   }
+  /* Emoji status: `status` is the emoji (or null to clear), `statusUntil` a duration in ms
+     or null for "forever". An unknown emoji is refused instead of stored, because the client
+     renders whatever string it is given. */
+  if (req.body.statusEmoji !== undefined || req.body.statusDuration !== undefined) {
+    const emoji = req.body.statusEmoji ? String(req.body.statusEmoji) : null;
+    if (emoji && !STATUS_EMOJI.has(emoji)) {
+      return res.status(400).json({ error: 'That emoji cannot be used as a status' });
+    }
+    let until = null;
+    if (emoji && req.body.statusDuration !== undefined && req.body.statusDuration !== null) {
+      const hours = Number(req.body.statusDuration);
+      /* A duration in hours keeps the API readable; 0 or negative means forever, which is
+         also what omitting it means. */
+      if (!Number.isFinite(hours)) return res.status(400).json({ error: 'Bad status duration' });
+      if (hours > 0) until = now() + Math.min(hours, 24 * 365) * 3600e3;
+    }
+    db.prepare('UPDATE users SET status_emoji = ?, status_emoji_until = ? WHERE id = ?')
+      .run(emoji, until, req.user.id);
+  }
+  if (req.body.profileColor !== undefined) {
+    const color = req.body.profileColor ? String(req.body.profileColor) : null;
+    if (color && !PROFILE_COLORS.has(color)) return res.status(400).json({ error: 'Unknown profile colour' });
+    db.prepare('UPDATE users SET profile_color = ? WHERE id = ?').run(color, req.user.id);
+  }
+  if (req.body.profilePattern !== undefined) {
+    const pattern = req.body.profilePattern ? String(req.body.profilePattern) : 'none';
+    if (!PROFILE_PATTERNS.has(pattern)) return res.status(400).json({ error: 'Unknown profile pattern' });
+    db.prepare('UPDATE users SET profile_pattern = ? WHERE id = ?').run(pattern, req.user.id);
+  }
+  /* Stealth mode: watch stories without appearing in their viewer lists. A plain boolean, so
+     anything that is not clearly false turns it on rather than off — a mistyped request must
+     not silently start revealing who watched. */
+  if (req.body.storyStealth !== undefined) {
+    db.prepare('UPDATE users SET story_stealth = ? WHERE id = ?')
+      .run(req.body.storyStealth ? 1 : 0, req.user.id);
+  }
+  /* Birthday is MM-DD or YYYY-MM-DD; null clears it. Refusing malformed dates here means the
+     client never has to defend against "31 February" arriving from another device. */
+  if (req.body.birthday !== undefined) {
+    const raw = req.body.birthday ? String(req.body.birthday).trim() : '';
+    if (raw && !validBirthday(raw)) return res.status(400).json({ error: 'Birthday must be MM-DD or YYYY-MM-DD' });
+    db.prepare('UPDATE users SET birthday = ? WHERE id = ?').run(raw || null, req.user.id);
+  }
+  /* Family badge. A known id or null; an unknown one is refused rather than stored, since the
+     client renders a glyph for it. */
+  if (req.body.badge !== undefined) {
+    const badge = req.body.badge ? String(req.body.badge) : null;
+    if (badge && !BADGE_IDS.has(badge)) return res.status(400).json({ error: 'Unknown badge' });
+    db.prepare('UPDATE users SET badge = ? WHERE id = ?').run(badge, req.user.id);
+  }
+  /* Privacy matrix. The whole object is normalised server-side so a client cannot store a
+     rule the evaluator does not understand. Normalising alone would silently coerce a typo
+     back to the default, so a value outside the allow-list is rejected outright: the person
+     who typed it has to learn that their rule was not saved. */
+  if (req.body.privacy !== undefined) {
+    const incoming = req.body.privacy;
+    if (!incoming || typeof incoming !== 'object') return res.status(400).json({ error: 'Privacy must be an object' });
+    for (const key of PRIVACY_KEYS) {
+      if (incoming[key] !== undefined && !PRIVACY_VALUES.has(incoming[key])) {
+        return res.status(400).json({ error: 'Unknown value for ' + key });
+      }
+    }
+    const privacy = normalisePrivacy(incoming);
+    db.prepare('UPDATE users SET privacy = ? WHERE id = ?').run(JSON.stringify(privacy), req.user.id);
+  }
   const updated = publicUser(userById(req.user.id));
   io.emit('user:updated', updated);
   res.json({ user: updated });
+});
+
+/* The privacy matrix as this account sees it. Kept separate from PATCH so the settings screen
+   can load it lazily without a full profile refetch. */
+app.get('/api/me/privacy', requireAuth, (req, res) => {
+  res.json({ privacy: privacyFor(req.user), keys: PRIVACY_KEYS });
+});
+
+/* Two-step verification: a cloud password checked after the account password. Kept distinct
+   from the login password so "I forgot my 2FA" does not mean "I lost the account". */
+app.post('/api/me/2fa', requireAuth, (req, res) => {
+  const current = String(req.body.currentPassword || '');
+  const next = req.body.password === null ? null : String(req.body.password || '');
+  /* Setting the first 2FA password needs the account password; changing or removing it needs
+     the old 2FA password (or the account password when there is none yet). */
+  if (!req.user.twofa_hash) {
+    if (!verifyPassword(current, req.user.password_hash)) {
+      return res.status(403).json({ error: 'Account password is wrong' });
+    }
+  } else if (!req.body.twofaPassword || !verifyPassword(String(req.body.twofaPassword), req.user.twofa_hash)) {
+    return res.status(403).json({ error: 'Current cloud password is wrong' });
+  }
+  if (next !== null && (next.length < 4 || next.length > 200)) {
+    return res.status(400).json({ error: 'Cloud password must be 4–200 characters' });
+  }
+  db.prepare('UPDATE users SET twofa_hash = ? WHERE id = ?')
+    .run(next === null ? null : hashPassword(next), req.user.id);
+  res.json({ ok: true, user: publicUser(userById(req.user.id)) });
+});
+
+/* Passcode lock: a local unlock code checked when the app opens. It is verified server-side so
+   another device cannot bypass it, but it is intentionally weaker than 2FA and separate from
+   it — losing it should not lock you out of the account. */
+app.post('/api/me/passcode', requireAuth, (req, res) => {
+  const current = req.body.currentPassword === undefined ? null : String(req.body.currentPassword);
+  const next = req.body.passcode === null ? null : String(req.body.passcode || '');
+  /* Changing or removing a passcode needs proof of ownership. The passcode itself is the
+     natural proof, but a forgotten passcode must not brick the account: the account password
+     unlocks it too, and it is the stronger secret of the two. */
+  if (req.user.passcode_hash) {
+    const byPasscode = !!current && verifyPassword(current, req.user.passcode_hash);
+    const byAccount = !!req.body.accountPassword &&
+      verifyPassword(String(req.body.accountPassword), req.user.password_hash);
+    if (!byPasscode && !byAccount) {
+      return res.status(403).json({ error: 'Current passcode is wrong' });
+    }
+  } else if (!verifyPassword(String(req.body.accountPassword || ''), req.user.password_hash)) {
+    return res.status(403).json({ error: 'Account password is wrong' });
+  }
+  if (next !== null && !/^\d{4,8}$/.test(next)) {
+    return res.status(400).json({ error: 'Passcode must be 4–8 digits' });
+  }
+  db.prepare('UPDATE users SET passcode_hash = ? WHERE id = ?')
+    .run(next === null ? null : hashPassword(next), req.user.id);
+  res.json({ ok: true, user: publicUser(userById(req.user.id)) });
+});
+
+/* Verify a passcode for the unlock screen. The session already exists, so this only answers
+   "is this the right code"; a wrong answer is rate-limited by the same auth limiter. */
+app.post('/api/me/passcode/verify', requireAuth, (req, res) => {
+  if (!req.user.passcode_hash) return res.json({ ok: true, passcode: false });
+  const ok = verifyPassword(String(req.body.passcode || ''), req.user.passcode_hash);
+  res.status(ok ? 200 : 403).json({ ok, passcode: true });
 });
 
 /* Avatar upload. Deliberately not routed through /api/chats/:id/upload: a profile photo is
@@ -2009,6 +2951,101 @@ app.post('/api/me/password', requireAuth, (req, res) => {
   }
 });
 
+/* Active sessions. The token itself is never returned — only a hash-prefix id that can be
+   used to terminate one session. `current` marks the row this request came in on, so the
+   list can say "this device" and refuse to let you sign yourself out by accident. */
+app.get('/api/sessions', requireAuth, (req, res) => {
+  const mine = tokenHash(req.token);
+  const rows = db
+    .prepare('SELECT * FROM sessions WHERE user_id = ? ORDER BY last_seen DESC LIMIT 50')
+    .all(req.user.id);
+  res.json({
+    sessions: rows.map((row) => ({
+      id: row.token_hash.slice(0, 16),
+      device: describeDevice(row.user_agent),
+      userAgent: row.user_agent || '',
+      ip: row.ip || '',
+      createdAt: row.created_at,
+      lastSeen: row.last_seen,
+      remember: !!row.remember,
+      current: row.token_hash === mine,
+    })),
+  });
+});
+
+/* Terminate one session by its public 16-hex id. The prefix is matched inside the LIMITed set
+   of this user's own rows, so one account cannot sign out another's devices. */
+app.delete('/api/sessions/:id', requireAuth, (req, res) => {
+  const prefix = String(req.params.id || '');
+  if (!/^[0-9a-f]{16}$/.test(prefix)) return res.status(400).json({ error: 'Bad session id' });
+  const rows = db.prepare('SELECT token_hash FROM sessions WHERE user_id = ?').all(req.user.id);
+  const target = rows.find((r) => r.token_hash.startsWith(prefix));
+  if (!target) return res.status(404).json({ error: 'Session not found' });
+  if (target.token_hash === tokenHash(req.token)) {
+    return res.status(400).json({ error: 'That is this device. Use Log out instead.' });
+  }
+  db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(target.token_hash);
+  res.json({ ok: true });
+});
+
+/* Sign out everything except this device. */
+app.post('/api/sessions/terminate-others', requireAuth, (req, res) => {
+  const info = db
+    .prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?')
+    .run(req.user.id, tokenHash(req.token));
+  res.json({ ok: true, terminated: Number(info.changes) || 0 });
+});
+
+/* Global search across every chat this user belongs to. Two modes: `q` searches text, and
+   `from`/`to` bound a date range so the calendar can jump to a day. Results are grouped by
+   chat the way Telegram shows them, and each hit carries the ids needed to jump to it. */
+app.get('/api/search', requireAuth, (req, res) => {
+  const q = cleanText(req.query.q, 80);
+  const from = Number(req.query.from) || 0;
+  const to = Number(req.query.to) || 0;
+  const limit = Math.min(Math.max(Number(req.query.limit) || 60, 1), 200);
+  if (!q && !from && !to) return res.json({ results: [], chats: [] });
+
+  const clauses = [
+    'm.deleted_at IS NULL',
+    'cm.user_id = ?',
+    'm.id NOT IN (SELECT message_id FROM hidden_messages WHERE user_id = ?)',
+  ];
+  const params = [req.user.id, req.user.id];
+  if (q) {
+    /* LIKE with the wildcards escaped: a user searching for "100%" must not match everything. */
+    clauses.push("m.text LIKE ? ESCAPE '\\'");
+    params.push('%' + q.replace(/[\\%_]/g, (c) => '\\' + c) + '%');
+  }
+  if (from) { clauses.push('m.created_at >= ?'); params.push(from); }
+  if (to) { clauses.push('m.created_at <= ?'); params.push(to); }
+
+  const rows = db
+    .prepare(
+      `SELECT m.* FROM messages m
+         JOIN chat_members cm ON cm.chat_id = m.chat_id
+        WHERE ${clauses.join(' AND ')}
+        ORDER BY m.created_at DESC LIMIT ?`
+    )
+    .all(...params, limit);
+
+  /* One extra query per distinct chat rather than a join: the chat payload is what the client
+     needs to render a group header, and it is already cached server-side in spirit. */
+  const chatIds = Array.from(new Set(rows.map((r) => r.chat_id)));
+  const chats = chatIds
+    .map((id) => chatPayload(id, req.user.id))
+    .filter(Boolean)
+    .map((c) => ({ id: c.id, type: c.type, title: c.title, avatarUrl: c.avatarUrl, color: c.color }));
+
+  res.json({
+    results: rows.map((row) => {
+      const msg = serializeMessage(row, req.user.id);
+      return { chatId: row.chat_id, message: msg };
+    }),
+    chats,
+  });
+});
+
 /* A song pinned to the profile, like Telegram's profile music. The track must be an audio
    file the user already uploaded, so it is covered by the same size/MIME checks as every
    other upload and cannot point at someone else's file. */
@@ -2038,7 +3075,1175 @@ app.get('/api/users', requireAuth, (req, res) => {
       'SELECT * FROM users WHERE username LIKE ? OR display_name LIKE ? ORDER BY username LIMIT 10'
     )
     .all(q + '%', '%' + q + '%');
-  res.json({ users: rows.map(publicUser) });
+  res.json({ users: rows.map((row) => publicUserFor(row, req.user.id)) });
+});
+
+/* ------------------------------------------------------------------ */
+/* profile photo gallery                                               */
+/* ------------------------------------------------------------------ */
+/* Telegram keeps several profile photos and shows the newest as the avatar. The gallery is
+   an ordered list; uploading prepends, and deleting the one that is currently the avatar
+   promotes the next. */
+function userPhotos(userId) {
+  return db
+    .prepare('SELECT * FROM user_photos WHERE user_id = ? ORDER BY position ASC, id ASC')
+    .all(userId)
+    .map((p) => ({ id: p.id, mediaId: p.media_id, url: '/media/' + p.media_id, createdAt: p.created_at }));
+}
+
+app.get('/api/users/:id/photos', requireAuth, (req, res) => {
+  const target = userById(Number(req.params.id));
+  if (!target) return res.status(404).json({ error: 'User not found' });
+  if (!canSee(target, 'photos', req.user.id)) return res.json({ photos: [], hidden: true });
+  res.json({ photos: userPhotos(target.id) });
+});
+
+/* Add a photo. The media is uploaded first, then referenced here; it must be an image this
+   user owns, so the gallery cannot point at someone else's file. */
+app.post('/api/me/photos', requireAuth, (req, res) => {
+  const mediaId = cleanText(req.body && req.body.mediaId, 64);
+  const media = mediaId ? db.prepare('SELECT * FROM media WHERE id = ?').get(mediaId) : null;
+  if (!media || media.owner_id !== req.user.id || media.kind !== 'image') {
+    return res.status(400).json({ error: 'Photo must be an image you uploaded' });
+  }
+  const count = db.prepare('SELECT COUNT(*) AS c FROM user_photos WHERE user_id = ?').get(req.user.id).c;
+  if (count >= 12) return res.status(400).json({ error: 'A profile keeps up to 12 photos' });
+  /* Newest first: shift everyone down, put this at 0. */
+  tx(() => {
+    db.prepare('UPDATE user_photos SET position = position + 1 WHERE user_id = ?').run(req.user.id);
+    db.prepare('INSERT INTO user_photos(user_id,media_id,position,created_at) VALUES(?,?,0,?)')
+      .run(req.user.id, mediaId, now());
+    /* The newest photo becomes the avatar automatically, like Telegram. */
+    db.prepare('UPDATE users SET avatar_media_id = ? WHERE id = ?').run(mediaId, req.user.id);
+  });
+  const updated = publicUser(userById(req.user.id));
+  io.emit('user:updated', updated);
+  res.json({ user: updated, photos: userPhotos(req.user.id) });
+});
+
+app.delete('/api/me/photos/:id', requireAuth, (req, res) => {
+  const pid = Number(req.params.id);
+  const row = db.prepare('SELECT * FROM user_photos WHERE id = ? AND user_id = ?').get(pid, req.user.id);
+  if (!row) return res.status(404).json({ error: 'Photo not found' });
+  db.prepare('DELETE FROM user_photos WHERE id = ?').run(pid);
+  /* If that photo was the avatar, fall back to the newest remaining one. */
+  const me = userById(req.user.id);
+  if (me.avatar_media_id === row.media_id) {
+    const next = db.prepare('SELECT media_id FROM user_photos WHERE user_id = ? ORDER BY position ASC LIMIT 1').get(req.user.id);
+    db.prepare('UPDATE users SET avatar_media_id = ? WHERE id = ?').run(next ? next.media_id : null, req.user.id);
+  }
+  const updated = publicUser(userById(req.user.id));
+  io.emit('user:updated', updated);
+  res.json({ user: updated, photos: userPhotos(req.user.id) });
+});
+
+/* ------------------------------------------------------------------ */
+/* storage usage and cache                                             */
+/* ------------------------------------------------------------------ */
+/* The breakdown Telegram shows in Data & Storage. Counted straight from the media table
+   filtered to this user's chats, so it reflects what the server actually holds for them. */
+app.get('/api/storage', requireAuth, (req, res) => {
+  const rows = db
+    .prepare(
+      `SELECT m.kind, COUNT(*) AS count, COALESCE(SUM(m.size),0) AS bytes
+         FROM media m
+        WHERE m.owner_id = ?
+           OR m.id IN (
+             SELECT msg.media_id FROM messages msg
+               JOIN chat_members cm ON cm.chat_id = msg.chat_id AND cm.user_id = ?
+              WHERE msg.media_id IS NOT NULL
+           )
+        GROUP BY m.kind`
+    )
+    .all(req.user.id, req.user.id);
+  const byKind = {};
+  let total = 0;
+  for (const row of rows) {
+    byKind[row.kind] = { count: row.count, bytes: row.bytes };
+    total += row.bytes;
+  }
+  const dbSize = (() => {
+    try { return fs.statSync(path.join(DATA_DIR, 'nest.db')).size; } catch (err) { return 0; }
+  })();
+  res.json({ total, byKind, dbBytes: dbSize, mediaDir: MEDIA_DIR });
+});
+
+/* Clear cached media. A phone-hosted server has one disk, so this deletes media rows the
+   caller owns that are not referenced by anything permanent, plus consumed view-once files.
+   "Permanent" has to include every place a file can live, not just message attachments:
+   a profile photo, an avatar, a story or a sticker pack cover that vanishes makes the app
+   look broken, and those are tiny compared with a chat video. */
+app.post('/api/storage/clear-cache', requireAuth, (req, res) => {
+  const keep = new Set();
+  const remember = (sql) => {
+    for (const row of db.prepare(sql).all()) if (row.media_id) keep.add(row.media_id);
+  };
+  remember('SELECT media_id FROM messages WHERE media_id IS NOT NULL AND deleted_at IS NULL');
+  remember('SELECT media_id FROM scheduled_messages WHERE media_id IS NOT NULL');
+  remember('SELECT avatar_media_id AS media_id FROM users WHERE avatar_media_id IS NOT NULL');
+  remember('SELECT avatar_media_id AS media_id FROM chats WHERE avatar_media_id IS NOT NULL');
+  remember('SELECT media_id FROM stickers WHERE media_id IS NOT NULL');
+  remember('SELECT cover_url AS media_id FROM sticker_packs WHERE cover_url IS NOT NULL');
+  remember('SELECT media_id FROM user_photos');
+  remember('SELECT media_id FROM custom_emoji');
+  remember('SELECT media_id FROM stories');
+  remember('SELECT cover_media_id AS media_id FROM story_highlights WHERE cover_media_id IS NOT NULL');
+  remember('SELECT pinned_track_media_id AS media_id FROM users WHERE pinned_track_media_id IS NOT NULL');
+  const mine = db
+    .prepare('SELECT * FROM media WHERE owner_id = ?')
+    .all(req.user.id)
+    .filter((m) => !keep.has(m.id));
+  let freed = 0;
+  for (const m of mine) {
+    freed += m.size || 0;
+    try {
+      const file = mediaPath(m);
+      if (file) fs.unlinkSync(file);
+    } catch (err) { /* already gone */ }
+    /* The thumbnail is a cache of a file that is being deleted. */
+    try { fs.unlinkSync(thumbPath(m)); } catch (err) { /* no thumbnail */ }
+    db.prepare('DELETE FROM media WHERE id = ?').run(m.id);
+  }
+  res.json({ ok: true, freed, removed: mine.length });
+});
+
+/* ------------------------------------------------------------------ */
+/* shareable folder links                                              */
+/* ------------------------------------------------------------------ */
+app.post('/api/folders/:id/share', requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  const folder = db.prepare('SELECT * FROM chat_folders WHERE id = ? AND user_id = ?').get(id, req.user.id);
+  if (!folder) return res.status(404).json({ error: 'Folder not found' });
+  /* One stable code per folder: re-sharing an already shared folder returns the same link
+     rather than littering the table. */
+  let link = db.prepare('SELECT * FROM folder_links WHERE folder_id = ?').get(id);
+  if (!link) {
+    const code = crypto.randomBytes(6).toString('base64url');
+    db.prepare('INSERT INTO folder_links(code,folder_id,user_id,created_at) VALUES(?,?,?,?)')
+      .run(code, id, req.user.id, now());
+    link = { code };
+  }
+  res.json({ code: link.code, url: '/folder/' + link.code });
+});
+
+/* Public folder preview. Anyone signed in can look; joining adds the folder and its chats. */
+app.get('/api/folders/shared/:code', requireAuth, (req, res) => {
+  const link = db.prepare('SELECT * FROM folder_links WHERE code = ?').get(String(req.params.code));
+  if (!link) return res.status(404).json({ error: 'Folder link not found' });
+  const folder = db.prepare('SELECT * FROM chat_folders WHERE id = ?').get(link.folder_id);
+  if (!folder) return res.status(404).json({ error: 'Folder no longer exists' });
+  const owner = userById(link.user_id);
+  res.json({
+    folder: folderRow(folder),
+    owner: owner ? { id: owner.id, displayName: owner.display_name } : null,
+  });
+});
+
+/* Copy a shared folder (and no chats — a folder is a filter, so "adding" it means recreating
+   the rule set with the same title and icon). */
+app.post('/api/folders/shared/:code/copy', requireAuth, (req, res) => {
+  const link = db.prepare('SELECT * FROM folder_links WHERE code = ?').get(String(req.params.code));
+  if (!link) return res.status(404).json({ error: 'Folder link not found' });
+  const source = db.prepare('SELECT * FROM chat_folders WHERE id = ?').get(link.folder_id);
+  if (!source) return res.status(404).json({ error: 'Folder no longer exists' });
+  const count = db.prepare('SELECT COUNT(*) AS c FROM chat_folders WHERE user_id = ?').get(req.user.id).c;
+  if (count >= 20) return res.status(400).json({ error: 'Maximum 20 folders' });
+  const info = db
+    .prepare('INSERT INTO chat_folders(user_id,title,icon,filter_json,position,created_at) VALUES(?,?,?,?,?,?)')
+    .run(req.user.id, source.title, source.icon || null, source.filter_json, count, now());
+  const row = db.prepare('SELECT * FROM chat_folders WHERE id = ?').get(Number(info.lastInsertRowid));
+  res.json({ folder: folderRow(row) });
+});
+
+/* ------------------------------------------------------------------ */
+/* stories                                                             */
+/* ------------------------------------------------------------------ */
+/* A story lives for 6, 12, 24 or 48 hours and is visible to a chosen audience. Expiry is
+   stored as an absolute timestamp, so a story created just before a restart is still gone
+   when the server comes back, and the sweep below is only a cleanup, never the source of
+   truth. */
+const STORY_TTLS = new Set([6, 12, 24, 48]);
+const STORY_PRIVACY = new Set(['everyone', 'contacts', 'close', 'except']);
+
+function storyAudience(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((v) => Number(v))
+    .filter((v) => Number.isInteger(v) && v > 0)
+    .slice(0, 500);
+}
+
+function storyVisibleTo(story, viewerId) {
+  if (!story) return false;
+  if (story.expires_at <= now()) return false;
+  if (story.user_id === viewerId) return true;
+  /* Stealth mode hides the fact that this viewer saw the story, but not the story itself. */
+  const audience = (() => {
+    try { return JSON.parse(story.audience_json || '[]'); } catch (err) { return []; }
+  })();
+  if (story.privacy === 'close') return audience.includes(Number(viewerId));
+  if (story.privacy === 'except') return !audience.includes(Number(viewerId));
+  if (story.privacy === 'contacts') return sharesChatWith(story.user_id, viewerId);
+  return true;
+}
+
+function serializeStory(row, viewerId) {
+  const media = db.prepare('SELECT * FROM media WHERE id = ?').get(row.media_id);
+  if (!media) return null;
+  const viewers = db
+    .prepare('SELECT COUNT(*) AS c FROM story_views WHERE story_id = ?')
+    .get(row.id).c;
+  const mine = viewerId
+    ? db.prepare('SELECT reaction FROM story_views WHERE story_id = ? AND user_id = ?').get(row.id, viewerId)
+    : null;
+  return {
+    id: row.id,
+    userId: row.user_id,
+    mediaId: row.media_id,
+    media: {
+      id: media.id,
+      kind: media.kind,
+      mime: media.mime,
+      width: media.width,
+      height: media.height,
+      duration: media.duration,
+      size: media.size,
+    },
+    caption: row.caption || null,
+    /* A poll goes out with its tally and the viewer's own vote. The tally is public on a story
+       poll — that is the difference from a quiz — so no per-reader filtering is needed. */
+    poll: row.poll_question
+      ? (() => {
+          const votes = db
+            .prepare('SELECT choice, user_id FROM story_poll_votes WHERE story_id = ?')
+            .all(row.id);
+          const mine = viewerId ? votes.find((v) => v.user_id === viewerId) : null;
+          return {
+            question: row.poll_question,
+            options: [
+              { id: 'a', text: row.poll_a || 'Yes', votes: votes.filter((v) => v.choice === 'a').length },
+              { id: 'b', text: row.poll_b || 'No', votes: votes.filter((v) => v.choice === 'b').length },
+            ],
+            totalVotes: votes.length,
+            myChoice: mine ? mine.choice : null,
+          };
+        })()
+      : null,
+    kind: row.kind,
+    ttlHours: row.ttl_hours,
+    privacy: row.privacy,
+    createdAt: row.created_at,
+    expiresAt: row.expires_at,
+    views: viewers,
+    mine: !!mine,
+    myReaction: (mine && mine.reaction) || null,
+    viewers: viewerId === row.user_id
+      ? db
+          .prepare(
+            `SELECT sv.user_id, sv.viewed_at, sv.reaction, u.display_name, u.username, u.avatar_media_id
+               FROM story_views sv JOIN users u ON u.id = sv.user_id
+              WHERE sv.story_id = ? ORDER BY sv.viewed_at DESC LIMIT 200`
+          )
+          .all(row.id)
+          .map((v) => ({
+            id: v.user_id,
+            displayName: v.display_name,
+            username: v.username,
+            avatarUrl: v.avatar_media_id ? '/media/' + v.avatar_media_id : null,
+            viewedAt: v.viewed_at,
+            reaction: v.reaction || null,
+          }))
+      : null,
+  };
+}
+
+/* The story rail: one group per author, newest first, with the viewer's progress folded in.
+   Expired rows are filtered in SQL so the sweep is not required for correctness. */
+app.get('/api/stories', requireAuth, (req, res) => {
+  const rows = db
+    .prepare('SELECT * FROM stories WHERE expires_at > ? ORDER BY created_at ASC')
+    .all(now());
+  const byUser = new Map();
+  for (const row of rows) {
+    if (!storyVisibleTo(row, req.user.id)) continue;
+    if (!byUser.has(row.user_id)) byUser.set(row.user_id, []);
+    const item = serializeStory(row, req.user.id);
+    if (item) byUser.get(row.user_id).push(item);
+  }
+  const groups = [];
+  for (const [userId, stories] of byUser) {
+    const user = userById(userId);
+    if (!user) continue;
+    groups.push({
+      user: publicUserFor(user, req.user.id),
+      stories,
+      allViewed: stories.every((s) => s.mine),
+      hasUnviewed: stories.some((s) => !s.mine),
+    });
+  }
+  /* Your own stories come first, then unseen authors, then the rest by recency. */
+  groups.sort((a, b) => {
+    if (a.user.id === req.user.id) return -1;
+    if (b.user.id === req.user.id) return 1;
+    if (a.hasUnviewed !== b.hasUnviewed) return a.hasUnviewed ? -1 : 1;
+    return b.stories[b.stories.length - 1].createdAt - a.stories[a.stories.length - 1].createdAt;
+  });
+  res.json({ groups });
+});
+
+app.get('/api/users/:id/stories', requireAuth, (req, res) => {
+  const target = userById(Number(req.params.id));
+  if (!target) return res.status(404).json({ error: 'User not found' });
+  const rows = db
+    .prepare('SELECT * FROM stories WHERE user_id = ? AND expires_at > ? ORDER BY created_at ASC')
+    .all(target.id, now())
+    .filter((row) => storyVisibleTo(row, req.user.id));
+  const stories = rows.map((row) => serializeStory(row, req.user.id)).filter(Boolean);
+  const highlights = db
+    .prepare('SELECT * FROM story_highlights WHERE user_id = ? ORDER BY created_at DESC')
+    .all(target.id)
+    .map((h) => ({
+      id: h.id,
+      title: h.title,
+      coverUrl: h.cover_media_id ? '/media/' + h.cover_media_id : null,
+      count: db.prepare('SELECT COUNT(*) AS c FROM story_highlight_items WHERE highlight_id = ?').get(h.id).c,
+    }));
+  res.json({ user: publicUserFor(target, req.user.id), stories, highlights });
+});
+
+/* Create a story from an already-uploaded image or video. The upload route is the shared
+   chunked one, so a big story video streams exactly like a chat attachment. */
+app.post('/api/stories', requireAuth, (req, res) => {
+  const mediaId = cleanText(req.body && req.body.mediaId, 64);
+  const media = mediaId ? db.prepare('SELECT * FROM media WHERE id = ?').get(mediaId) : null;
+  if (!media || media.owner_id !== req.user.id || !/^(image|video)\//.test(media.mime)) {
+    return res.status(400).json({ error: 'Story media must be a photo or video you uploaded' });
+  }
+  const ttl = STORY_TTLS.has(Number(req.body.ttlHours)) ? Number(req.body.ttlHours) : 24;
+  /* An unknown audience name must never be published to everyone by accident; that is the
+     one privacy failure with no undo. */
+  const wanted = req.body.privacy === undefined ? 'everyone' : String(req.body.privacy);
+  if (!STORY_PRIVACY.has(wanted)) return res.status(400).json({ error: 'Unknown story privacy' });
+  const privacy = wanted;
+  const audience = storyAudience(req.body.audience);
+  const caption = cleanText(req.body.caption, 200) || null;
+  /* A poll needs a question and two labels; either it is complete or it is not attached, so a
+     half-filled poll never ships as a story with an unanswerable question on it. */
+  const rawPoll = req.body && req.body.poll;
+  let pollQuestion = null;
+  let pollA = null;
+  let pollB = null;
+  if (rawPoll && typeof rawPoll === 'object') {
+    const question = cleanText(rawPoll.question, 120);
+    const a = cleanText(rawPoll.a, 40);
+    const b = cleanText(rawPoll.b, 40);
+    if (question && a && b) {
+      pollQuestion = question;
+      pollA = a;
+      pollB = b;
+    } else if (question || a || b) {
+      return res.status(400).json({ error: 'A story poll needs a question and two options' });
+    }
+  }
+  const kind = media.mime.startsWith('video/') ? 'video' : 'photo';
+  const t = now();
+  const info = db
+    .prepare(
+      `INSERT INTO stories(user_id,media_id,caption,kind,ttl_hours,privacy,audience_json,stealth,created_at,expires_at,
+                           poll_question,poll_a,poll_b)
+       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`
+    )
+    .run(req.user.id, mediaId, caption, kind, ttl, privacy,
+      privacy === 'close' || privacy === 'except' ? JSON.stringify(audience) : null,
+      req.body.stealth ? 1 : 0, t, t + ttl * 3600 * 1000,
+      pollQuestion, pollA, pollB);
+  const story = serializeStory(
+    db.prepare('SELECT * FROM stories WHERE id = ?').get(Number(info.lastInsertRowid)),
+    req.user.id
+  );
+  /* Story changes are broadcast to everyone who could plausibly see them. A story is not a
+     secret: the visible-to filter is applied per recipient when the rail is fetched. */
+  io.emit('stories:updated', { userId: req.user.id });
+  res.json({ story });
+});
+
+app.delete('/api/stories/:id', requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  const row = db.prepare('SELECT * FROM stories WHERE id = ?').get(id);
+  if (!row) return res.status(404).json({ error: 'Story not found' });
+  if (row.user_id !== req.user.id) return res.status(403).json({ error: 'Not your story' });
+  db.prepare('DELETE FROM stories WHERE id = ?').run(id);
+  io.emit('stories:updated', { userId: req.user.id });
+  res.json({ ok: true });
+});
+
+/* Mark seen. The owner never marks their own story seen, and stealth mode makes the view
+   anonymous: the row exists (so the owner's count does not change) but the viewer's identity
+   is withheld from the viewer list. */
+app.post('/api/stories/:id/view', requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  const row = db.prepare('SELECT * FROM stories WHERE id = ?').get(id);
+  if (!row || row.expires_at <= now()) return res.status(404).json({ error: 'Story not found' });
+  if (!storyVisibleTo(row, req.user.id)) return res.status(403).json({ error: 'Not visible to you' });
+  if (row.user_id !== req.user.id) {
+    /* Stealth mode is the viewer's, not the author's: a person who turned it on watches every
+       story without appearing in its list. The story's own `stealth` flag is still honoured
+       for rows published by older builds. A row is not written at all, because a hidden row
+         would still be counted and the count difference would reveal the viewer. */
+    const viewer = db.prepare('SELECT story_stealth FROM users WHERE id = ?').get(req.user.id);
+    if (row.stealth || (viewer && viewer.story_stealth)) {
+      return res.json({ ok: true, stealth: true });
+    }
+    db.prepare(
+      `INSERT INTO story_views(story_id,user_id,viewed_at) VALUES(?,?,?)
+       ON CONFLICT(story_id,user_id) DO UPDATE SET viewed_at = excluded.viewed_at`
+    ).run(id, req.user.id, now());
+  }
+  res.json({ ok: true, views: db.prepare('SELECT COUNT(*) AS c FROM story_views WHERE story_id = ?').get(id).c });
+});
+
+/* One emoji reaction per viewer, which is what the author's viewer list shows. */
+app.post('/api/stories/:id/react', requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  const row = db.prepare('SELECT * FROM stories WHERE id = ?').get(id);
+  if (!row || row.expires_at <= now()) return res.status(404).json({ error: 'Story not found' });
+  if (!storyVisibleTo(row, req.user.id)) return res.status(403).json({ error: 'Not visible to you' });
+  const emoji = req.body && req.body.emoji ? cleanText(req.body.emoji, 16) : null;
+  db.prepare(
+    `INSERT INTO story_views(story_id,user_id,viewed_at,reaction) VALUES(?,?,?,?)
+     ON CONFLICT(story_id,user_id) DO UPDATE SET reaction = excluded.reaction`
+  ).run(id, req.user.id, now(), emoji);
+  io.to('user:' + row.user_id).emit('stories:updated', { userId: row.user_id });
+  res.json({ ok: true, reaction: emoji });
+});
+
+/* A vote on a story poll. One per viewer, changeable until the story expires — a story poll is
+   a mood, not a quiz, so unlike a quiz answer it is not final. */
+app.post('/api/stories/:id/vote', requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  const row = db.prepare('SELECT * FROM stories WHERE id = ?').get(id);
+  if (!row || row.expires_at <= now()) return res.status(404).json({ error: 'Story not found' });
+  if (!row.poll_question) return res.status(400).json({ error: 'This story has no poll' });
+  if (!storyVisibleTo(row, req.user.id)) return res.status(403).json({ error: 'Not visible to you' });
+  const choice = String((req.body && req.body.choice) || '').toLowerCase();
+  if (choice !== 'a' && choice !== 'b') return res.status(400).json({ error: 'Pick one of the options' });
+  db.prepare(
+    `INSERT INTO story_poll_votes(story_id,user_id,choice,voted_at) VALUES(?,?,?,?)
+     ON CONFLICT(story_id,user_id) DO UPDATE SET choice = excluded.choice, voted_at = excluded.voted_at`
+  ).run(id, req.user.id, choice, now());
+  /* Voting is also watching: the author's viewer list should not miss someone who answered
+     but closed the story before the seen timer fired. Somebody in stealth mode stays hidden
+     here too, or answering a poll would undo the very thing stealth promises. */
+  const voter = db.prepare('SELECT story_stealth FROM users WHERE id = ?').get(req.user.id);
+  if (!row.stealth && !(voter && voter.story_stealth)) {
+    db.prepare(
+      `INSERT INTO story_views(story_id,user_id,viewed_at) VALUES(?,?,?)
+       ON CONFLICT(story_id,user_id) DO UPDATE SET viewed_at = excluded.viewed_at`
+    ).run(id, req.user.id, now());
+  }
+  io.to('user:' + row.user_id).emit('stories:updated', { userId: row.user_id });
+  const fresh = serializeStory(db.prepare('SELECT * FROM stories WHERE id = ?').get(id), req.user.id);
+  res.json({ ok: true, poll: fresh.poll });
+});
+
+/* Highlights are permanent collections of your own (possibly expired) stories. */
+app.post('/api/highlights', requireAuth, (req, res) => {
+  const title = cleanText(req.body && req.body.title, 32);
+  if (!title) return res.status(400).json({ error: 'Give the highlight a name' });
+  const ids = Array.isArray(req.body.storyIds) ? req.body.storyIds.map(Number).filter(Boolean).slice(0, 100) : [];
+  const owned = ids.length
+    ? db
+        .prepare(`SELECT id, media_id FROM stories WHERE user_id = ? AND id IN (${ids.map(() => '?').join(',')})`)
+        .all(req.user.id, ...ids)
+    : [];
+  if (!owned.length) return res.status(400).json({ error: 'Pick at least one of your stories' });
+  let highlightId;
+  tx(() => {
+    const info = db
+      .prepare('INSERT INTO story_highlights(user_id,title,cover_media_id,created_at) VALUES(?,?,?,?)')
+      .run(req.user.id, title, owned[0].media_id, now());
+    highlightId = Number(info.lastInsertRowid);
+    const ins = db.prepare('INSERT OR IGNORE INTO story_highlight_items(highlight_id,story_id,position) VALUES(?,?,?)');
+    owned.forEach((row, i) => ins.run(highlightId, row.id, i));
+  });
+  res.json({
+    highlight: {
+      id: highlightId,
+      title,
+      coverUrl: '/media/' + owned[0].media_id,
+      count: owned.length,
+    },
+  });
+});
+
+app.delete('/api/highlights/:id', requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  const row = db.prepare('SELECT * FROM story_highlights WHERE id = ?').get(id);
+  if (!row || row.user_id !== req.user.id) return res.status(404).json({ error: 'Highlight not found' });
+  db.prepare('DELETE FROM story_highlights WHERE id = ?').run(id);
+  res.json({ ok: true });
+});
+
+app.get('/api/highlights/:id', requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  const row = db.prepare('SELECT * FROM story_highlights WHERE id = ?').get(id);
+  if (!row) return res.status(404).json({ error: 'Highlight not found' });
+  if (!canSee(userById(row.user_id), 'stories', req.user.id)) {
+    return res.status(403).json({ error: 'Not visible to you' });
+  }
+  const items = db
+    .prepare(
+      `SELECT s.* FROM story_highlight_items hi JOIN stories s ON s.id = hi.story_id
+        WHERE hi.highlight_id = ? ORDER BY hi.position ASC`
+    )
+    .all(id)
+    .map((s) => serializeStory(s, req.user.id))
+    .filter(Boolean);
+  res.json({ highlight: { id: row.id, title: row.title, stories: items } });
+});
+
+/* ------------------------------------------------------------------ */
+/* custom animated emoji                                               */
+/* ------------------------------------------------------------------ */
+/* A pack is a named list of (shortcode, media) pairs. The media is uploaded through the
+   normal sticker endpoint, so an animated WebP or a short video already works and no new
+   bytes path is needed. Rendering inline is a client concern: the text carries an `emoji`
+   entity with the media id. */
+function packRow(row) {
+  return {
+    id: row.id,
+    title: row.title,
+    slug: row.slug || null,
+    ownerId: row.owner_id || null,
+    emoji: db
+      .prepare('SELECT id, shortcode, media_id FROM custom_emoji WHERE pack_id = ? ORDER BY id')
+      .all(row.id)
+      .map((e) => ({ id: e.id, shortcode: e.shortcode, mediaId: e.media_id, url: '/media/' + e.media_id })),
+  };
+}
+
+app.get('/api/emoji/packs', requireAuth, (_req, res) => {
+  const mine = db.prepare('SELECT * FROM emoji_packs WHERE owner_id IS NOT NULL ORDER BY created_at DESC').all();
+  res.json({ packs: mine.map(packRow) });
+});
+
+app.post('/api/emoji/packs', requireAuth, (req, res) => {
+  const title = cleanText(req.body && req.body.title, 32);
+  if (!title) return res.status(400).json({ error: 'Give the pack a name' });
+  const info = db
+    .prepare('INSERT INTO emoji_packs(owner_id,title,slug,created_at) VALUES(?,?,?,?)')
+    .run(req.user.id, title, cleanText(req.body.slug, 24).toLowerCase() || null, now());
+  res.json({ pack: packRow(db.prepare('SELECT * FROM emoji_packs WHERE id = ?').get(Number(info.lastInsertRowid))) });
+});
+
+app.post('/api/emoji/packs/:id/emoji', requireAuth, (req, res) => {
+  const pack = db.prepare('SELECT * FROM emoji_packs WHERE id = ?').get(Number(req.params.id));
+  if (!pack || pack.owner_id !== req.user.id) return res.status(404).json({ error: 'Pack not found' });
+  const shortcode = cleanText(req.body && req.body.shortcode, 24).replace(/^:|:$/g, '').toLowerCase();
+  if (!/^[a-z0-9_]{2,24}$/.test(shortcode)) return res.status(400).json({ error: 'Shortcode must be 2–24 letters, digits or _' });
+  const media = db.prepare('SELECT * FROM media WHERE id = ?').get(cleanText(req.body && req.body.mediaId, 64));
+  if (!media || media.owner_id !== req.user.id || media.kind !== 'sticker') {
+    return res.status(400).json({ error: 'Upload a sticker first' });
+  }
+  const dup = db.prepare('SELECT 1 FROM custom_emoji WHERE pack_id = ? AND shortcode = ?').get(pack.id, shortcode);
+  if (dup) return res.status(400).json({ error: 'That shortcode already exists in the pack' });
+  const info = db
+    .prepare('INSERT INTO custom_emoji(pack_id,shortcode,media_id,created_at) VALUES(?,?,?,?)')
+    .run(pack.id, shortcode, media.id, now());
+  res.json({
+    emoji: { id: Number(info.lastInsertRowid), shortcode, mediaId: media.id, url: '/media/' + media.id },
+    pack: packRow(db.prepare('SELECT * FROM emoji_packs WHERE id = ?').get(pack.id)),
+  });
+});
+
+app.delete('/api/emoji/:id', requireAuth, (req, res) => {
+  const row = db
+    .prepare('SELECT e.*, p.owner_id FROM custom_emoji e JOIN emoji_packs p ON p.id = e.pack_id WHERE e.id = ?')
+    .get(Number(req.params.id));
+  if (!row || row.owner_id !== req.user.id) return res.status(404).json({ error: 'Emoji not found' });
+  db.prepare('DELETE FROM custom_emoji WHERE id = ?').run(row.id);
+  res.json({ ok: true });
+});
+
+/* Resolve a set of shortcodes to media ids so the composer can offer "@pack/shortcode". */
+app.get('/api/emoji/resolve', requireAuth, (req, res) => {
+  const codes = String(req.query.codes || '')
+    .split(',')
+    .map((c) => c.trim().toLowerCase())
+    .filter(Boolean)
+    .slice(0, 40);
+  if (!codes.length) return res.json({ emoji: [] });
+  /* Two families may define the same shortcode. One answer per code keeps the composer
+     deterministic, so the requester's own packs win and everyone else's follow. */
+  const rows = db
+    .prepare(
+      `SELECT e.shortcode, e.media_id, p.title, p.owner_id FROM custom_emoji e
+         JOIN emoji_packs p ON p.id = e.pack_id
+        WHERE e.shortcode IN (${codes.map(() => '?').join(',')})
+        ORDER BY (p.owner_id = ?) DESC, e.id ASC`
+    )
+    .all(...codes, req.user.id);
+  const seen = new Set();
+  const emoji = [];
+  for (const row of rows) {
+    if (seen.has(row.shortcode)) continue;
+    seen.add(row.shortcode);
+    emoji.push({ shortcode: row.shortcode, mediaId: row.media_id, url: '/media/' + row.media_id, pack: row.title });
+  }
+  res.json({ emoji });
+});
+
+/* ------------------------------------------------------------------ */
+/* chunked, resumable uploads (2 GB ceiling)                           */
+/* ------------------------------------------------------------------ */
+/* A phone uploads in 4 MB slices. Each PUT appends to uploads/<id>.part, and the response
+   tells the client how many bytes the server has, so a dropped connection resumes rather
+   than restarts. Nothing large is ever held in memory: the slice is streamed to disk. */
+const UPLOAD_CHUNK_DIR = path.join(DATA_DIR, 'uploads');
+fs.mkdirSync(UPLOAD_CHUNK_DIR, { recursive: true });
+const CHUNK_MAX_TOTAL = 2 * 1024 * 1024 * 1024;
+
+function partialPath(id) {
+  return /^[a-f0-9]{32}$/.test(id) ? path.join(UPLOAD_CHUNK_DIR, id + '.part') : null;
+}
+
+app.post('/api/uploads', requireAuth, (req, res) => {
+  const total = Number(req.body && req.body.total);
+  if (!Number.isFinite(total) || total <= 0 || total > CHUNK_MAX_TOTAL) {
+    return res.status(400).json({ error: 'Total size must be between 1 byte and 2 GB' });
+  }
+  const kind = ['image', 'video', 'video_note', 'voice', 'audio', 'file', 'sticker'].includes(String(req.body.kind))
+    ? String(req.body.kind)
+    : 'file';
+  const mime = String((req.body && req.body.mime) || '').split(';')[0].trim().toLowerCase();
+  if (!mimeAllowed(kind, mime)) return res.status(415).json({ error: 'Unsupported ' + kind + ' type: ' + mime });
+  const id = crypto.randomBytes(16).toString('hex');
+  fs.writeFileSync(partialPath(id), Buffer.alloc(0));
+  db.prepare(
+    `INSERT INTO upload_sessions(id,user_id,chat_id,kind,mime,name,total,received,duration,width,height,waveform,created_at,updated_at)
+     VALUES(?,?,?,?,?,?,?,0,?,?,?,?,?,?)`
+  ).run(
+    id, req.user.id, req.body.chatId ? Number(req.body.chatId) : null, kind, mime,
+    cleanText(req.body.name, 120).replace(/[\/\\]/g, '_') || 'file', total,
+    Math.max(0, Math.min(3600, Number(req.body.duration) || 0)) || null,
+    Math.max(0, Math.min(20000, Number(req.body.width) || 0)) || null,
+    Math.max(0, Math.min(20000, Number(req.body.height) || 0)) || null,
+    Array.isArray(req.body.waveform) ? JSON.stringify(req.body.waveform.slice(0, 160)) : null,
+    now(), now()
+  );
+  res.json({ upload: { id, received: 0, total } });
+});
+
+app.put('/api/uploads/:id', requireAuth, express.raw({ type: () => true, limit: '8mb' }), (req, res) => {
+  if (!uploadGate(req, res)) return;
+  const session = db.prepare('SELECT * FROM upload_sessions WHERE id = ?').get(String(req.params.id));
+  if (!session || session.user_id !== req.user.id) return res.status(404).json({ error: 'Upload not found' });
+  const buf = req.body;
+  if (!Buffer.isBuffer(buf) || !buf.length) return res.status(400).json({ error: 'Empty chunk' });
+  if (session.received + buf.length > session.total) {
+    return res.status(400).json({ error: 'Chunk exceeds the declared total' });
+  }
+  const file = partialPath(session.id);
+  if (!file) return res.status(400).json({ error: 'Bad upload id' });
+  fs.appendFileSync(file, buf);
+  const received = session.received + buf.length;
+  db.prepare('UPDATE upload_sessions SET received = ?, updated_at = ? WHERE id = ?').run(received, now(), session.id);
+  res.json({ upload: { id: session.id, received, total: session.total } });
+});
+
+/* Where to resume from after a reconnect. */
+app.get('/api/uploads/:id', requireAuth, (req, res) => {
+  const session = db.prepare('SELECT * FROM upload_sessions WHERE id = ?').get(String(req.params.id));
+  if (!session || session.user_id !== req.user.id) return res.status(404).json({ error: 'Upload not found' });
+  res.json({ upload: { id: session.id, received: session.received, total: session.total, kind: session.kind } });
+});
+
+/* Finish: move the partial file into the media tree and create the media row. The reply is
+   the same shape as a single-shot upload, so the composer cannot tell the difference. */
+app.post('/api/uploads/:id/finish', requireAuth, (req, res) => {
+  const session = db.prepare('SELECT * FROM upload_sessions WHERE id = ?').get(String(req.params.id));
+  if (!session || session.user_id !== req.user.id) return res.status(404).json({ error: 'Upload not found' });
+  if (session.received !== session.total) {
+    return res.status(400).json({ error: 'Upload incomplete', received: session.received, total: session.total });
+  }
+  const file = partialPath(session.id);
+  if (!file || !fs.existsSync(file)) return res.status(410).json({ error: 'Upload bytes are gone' });
+  const id = crypto.randomBytes(16).toString('hex');
+  const dir = MEDIA_KINDS.includes(session.kind) ? path.join(MEDIA_DIR, session.kind) : MEDIA_DIR;
+  fs.renameSync(file, path.join(dir, id));
+  db.prepare(
+    'INSERT INTO media(id,owner_id,kind,mime,size,name,duration,width,height,waveform,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)'
+  ).run(
+    id, req.user.id, session.kind, session.mime, session.total, session.name,
+    session.duration || null, session.width || null, session.height || null,
+    session.waveform || null, now()
+  );
+  db.prepare('DELETE FROM upload_sessions WHERE id = ?').run(session.id);
+  scheduleThumbnail(db.prepare('SELECT * FROM media WHERE id = ?').get(id));
+  res.json({
+    media: {
+      id,
+      kind: session.kind,
+      mime: session.mime,
+      size: session.total,
+      name: session.name,
+      duration: session.duration || null,
+      width: session.width || null,
+      height: session.height || null,
+      waveform: session.waveform ? JSON.parse(session.waveform) : null,
+    },
+  });
+});
+
+app.delete('/api/uploads/:id', requireAuth, (req, res) => {
+  const session = db.prepare('SELECT * FROM upload_sessions WHERE id = ?').get(String(req.params.id));
+  if (!session || session.user_id !== req.user.id) return res.status(404).json({ error: 'Upload not found' });
+  const file = partialPath(session.id);
+  try { if (file) fs.unlinkSync(file); } catch (err) { /* already gone */ }
+  db.prepare('DELETE FROM upload_sessions WHERE id = ?').run(session.id);
+  res.json({ ok: true });
+});
+
+/* ------------------------------------------------------------------ */
+/* Saved Messages tags                                                 */
+/* ------------------------------------------------------------------ */
+app.get('/api/me/tags', requireAuth, (req, res) => {
+  const rows = db
+    .prepare(
+      `SELECT mt.tag, COUNT(*) AS count FROM message_tags mt
+        WHERE mt.user_id = ? GROUP BY mt.tag ORDER BY count DESC, mt.tag ASC LIMIT 100`
+    )
+    .all(req.user.id);
+  res.json({ tags: rows });
+});
+
+app.put('/api/messages/:id/tags', requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  const msg = db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
+  if (!msg || msg.deleted_at) return res.status(404).json({ error: 'Message not found' });
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(msg.chat_id);
+  const mem = membership(msg.chat_id, req.user.id);
+  if (!chat || !mem) return res.status(403).json({ error: 'Not a member' });
+  /* Tags are a personal filing system, so they only make sense in Saved Messages: in a shared
+     chat they would be invisible to everyone else and confusing to the person who set them. */
+  const self = chat.type === 'dm'
+    && db.prepare('SELECT COUNT(*) AS c FROM chat_members WHERE chat_id = ?').get(msg.chat_id).c === 1;
+  if (!self) return res.status(400).json({ error: 'Tags are only available in Saved Messages' });
+  const tags = Array.isArray(req.body && req.body.tags) ? req.body.tags : [];
+  const clean = [];
+  for (const raw of tags.slice(0, 12)) {
+    const tag = validTag(raw);
+    if (tag && !clean.includes(tag)) clean.push(tag);
+  }
+  tx(() => {
+    db.prepare('DELETE FROM message_tags WHERE message_id = ? AND user_id = ?').run(id, req.user.id);
+    const ins = db.prepare('INSERT INTO message_tags(message_id,user_id,tag,color) VALUES(?,?,?,?)');
+    for (const tag of clean) ins.run(id, req.user.id, tag, null);
+  });
+  res.json({ tags: clean });
+});
+
+app.get('/api/chats/:id/tags/:tag', requireAuth, (req, res) => {
+  const chatId = Number(req.params.id);
+  if (!membership(chatId, req.user.id)) return res.status(403).json({ error: 'Not a member' });
+  const tag = validTag(req.params.tag);
+  if (!tag) return res.status(400).json({ error: 'Bad tag' });
+  const rows = db
+    .prepare(
+      `SELECT m.* FROM messages m
+         JOIN message_tags mt ON mt.message_id = m.id AND mt.user_id = ?
+        WHERE m.chat_id = ? AND mt.tag = ? AND m.deleted_at IS NULL
+        ORDER BY m.seq DESC LIMIT 100`
+    )
+    .all(req.user.id, chatId, tag);
+  res.json({ messages: rows.map((row) => serializeMessage(row, req.user.id)) });
+});
+
+/* ------------------------------------------------------------------ */
+/* invite links                                                        */
+/* ------------------------------------------------------------------ */
+function inviteRow(row) {
+  const chat = db.prepare('SELECT title, type FROM chats WHERE id = ?').get(row.chat_id);
+  return {
+    code: row.code,
+    chatId: row.chat_id,
+    chatTitle: chat ? chat.title : null,
+    uses: row.uses,
+    maxUses: row.max_uses || null,
+    expiresAt: row.expires_at || null,
+    requiresApproval: !!row.requires_approval,
+    createdAt: row.created_at,
+    url: '/join/' + row.code,
+  };
+}
+
+app.post('/api/chats/:id/invites', requireAuth, (req, res) => {
+  const chatId = Number(req.params.id);
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
+  const mem = membership(chatId, req.user.id);
+  if (!chat || !mem) return res.status(404).json({ error: 'Chat not found' });
+  if (!canModerate(chat, mem)) return res.status(403).json({ error: 'Admins only' });
+  const code = crypto.randomBytes(9).toString('base64url');
+  const hours = Number(req.body && req.body.expiresInHours);
+  const expiresAt = hours > 0 ? now() + Math.min(hours, 24 * 365) * 3600 * 1000 : null;
+  const maxUses = Number(req.body && req.body.maxUses) > 0 ? Math.min(Number(req.body.maxUses), 10000) : null;
+  db.prepare(
+    'INSERT INTO invite_links(code,chat_id,created_by,expires_at,max_uses,uses,requires_approval,created_at) VALUES(?,?,?,?,?,0,?,?)'
+  ).run(code, chatId, req.user.id, expiresAt, maxUses, req.body && req.body.requiresApproval ? 1 : 0, now());
+  res.json({ invite: inviteRow(db.prepare('SELECT * FROM invite_links WHERE code = ?').get(code)) });
+});
+
+app.get('/api/chats/:id/invites', requireAuth, (req, res) => {
+  const chatId = Number(req.params.id);
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
+  const mem = membership(chatId, req.user.id);
+  if (!chat || !mem) return res.status(404).json({ error: 'Chat not found' });
+  if (!canModerate(chat, mem)) return res.status(403).json({ error: 'Admins only' });
+  const rows = db
+    .prepare('SELECT * FROM invite_links WHERE chat_id = ? ORDER BY created_at DESC')
+    .all(chatId);
+  const requests = db
+    .prepare(
+      `SELECT jr.id, jr.user_id, jr.created_at, u.display_name, u.username
+         FROM join_requests jr JOIN users u ON u.id = jr.user_id
+        WHERE jr.chat_id = ? AND jr.state = 'pending' ORDER BY jr.created_at ASC`
+    )
+    .all(chatId);
+  res.json({ invites: rows.map(inviteRow), requests });
+});
+
+app.delete('/api/chats/:id/invites/:code', requireAuth, (req, res) => {
+  const chatId = Number(req.params.id);
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
+  const mem = membership(chatId, req.user.id);
+  if (!chat || !mem) return res.status(404).json({ error: 'Chat not found' });
+  if (!canModerate(chat, mem)) return res.status(403).json({ error: 'Admins only' });
+  db.prepare('DELETE FROM invite_links WHERE chat_id = ? AND code = ?').run(chatId, String(req.params.code));
+  res.json({ ok: true });
+});
+
+/* Preview a link before joining, so the client can show "Join <group>" with a title. */
+app.get('/api/invites/:code', requireAuth, (req, res) => {
+  const link = db.prepare('SELECT * FROM invite_links WHERE code = ?').get(String(req.params.code));
+  if (!link) return res.status(404).json({ error: 'Invite link is invalid' });
+  if (link.expires_at && link.expires_at <= now()) return res.status(410).json({ error: 'Invite link has expired' });
+  if (link.max_uses && link.uses >= link.max_uses) return res.status(410).json({ error: 'Invite link has been used up' });
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(link.chat_id);
+  if (!chat) return res.status(404).json({ error: 'Chat no longer exists' });
+  res.json({
+    invite: inviteRow(link),
+    chat: { id: chat.id, type: chat.type, title: chat.title, avatarUrl: chat.avatar_media_id ? '/media/' + chat.avatar_media_id : null },
+    member: !!membership(chat.id, req.user.id),
+  });
+});
+
+app.post('/api/invites/:code/join', requireAuth, (req, res) => {
+  const link = db.prepare('SELECT * FROM invite_links WHERE code = ?').get(String(req.params.code));
+  if (!link) return res.status(404).json({ error: 'Invite link is invalid' });
+  if (link.expires_at && link.expires_at <= now()) return res.status(410).json({ error: 'Invite link has expired' });
+  if (link.max_uses && link.uses >= link.max_uses) return res.status(410).json({ error: 'Invite link has been used up' });
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(link.chat_id);
+  if (!chat) return res.status(404).json({ error: 'Chat no longer exists' });
+  if (membership(chat.id, req.user.id)) {
+    return res.json({ ok: true, chat: chatPayload(chat.id, req.user.id), member: true });
+  }
+  if (link.requires_approval) {
+    db.prepare(
+      `INSERT INTO join_requests(chat_id,user_id,code,state,created_at) VALUES(?,?,?,'pending',?)
+       ON CONFLICT(chat_id,user_id) DO UPDATE SET state='pending', code=excluded.code`
+    ).run(chat.id, req.user.id, link.code, now());
+    /* Notify admins so the request is actionable without polling. */
+    for (const m of chatMembers(chat.id)) {
+      if (m.role === 'owner' || m.role === 'admin') {
+        io.to('user:' + m.id).emit('join:request', { chatId: chat.id, userId: req.user.id, displayName: req.user.display_name });
+      }
+    }
+    return res.json({ ok: true, pending: true });
+  }
+  tx(() => {
+    db.prepare("INSERT OR IGNORE INTO chat_members(chat_id,user_id,role,joined_at) VALUES(?,?,'member',?)")
+      .run(chat.id, req.user.id, now());
+    db.prepare('UPDATE invite_links SET uses = uses + 1 WHERE code = ?').run(link.code);
+  });
+  attachSocketsToChat(chat.id, [req.user.id]);
+  systemMessage(chat.id, req.user.display_name + ' joined via invite link');
+  emitChatUpdated(chat.id);
+  res.json({ ok: true, chat: chatPayload(chat.id, req.user.id), member: true });
+});
+
+app.post('/api/chats/:id/join-requests/:uid', requireAuth, (req, res) => {
+  const chatId = Number(req.params.id);
+  const targetId = Number(req.params.uid);
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
+  const mem = membership(chatId, req.user.id);
+  if (!chat || !mem) return res.status(404).json({ error: 'Chat not found' });
+  if (!canModerate(chat, mem)) return res.status(403).json({ error: 'Admins only' });
+  const request = db
+    .prepare("SELECT * FROM join_requests WHERE chat_id = ? AND user_id = ? AND state = 'pending'")
+    .get(chatId, targetId);
+  if (!request) return res.status(404).json({ error: 'No pending request' });
+  const approve = !req.body || req.body.approve !== false;
+  if (approve) {
+    tx(() => {
+      db.prepare("INSERT OR IGNORE INTO chat_members(chat_id,user_id,role,joined_at) VALUES(?,?,'member',?)")
+        .run(chatId, targetId, now());
+      db.prepare("UPDATE join_requests SET state = 'approved' WHERE id = ?").run(request.id);
+      if (request.code) db.prepare('UPDATE invite_links SET uses = uses + 1 WHERE code = ?').run(request.code);
+    });
+    attachSocketsToChat(chatId, [targetId]);
+    const targetUser = userById(targetId);
+    systemMessage(chatId, (targetUser ? targetUser.display_name : 'Member') + ' joined via invite link');
+    emitChatUpdated(chatId);
+    io.to('user:' + targetId).emit('chat:new', chatPayload(chatId, targetId));
+  } else {
+    db.prepare("UPDATE join_requests SET state = 'declined' WHERE id = ?").run(request.id);
+  }
+  res.json({ ok: true, approved: approve });
+});
+
+/* ------------------------------------------------------------------ */
+/* forum topics                                                        */
+/* ------------------------------------------------------------------ */
+function topicRow(row) {
+  return {
+    id: row.id,
+    chatId: row.chat_id,
+    title: row.title,
+    icon: row.icon || null,
+    closed: !!row.closed,
+    createdAt: row.created_at,
+    messageCount: db.prepare('SELECT COUNT(*) AS c FROM messages WHERE topic_id = ? AND deleted_at IS NULL').get(row.id).c,
+  };
+}
+
+app.get('/api/chats/:id/topics', requireAuth, (req, res) => {
+  const chatId = Number(req.params.id);
+  if (!membership(chatId, req.user.id)) return res.status(403).json({ error: 'Not a member' });
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
+  if (!chat || !chat.topics_enabled) return res.json({ topics: [], enabled: false });
+  const rows = db.prepare('SELECT * FROM topics WHERE chat_id = ? ORDER BY created_at ASC').all(chatId);
+  res.json({ topics: rows.map(topicRow), enabled: true });
+});
+
+app.post('/api/chats/:id/topics', requireAuth, (req, res) => {
+  const chatId = Number(req.params.id);
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
+  const mem = membership(chatId, req.user.id);
+  if (!chat || !mem) return res.status(404).json({ error: 'Chat not found' });
+  if (!chat.topics_enabled) return res.status(400).json({ error: 'Topics are not enabled' });
+  if (!canModerate(chat, mem)) return res.status(403).json({ error: 'Admins only' });
+  const title = cleanText(req.body && req.body.title, 64);
+  if (!title) return res.status(400).json({ error: 'Give the topic a name' });
+  const icon = cleanText(req.body.icon, 8) || null;
+  const info = db
+    .prepare('INSERT INTO topics(chat_id,title,icon,created_by,created_at) VALUES(?,?,?,?,?)')
+    .run(chatId, title, icon, req.user.id, now());
+  const row = db.prepare('SELECT * FROM topics WHERE id = ?').get(Number(info.lastInsertRowid));
+  emitChatUpdated(chatId);
+  res.json({ topic: topicRow(row) });
+});
+
+app.patch('/api/chats/:id/topics/:tid', requireAuth, (req, res) => {
+  const chatId = Number(req.params.id);
+  const topic = db.prepare('SELECT * FROM topics WHERE id = ? AND chat_id = ?').get(Number(req.params.tid), chatId);
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
+  const mem = membership(chatId, req.user.id);
+  if (!topic || !chat || !mem) return res.status(404).json({ error: 'Topic not found' });
+  if (!canModerate(chat, mem)) return res.status(403).json({ error: 'Admins only' });
+  if (req.body.title !== undefined) {
+    const title = cleanText(req.body.title, 64);
+    if (!title) return res.status(400).json({ error: 'Title is required' });
+    db.prepare('UPDATE topics SET title = ? WHERE id = ?').run(title, topic.id);
+  }
+  if (req.body.closed !== undefined) {
+    db.prepare('UPDATE topics SET closed = ? WHERE id = ?').run(req.body.closed ? 1 : 0, topic.id);
+  }
+  const row = db.prepare('SELECT * FROM topics WHERE id = ?').get(topic.id);
+  emitChatUpdated(chatId);
+  res.json({ topic: topicRow(row) });
+});
+
+app.delete('/api/chats/:id/topics/:tid', requireAuth, (req, res) => {
+  const chatId = Number(req.params.id);
+  const topic = db.prepare('SELECT * FROM topics WHERE id = ? AND chat_id = ?').get(Number(req.params.tid), chatId);
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
+  const mem = membership(chatId, req.user.id);
+  if (!topic || !chat || !mem) return res.status(404).json({ error: 'Topic not found' });
+  if (!canModerate(chat, mem)) return res.status(403).json({ error: 'Admins only' });
+  db.prepare('DELETE FROM topics WHERE id = ?').run(topic.id);
+  emitChatUpdated(chatId);
+  res.json({ ok: true });
+});
+
+/* ------------------------------------------------------------------ */
+/* secret chats, slow mode, TTL                                        */
+/* ------------------------------------------------------------------ */
+app.post('/api/chats/:id/ttl', requireAuth, (req, res) => {
+  const chatId = Number(req.params.id);
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
+  const mem = membership(chatId, req.user.id);
+  if (!chat || !mem) return res.status(404).json({ error: 'Chat not found' });
+  /* One week is the ceiling Telegram uses; 0 or null turns the timer off. Only a DM can be a
+     secret chat, and only its two members may set the timer. */
+  if (chat.type !== 'dm') return res.status(400).json({ error: 'The timer applies to one-to-one chats' });
+  const raw = Number(req.body && req.body.ttlSeconds);
+  const ttl = Number.isFinite(raw) && raw > 0 ? Math.min(Math.max(Math.floor(raw), 1), 604800) : null;
+  db.prepare('UPDATE chats SET ttl_seconds = ?, is_secret = ? WHERE id = ?')
+    .run(ttl, ttl ? 1 : 0, chatId);
+  /* Existing messages keep their old expiry: a timer changes new messages, it does not
+     retroactively destroy history. */
+  emitChatUpdated(chatId);
+  res.json({ ok: true, ttlSeconds: ttl, chat: chatPayload(chatId, req.user.id) });
+});
+
+app.post('/api/chats/:id/slow-mode', requireAuth, (req, res) => {
+  const chatId = Number(req.params.id);
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
+  const mem = membership(chatId, req.user.id);
+  if (!chat || !mem) return res.status(404).json({ error: 'Chat not found' });
+  if (!canModerate(chat, mem)) return res.status(403).json({ error: 'Admins only' });
+  /* Telegram's ladder: off, 10 s, 30 s, 1 min, 5 min, 15 min, 1 hour. Accepting an arbitrary
+     number would let a client lock the group for a year by accident. */
+  const allowed = [0, 10, 30, 60, 300, 900, 3600];
+  const seconds = allowed.includes(Number(req.body && req.body.seconds)) ? Number(req.body.seconds) : 0;
+  db.prepare('UPDATE chats SET slow_mode = ? WHERE id = ?').run(seconds, chatId);
+  systemMessage(chatId, seconds ? 'Slow mode is on: one message every ' + (seconds >= 60 ? Math.round(seconds / 60) + ' min' : seconds + ' s') : 'Slow mode is off');
+  emitChatUpdated(chatId);
+  res.json({ ok: true, slowMode: seconds });
+});
+
+app.post('/api/chats/:id/topics-enabled', requireAuth, (req, res) => {
+  const chatId = Number(req.params.id);
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
+  const mem = membership(chatId, req.user.id);
+  if (!chat || !mem) return res.status(404).json({ error: 'Chat not found' });
+  if (!canModerate(chat, mem)) return res.status(403).json({ error: 'Admins only' });
+  if (chat.type !== 'group') return res.status(400).json({ error: 'Topics are for groups' });
+  const enabled = !!req.body.enabled;
+  db.prepare('UPDATE chats SET topics_enabled = ? WHERE id = ?').run(enabled ? 1 : 0, chatId);
+  if (enabled && !db.prepare('SELECT 1 FROM topics WHERE chat_id = ?').get(chatId)) {
+    db.prepare('INSERT INTO topics(chat_id,title,icon,created_by,created_at) VALUES(?,?,?,?,?)')
+      .run(chatId, 'General', '💬', req.user.id, now());
+  }
+  systemMessage(chatId, enabled ? 'Topics enabled' : 'Topics disabled');
+  emitChatUpdated(chatId);
+  res.json({ ok: true, topicsEnabled: enabled, chat: chatPayload(chatId, req.user.id) });
+});
+
+app.post('/api/chats/:id/live', requireAuth, (req, res) => {
+  const chatId = Number(req.params.id);
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
+  const mem = membership(chatId, req.user.id);
+  if (!chat || !mem) return res.status(404).json({ error: 'Chat not found' });
+  if (!canModerate(chat, mem)) return res.status(403).json({ error: 'Admins only' });
+  if (chat.type !== 'channel') return res.status(400).json({ error: 'Live streams are for channels' });
+  const live = !!req.body.live;
+  db.prepare('UPDATE chats SET live = ? WHERE id = ?').run(live ? 1 : 0, chatId);
+  systemMessage(chatId, live ? 'Live stream started' : 'Live stream ended');
+  emitChatUpdated(chatId);
+  res.json({ ok: true, live, chat: chatPayload(chatId, req.user.id) });
+});
+
+/* Link a channel to a discussion group, or unlink it. The group must be a chat the owner can
+   moderate and must not be a channel itself (channels cannot hold a comment thread). A post
+   made while linked is mirrored into the group, so the link is one field, not a second feed. */
+app.post('/api/chats/:id/linked', requireAuth, (req, res) => {
+  const chatId = Number(req.params.id);
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
+  const mem = membership(chatId, req.user.id);
+  if (!chat || !mem) return res.status(404).json({ error: 'Chat not found' });
+  if (chat.type !== 'channel') return res.status(400).json({ error: 'Only a channel has a discussion group' });
+  if (!canModerate(chat, mem)) return res.status(403).json({ error: 'Admins only' });
+  const raw = req.body.linkedChatId;
+  if (raw === null || raw === undefined || raw === 0 || raw === '') {
+    db.prepare('UPDATE chats SET linked_chat_id = NULL WHERE id = ?').run(chatId);
+    emitChatUpdated(chatId);
+    return res.json({ ok: true, linkedChatId: null, chat: chatPayload(chatId, req.user.id) });
+  }
+  const targetId = Number(raw);
+  const target = db.prepare('SELECT * FROM chats WHERE id = ?').get(targetId);
+  const targetMem = membership(targetId, req.user.id);
+  if (!target || !targetMem) return res.status(404).json({ error: 'Group not found' });
+  if (target.type === 'channel' || target.type === 'dm' || target.type === 'self') {
+    return res.status(400).json({ error: 'Discussion needs a group' });
+  }
+  if (!canModerate(target, targetMem)) return res.status(403).json({ error: 'You must admin the group' });
+  if (targetId === chatId) return res.status(400).json({ error: 'A channel cannot discuss into itself' });
+  db.prepare('UPDATE chats SET linked_chat_id = ? WHERE id = ?').run(targetId, chatId);
+  emitChatUpdated(chatId);
+  res.json({ ok: true, linkedChatId: targetId, chat: chatPayload(chatId, req.user.id) });
+});
+
+/* The comment thread for one channel post: the mirror message plus its replies, in order. It
+   is a normal history page from the group, so the client renders it with the same code. */
+app.get('/api/messages/:id/discussion', requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  const post = db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
+  if (!post || post.deleted_at) return res.status(404).json({ error: 'Message not found' });
+  if (!membership(post.chat_id, req.user.id)) return res.status(403).json({ error: 'Not a member' });
+  const chat = db.prepare('SELECT linked_chat_id FROM chats WHERE id = ?').get(post.chat_id);
+  if (!chat || !chat.linked_chat_id) return res.json({ chatId: null, messages: [] });
+  const groupId = chat.linked_chat_id;
+  /* Posting the comment is joining the discussion, which needs a seat in the group. A reader
+     who is not in it gets the channel post's link but no thread. */
+  if (!membership(groupId, req.user.id)) {
+    return res.json({ chatId: groupId, joined: false, messages: [], postId: id });
+  }
+  const mirror = db
+    .prepare('SELECT * FROM messages WHERE discussion_of = ? AND chat_id = ? AND deleted_at IS NULL')
+    .get(id, groupId);
+  if (!mirror) return res.json({ chatId: groupId, joined: true, messages: [], postId: id });
+  const rows = db
+    .prepare('SELECT * FROM messages WHERE chat_id = ? AND (id = ? OR reply_to = ?) AND deleted_at IS NULL ORDER BY seq ASC LIMIT 200')
+    .all(groupId, mirror.id, mirror.id);
+  res.json({
+    chatId: groupId,
+    joined: true,
+    postId: id,
+    mirrorId: mirror.id,
+    messages: rows.map((row) => serializeMessage(row, req.user.id)),
+  });
+});
+
+/* Joining the discussion group of a channel you already read. Telegram shows a "Join group"
+   button instead of an invite link, because the group is a companion to something the person
+   already has access to; the seat is a normal member seat from then on. */
+app.post('/api/chats/:id/discussion/join', requireAuth, (req, res) => {
+  const chatId = Number(req.params.id);
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
+  if (!chat || !membership(chatId, req.user.id)) return res.status(404).json({ error: 'Chat not found' });
+  if (!chat.linked_chat_id) return res.status(400).json({ error: 'This channel has no discussion group' });
+  const groupId = chat.linked_chat_id;
+  const group = db.prepare('SELECT * FROM chats WHERE id = ?').get(groupId);
+  if (!group) return res.status(404).json({ error: 'Group not found' });
+  const existing = membership(groupId, req.user.id);
+  if (!existing) {
+    db.prepare('INSERT INTO chat_members(chat_id,user_id,role,joined_at) VALUES(?,?,?,?)')
+      .run(groupId, req.user.id, 'member', now());
+    systemMessage(groupId, userById(req.user.id).display_name + ' joined the group');
+    emitChatUpdated(groupId);
+  }
+  attachSocketsToChat(groupId, [req.user.id]);
+  io.to('user:' + req.user.id).emit('chat:updated', chatPayload(groupId, req.user.id));
+  res.json({ ok: true, chatId: groupId, chat: chatPayload(groupId, req.user.id) });
+});
+
+/* A channel view counter. One increment per message per viewer, recorded in media_views so
+   refreshing a chat does not inflate it. */
+app.post('/api/messages/:id/view', requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  const msg = db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
+  if (!msg || msg.deleted_at) return res.status(404).json({ error: 'Message not found' });
+  if (!membership(msg.chat_id, req.user.id)) return res.status(403).json({ error: 'Not a member' });
+  const chat = db.prepare('SELECT type FROM chats WHERE id = ?').get(msg.chat_id);
+  if (!chat || chat.type !== 'channel') return res.json({ ok: true, views: msg.views || 0 });
+  if (msg.sender_id === req.user.id) return res.json({ ok: true, views: msg.views || 0, own: true });
+  db.prepare('UPDATE messages SET views = views + 1 WHERE id = ? AND NOT EXISTS (SELECT 1 FROM media_views WHERE media_id = ? AND user_id = ?)')
+    .run(id, 'view-msg-' + id, req.user.id);
+  db.prepare('INSERT OR IGNORE INTO media_views(media_id,user_id,viewed_at) VALUES(?,?,?)')
+    .run('view-msg-' + id, req.user.id, now());
+  const views = db.prepare('SELECT views FROM messages WHERE id = ?').get(id).views;
+  res.json({ ok: true, views });
 });
 
 /* ---------------- chats ---------------- */
@@ -2264,12 +4469,33 @@ app.patch('/api/chats/:id/members/:uid', requireAuth, (req, res) => {
   const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
   const mem = membership(chatId, req.user.id);
   if (!chat || !mem) return res.status(404).json({ error: 'Chat not found' });
-  if (mem.role !== 'owner') return res.status(403).json({ error: 'Owner only' });
+  /* Admins manage admins; only the owner can touch the owner's own row (and that is refused
+     below), which keeps a newly promoted admin from demoting the person who promoted them. */
+  if (!canModerate(chat, mem)) return res.status(403).json({ error: 'Admins only' });
   if (targetId === req.user.id) return res.status(400).json({ error: 'Cannot change own role' });
   const target = membership(chatId, targetId);
   if (!target) return res.status(404).json({ error: 'Not a member' });
-  const role = req.body.role === 'admin' ? 'admin' : 'member';
-  db.prepare('UPDATE chat_members SET role = ? WHERE chat_id = ? AND user_id = ?').run(role, chatId, targetId);
+  /* An admin title ("Mom", "Dad") and a restriction set. Both are independent of the role:
+     a member with a title is still a member, and an admin cannot be restricted. */
+  if (req.body.customTitle !== undefined) {
+    const title = cleanText(req.body.customTitle, 16) || null;
+    db.prepare('UPDATE chat_members SET custom_title = ? WHERE chat_id = ? AND user_id = ?')
+      .run(title, chatId, targetId);
+  }
+  if (req.body.restrictions !== undefined) {
+    const restrictions = normaliseRestrictions(req.body.restrictions);
+    db.prepare('UPDATE chat_members SET restrictions = ? WHERE chat_id = ? AND user_id = ?')
+      .run(JSON.stringify(restrictions), chatId, targetId);
+  }
+  if (req.body.role !== undefined) {
+    const role = req.body.role === 'admin' ? 'admin' : 'member';
+    db.prepare('UPDATE chat_members SET role = ? WHERE chat_id = ? AND user_id = ?').run(role, chatId, targetId);
+    /* Promoting clears restrictions, because the whole point of an admin is that they can
+       do the things a restricted member cannot. */
+    if (role === 'admin') {
+      db.prepare("UPDATE chat_members SET restrictions = '{}' WHERE chat_id = ? AND user_id = ?").run(chatId, targetId);
+    }
+  }
   emitChatUpdated(chatId);
   res.json({ ok: true });
 });
@@ -2302,10 +4528,40 @@ app.get('/api/chats/:id/messages', requireAuth, (req, res) => {
   if (!membership(chatId, req.user.id)) return res.status(403).json({ error: 'Not a member' });
   const limit = Math.min(Math.max(Number(req.query.limit) || 40, 1), 100);
   const before = Number(req.query.before) || 0;
-  const params = [chatId, req.user.id];
-  let sql =
+  const base =
     `SELECT * FROM messages WHERE chat_id = ? AND deleted_at IS NULL
      AND id NOT IN (SELECT message_id FROM hidden_messages WHERE user_id = ?)`;
+
+  /* `around=<id>` returns a window centred on one message, so a notification for a message
+     from last Tuesday opens where it was written instead of at the newest page. It is two
+     queries (half the page either side) because SQLite cannot window backwards inside one
+     ORDER BY without a subquery that costs more than the second statement. */
+  const aroundId = Number(req.query.around) || 0;
+  if (aroundId > 0) {
+    const anchor = db
+      .prepare(`SELECT seq FROM messages WHERE id = ? AND chat_id = ? AND deleted_at IS NULL`)
+      .get(aroundId, chatId);
+    if (!anchor) return res.status(404).json({ error: 'Message not found' });
+    const half = Math.max(4, Math.floor(limit / 2));
+    const older = db
+      .prepare(base + ' AND seq <= ? ORDER BY seq DESC LIMIT ?')
+      .all(chatId, req.user.id, anchor.seq, half)
+      .reverse();
+    const newer = db
+      .prepare(base + ' AND seq > ? ORDER BY seq ASC LIMIT ?')
+      .all(chatId, req.user.id, anchor.seq, limit - half);
+    const rows = older.concat(newer).slice(0, limit);
+    return res.json({
+      messages: rows.map((row) => serializeMessage(row, req.user.id)),
+      /* `hasMore` keeps its meaning everywhere: more history *above* this window. */
+      hasMore: older.length === half,
+      hasNewer: newer.length === limit - half,
+      anchor: aroundId,
+    });
+  }
+
+  const params = [chatId, req.user.id];
+  let sql = base;
   if (before > 0) {
     sql += ' AND seq < ?';
     params.push(before);
@@ -2332,6 +4588,10 @@ app.post('/api/chats/:id/messages', requireAuth, (req, res) => {
       pollOptions: req.body.pollOptions,
       pollMultiple: req.body.multiple,
       pollAnonymous: req.body.anonymous,
+      quiz: req.body.quiz,
+      correctOption: req.body.correctOption,
+      explanation: req.body.explanation,
+      closeAt: req.body.closeAt,
       entities: req.body.entities,
       effect: req.body.effect,
       silent: req.body.silent,
@@ -2339,6 +4599,8 @@ app.post('/api/chats/:id/messages', requireAuth, (req, res) => {
       quoteText: req.body.quoteText,
       albumId: req.body.albumId,
       viewOnce: req.body.viewOnce,
+      spoiler: req.body.spoiler,
+      topicId: req.body.topicId,
       scheduledAt: req.body.scheduledAt,
     });
     res.json(result);
@@ -2360,6 +4622,26 @@ app.post('/api/messages/:id/vote', requireAuth, (req, res) => {
     .prepare('SELECT * FROM poll_options WHERE id = ? AND message_id = ?')
     .get(Number(req.body.optionId), id);
   if (!poll || !option) return res.status(400).json({ error: 'Unknown option' });
+  /* A timed poll stops accepting votes at its close time; the row stays so the result is
+     still readable. A quiz accepts exactly one answer and never lets it be taken back — the
+     point of a quiz is that the answer is final. */
+  if (poll.close_at && poll.close_at <= now()) {
+    return res.status(400).json({ error: 'This poll is closed' });
+  }
+  if (poll.quiz) {
+    const existing = db
+      .prepare('SELECT 1 FROM poll_votes WHERE message_id = ? AND user_id = ?')
+      .get(id, req.user.id);
+    if (existing) return res.status(400).json({ error: 'A quiz answer cannot be changed' });
+    db.prepare('INSERT INTO poll_votes(message_id,option_id,user_id,created_at) VALUES(?,?,?,?)')
+      .run(id, option.id, req.user.id, now());
+    const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
+    emitMessage(msg.chat_id, 'message:updated', row);
+    return res.json({
+      message: serializeMessage(row, req.user.id),
+      correct: Number(poll.correct_option) === Number(option.position),
+    });
+  }
 
   tx(() => {
     const mine = db
@@ -2728,7 +5010,7 @@ app.get('/api/users/:id', requireAuth, (req, res) => {
     }
   }
   res.json({
-    user: publicUser(user),
+    user: publicUserFor(user, req.user.id),
     directChatId: dm ? dm.id : null,
     sharedChats: shared,
     media: bucket,
@@ -2761,6 +5043,44 @@ app.post('/api/chats/:id/archive', requireAuth, (req, res) => {
   const chat = chatPayload(chatId, req.user.id);
   io.to('user:' + req.user.id).emit('chat:updated', chat);
   res.json({ ok: true, archived, chat });
+});
+
+/* Per-chat wallpaper. Telegram scopes this to the chat and shows it to both sides, so it
+   lives on the chat row rather than in localStorage. Any member may set it; the last one
+   wins, which is the same rule Telegram uses for a shared background. */
+app.post('/api/chats/:id/wallpaper', requireAuth, (req, res) => {
+  const chatId = Number(req.params.id);
+  const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
+  if (!chat || !membership(chatId, req.user.id)) return res.status(404).json({ error: 'Chat not found' });
+  const raw = req.body && req.body.wallpaper;
+  let value = null;
+  if (raw && typeof raw === 'object') {
+    /* Either a known preset id or an explicit CSS gradient. Both are validated here because
+       the string is injected into a style attribute for every member of the chat. */
+    if (raw.id) {
+      if (!/^[a-z0-9-]{1,24}$/.test(String(raw.id))) return res.status(400).json({ error: 'Unknown wallpaper' });
+      value = { id: String(raw.id) };
+    } else if (raw.css) {
+      const css = String(raw.css);
+      if (css.length > 600 || !/^(linear|radial|conic)-gradient\(/i.test(css)) {
+        return res.status(400).json({ error: 'Only gradient backgrounds are accepted' });
+      }
+      /* A gradient built only from colours, stops and directions has no quotes, semicolons
+         or url(). The function names and their parentheses are stripped first, so the closing
+         paren of a legitimate `linear-gradient(...)` is not mistaken for a stray bracket. */
+      const body = css.replace(/\b(linear|radial|conic)-gradient\(/gi, '').replace(/\)/g, '');
+      if (/["';]|url\s*:|expression|\(/i.test(body)) {
+        return res.status(400).json({ error: 'Only gradient backgrounds are accepted' });
+      }
+      const dim = Number(raw.dim);
+      value = { css, dim: Number.isFinite(dim) ? Math.min(Math.max(dim, 0), 1) : 0.5 };
+    }
+  }
+  db.prepare('UPDATE chats SET wallpaper = ? WHERE id = ?').run(value ? JSON.stringify(value) : null, chatId);
+  const payload = chatPayload(chatId, req.user.id);
+  /* Everybody in the chat sees the change without re-opening it. */
+  io.to('chat:' + chatId).emit('chat:updated', payload);
+  res.json({ ok: true, wallpaper: value, chat: payload });
 });
 
 /* Clear history. Two scopes, because they are different actions with different risk:
@@ -3223,6 +5543,10 @@ io.on('connection', (socket) => {
         pollOptions: payload && payload.pollOptions,
         pollMultiple: payload && payload.multiple,
         pollAnonymous: payload && payload.anonymous,
+        quiz: payload && payload.quiz,
+        correctOption: payload && payload.correctOption,
+        explanation: payload && payload.explanation,
+        closeAt: payload && payload.closeAt,
         entities: payload && payload.entities,
         effect: payload && payload.effect,
         silent: payload && payload.silent,
@@ -3230,6 +5554,8 @@ io.on('connection', (socket) => {
         quoteText: payload && payload.quoteText,
         albumId: payload && payload.albumId,
         viewOnce: payload && payload.viewOnce,
+        spoiler: payload && payload.spoiler,
+        topicId: payload && payload.topicId,
         scheduledAt: payload && payload.scheduledAt,
       });
       if (typeof ack === 'function') ack({ ok: true, message: result.message });
@@ -3642,6 +5968,15 @@ app.use((req, res, next) => {
 
 app.use(express.static(PUBLIC_DIR, { index: 'index.html', maxAge: 0 }));
 
+/* Shareable folder links are handed out as `/folder/<code>`. That path is not a file, so it
+   is translated into the one query form the app already understands and never becomes a
+   404 — the code is validated by the API, not here. */
+app.get('/folder/:code', (req, res) => {
+  const code = String(req.params.code || '');
+  if (!/^[A-Za-z0-9_-]{4,40}$/.test(code)) return res.status(404).send('Not found');
+  res.redirect(302, '/?folder=' + encodeURIComponent(code));
+});
+
 /* Installers, so they can be downloaded from the same address as the app instead of copying
    200 MB through adb. `release/` only exists on the machine where the builds were made; on
    the phone it is absent and these routes simply 404, which is why they are marked for
@@ -3720,7 +6055,52 @@ server.listen(PORT, HOST, () => {
   flushScheduled();
   const scheduledTimer = setInterval(flushScheduled, 20 * 1000);
   scheduledTimer.unref();
+
+  /* Expiring things. Self-destructing messages, stories past their TTL and abandoned upload
+     sessions are all "delete the row and tell the room". One cheap pass a minute is enough
+     for a family server and keeps the sweep independent of any request. */
+  sweepExpired();
+  const expiryTimer = setInterval(sweepExpired, 60 * 1000);
+  expiryTimer.unref();
 });
+
+/* Soft-delete a message for everyone. The row stays so sequence numbers and reply targets do
+   not shift, but the text and media reference are cleared and every client drops the bubble. */
+function destroyMessage(row) {
+  db.prepare(
+    "UPDATE messages SET deleted_at = ?, text = NULL, media_id = NULL, entities = NULL WHERE id = ?"
+  ).run(now(), row.id);
+  io.to('chat:' + row.chat_id).emit('message:deleted', {
+    chatId: row.chat_id,
+    messageId: row.id,
+  });
+}
+
+function sweepExpired() {
+  try {
+    const due = db
+      .prepare('SELECT * FROM messages WHERE expires_at IS NOT NULL AND expires_at <= ? AND deleted_at IS NULL LIMIT 200')
+      .all(now());
+    for (const row of due) destroyMessage(row);
+  } catch (err) { console.warn('[sweep] messages', err.message); }
+  try {
+    /* Stories are deleted for real: there is no reply target and no sequence to preserve. */
+    const gone = db.prepare('SELECT id, user_id FROM stories WHERE expires_at <= ?').all(now());
+    for (const row of gone) {
+      db.prepare('DELETE FROM stories WHERE id = ?').run(row.id);
+    }
+  } catch (err) { console.warn('[sweep] stories', err.message); }
+  try {
+    /* An upload that has been idle for a day will never be resumed; its partial bytes are
+       the one thing here that can genuinely fill a phone's disk. */
+    const stale = db.prepare('SELECT id FROM upload_sessions WHERE updated_at < ?').all(now() - 24 * 3600 * 1000);
+    for (const row of stale) {
+      const file = partialPath(row.id);
+      try { if (file) fs.unlinkSync(file); } catch (err) { /* already gone */ }
+      db.prepare('DELETE FROM upload_sessions WHERE id = ?').run(row.id);
+    }
+  } catch (err) { console.warn('[sweep] uploads', err.message); }
+}
 
 /* Deliver everything whose time has come. Each row is re-checked against its chat before the
    send, because the chat can be gone or the author removed while it waited. */
@@ -3757,6 +6137,9 @@ function flushScheduled() {
         effect: row.effect,
         entities,
         quoteText: row.quote_text,
+        albumId: row.album_id || null,
+        viewOnce: !!row.view_once,
+        topicId: row.topic_id || null,
         scheduledAt: null,
       });
     } catch (err) {

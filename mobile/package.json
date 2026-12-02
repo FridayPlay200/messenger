@@ -1,6 +1,6 @@
 {
   "name": "nest-mobile",
-  "version": "4.1.0",
+  "version": "4.2.0",
   "private": true,
   "description": "Capacitor shell that wraps Nest for Android. The web app itself is loaded from your server, so a deploy updates every installed APK without a rebuild.",
   "scripts": {

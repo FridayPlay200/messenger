@@ -2,38 +2,90 @@
 <!--
   Template for the AndroidManifest.xml that Capacitor generates.
 
-  After `npx cap add android` copy the <uses-permission> block below into
-  android/app/src/main/AndroidManifest.xml, inside <manifest> and before <application>.
-  The permissions exist because the web app asks for the matching hardware at runtime:
+  After `npx cap add android` copy this file into android/app/src/main/AndroidManifest.xml
+  (or just run ./apply-native.sh, which does it, plus the icons). One manifest for one app
+  is the rule: a missing permission here is a feature that silently does nothing on a phone,
+  which is impossible to debug from the web side.
 
-    CAMERA              circular video notes and video calls
-    RECORD_AUDIO        voice notes and calls
-    MODIFY_AUDIO_SETTINGS  speaker/earpiece switching in a call
-    WAKE_LOCK           keep the screen on during a call (Screen Wake Lock API)
-    FOREGROUND_SERVICE  keep playback and call audio alive when the app is backgrounded
-    POST_NOTIFICATIONS  Android 13+ needs this or push notifications are silently dropped
-    VIBRATE             incoming call vibration
-    INTERNET / ACCESS_NETWORK_STATE  required by any networked app
+  Every permission below exists because the web app asks for the matching capability at
+  runtime, and Android drops the request on the floor when the manifest does not declare it:
+
+    INTERNET / ACCESS_NETWORK_STATE   any networked app
+    CAMERA                            circular video notes, video calls, story capture
+    RECORD_AUDIO                      voice notes and calls
+    MODIFY_AUDIO_SETTINGS             speaker/earpiece switching during a call
+    BLUETOOTH_CONNECT                 route call audio to a headset (Android 12+)
+    BLUETOOTH_SCAN                    find the headset it is already paired with (12+)
+    BLUETOOTH / legacy                 the same two permissions on Android 11 and older
+    WAKE_LOCK                         keep the screen and CPU on during a call
+    FOREGROUND_SERVICE                keep call audio and uploads alive when backgrounded
+    FOREGROUND_SERVICE_MICROPHONE     declare *what* the foreground service does (14+)
+    FOREGROUND_SERVICE_MEDIA_PLAYBACK declare the playback kind (14+)
+    FOREGROUND_SERVICE_CAMERA         video calls in the background (14+)
+    USE_FULL_SCREEN_INTENT            incoming call rings over the lock screen
+    POST_NOTIFICATIONS                Android 13+ silently drops notifications without it
+    VIBRATE                           incoming call vibration
+    SCHEDULE_EXACT_ALARM              a scheduled message fires at the minute it was set for
+    READ_MEDIA_IMAGES/VIDEO          attach a photo without the legacy storage permission
+    READ_EXTERNAL_STORAGE             the same on Android 12 and older
+    MANAGE_OWN_CALLS                  report an active call to the system (audio focus, DND)
+
+  Queries list the packages whose intents we ask about: the share sheet needs a way to
+  resolve "send with…", and the dialer is used to hand a phone call back to the system.
 
   `android:usesCleartextTraffic` stays true only because a self-hosted server can live on a
   plain-HTTP address. Remove it once the server is behind TLS.
 -->
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
 
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
+
+    <!-- What the app asks the system about. The share sheet resolves "send with…" through
+         this list; without it Android 11+ returns nothing and the sheet is empty. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.SEND" />
+            <data android:mimeType="*/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SEND_MULTIPLE" />
+            <data android:mimeType="*/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.DIAL" />
+            <data android:scheme="tel" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" />
+        </intent>
+    </queries>
 
     <application
         android:allowBackup="true"
@@ -50,20 +102,55 @@
             android:label="@string/title_activity_main"
             android:theme="@style/AppTheme.NoActionBarLaunch"
             android:launchMode="singleTask"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- Deep links: nest://chat/12 and https://merry-squid-2022.a.tuna.free/?chat=12 -->
+
+            <!-- nest://chat/12, nest://call/<id>, nest://story/7, nest://t/alex, nest://join/CODE.
+                 One filter for every host: the web app's parser decides what the path means,
+                 so adding a target never needs a manifest change. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="nest" />
+            </intent-filter>
+
+            <!-- https links, verified through /.well-known/assetlinks.json. autoVerify makes
+                 Android prefer this app over a browser once verification succeeds; until
+                 then the browser stays the fallback, which is the correct default. -->
             <intent-filter android:autoVerify="true">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="nest" android:host="chat" />
                 <data android:scheme="https" android:host="merry-squid-2022.a.tuna.free" />
             </intent-filter>
+
+            <!-- Share-sheet target: a photo, a video, or several of them, into a chosen chat. -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="video/*" />
+                <data android:mimeType="audio/*" />
+                <data android:mimeType="application/pdf" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="video/*" />
+            </intent-filter>
         </activity>
+
+        <!-- Incoming call on the lock screen is delivered as a full-screen-intent notification
+             by NestNativePlugin, which needs no extra activity: tapping it opens MainActivity
+             with the call id, exactly like an ordinary deep link. -->
 
         <provider
             android:name="androidx.core.content.FileProvider"

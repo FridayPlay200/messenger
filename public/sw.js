@@ -1,5 +1,5 @@
 /* Nest service worker: Web Push delivery, notification clicks, offline shell. */
-const VERSION = 'nest-v6.0';
+const VERSION = 'nest-v6.2';
 /* Only the offline fallback shell is precached. app.js and index.html are fetched
    network-first: a cache-first app.js is how a deploy keeps running old code on a phone
    for days, which is exactly the bug this version fixes. */
@@ -152,6 +152,10 @@ self.addEventListener('push', (event) => {
     data,
     requireInteraction: !!payload.callId,
     vibrate: payload.callId ? [400, 200, 400, 200, 400] : [80, 40, 80],
+    /* A push for a chat message offers inline reply; a call offer does not. */
+    actions: data.chatId && !data.callId
+      ? [{ action: 'reply', title: 'Reply', type: 'text', placeholder: 'Message' }]
+      : [],
   };
   event.waitUntil(self.registration.showNotification(title, options));
 });
@@ -179,14 +183,38 @@ self.addEventListener('pushsubscriptionchange', (event) => {
 });
 
 self.addEventListener('notificationclick', (event) => {
-  event.notification.close();
   const data = event.notification.data || {};
-  const target = data.url || (data.callId ? '/?call=' + encodeURIComponent(data.callId) : '/');
+  event.notification.close();
+  /* Inline reply: the text is sent straight from the notification, without opening a window.
+     The token is picked up from any open client; if there is none, the user is taken to the
+     chat and their text is kept in the notification so they can paste it. */
+  if (event.action === 'reply' && data.chatId) {
+    const text = (event.reply || '').trim();
+    event.waitUntil((async () => {
+      if (!text) return;
+      const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      for (const client of clients) {
+        if ('focus' in client) {
+          client.postMessage({ type: 'quick-reply', chatId: data.chatId, text });
+          return;
+        }
+      }
+      /* No open client to borrow a token from: open the chat with the text prefilled via the
+         query string, which app.js reads into the composer. */
+      await self.clients.openWindow('/?chat=' + encodeURIComponent(data.chatId) +
+        '&text=' + encodeURIComponent(text));
+    })());
+    return;
+  }
+  const chatId = data.chatId;
+  const target = data.url || (chatId
+    ? '/?chat=' + encodeURIComponent(chatId) + (data.callId ? '&call=' + encodeURIComponent(data.callId) : '')
+    : (data.callId ? '/?call=' + encodeURIComponent(data.callId) : '/'));
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
       for (const client of clients) {
         if ('focus' in client) {
-          client.postMessage({ type: 'open-chat', chatId: data.chatId, callId: data.callId });
+          client.postMessage({ type: 'open-chat', chatId, callId: data.callId, messageId: data.messageId });
           return client.focus();
         }
       }
@@ -205,4 +233,6 @@ self.addEventListener('message', (event) => {
       }
     });
   }
+  /* A notification was tapped while this tab was open (the click handler posts `open-chat`).
+     The page owns the routing, so nothing to do here beyond letting it listen. */
 });

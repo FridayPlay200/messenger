@@ -24,6 +24,20 @@ fi
 cp AndroidManifest.template.xml android/app/src/main/AndroidManifest.xml
 echo "manifest  -> android/app/src/main/AndroidManifest.xml"
 
+# The native plugin and the activity come from this checkout, not from a generated template.
+# Every file under native/android/java is copied into the generated project, so editing a
+# .java file here is enough — no Gradle changes, because Mobile/ applies the sources that
+# Capacitor already compiles.
+if [ -d native/android/java ]; then
+  while IFS= read -r src; do
+    rel="${src#native/android/java/}"
+    dest="android/app/src/main/java/$rel"
+    mkdir -p "$(dirname "$dest")"
+    cp -f "$src" "$dest"
+    echo "java      -> $dest"
+  done < <(find native/android/java -name '*.java')
+fi
+
 if [ -d android-res ]; then
   # Only the buckets Nest owns; anything else Capacitor generated stays untouched.
   for dir in android-res/*/; do

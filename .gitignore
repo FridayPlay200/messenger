@@ -22,5 +22,5 @@ key.properties
 *.apk
 *.aab
 
-# test dependencies fetched by tests/README.md
-tests/node_modules/
+# test dependencies fetched by tests/README.md (a symlink in CI, so no trailing slash)
+tests/node_modules

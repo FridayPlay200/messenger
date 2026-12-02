@@ -9,7 +9,7 @@
 
    Everything else is the same web app the phone loads, so there is one UI to maintain. */
 
-const { app, BrowserWindow, Menu, Tray, shell, ipcMain, nativeImage, session } = require('electron');
+const { app, BrowserWindow, Menu, Tray, shell, ipcMain, nativeImage, session, globalShortcut, Notification } = require('electron');
 const path = require('path');
 const fs = require('fs');
 
@@ -109,14 +109,10 @@ let quitting = false;
 
 if (!acquireSingleInstance()) {
   app.quit();
-} else {
-  app.on('second-instance', () => {
-    if (!win) return;
-    if (win.isMinimized()) win.restore();
-    win.show();
-    win.focus();
-  });
 }
+/* The `second-instance` handler lives further down, next to the deep-link router: it has to
+   look at argv, because a second launch may carry a nest:// link rather than just asking for
+   the window. Registering a focus-only handler here would win the race and swallow the link. */
 
 function buildTray() {
   /* A 1×1 transparent fallback keeps the app usable if tray.png is missing during dev. */
@@ -128,6 +124,13 @@ function buildTray() {
     { label: 'Open Nest', click: () => { if (win) { win.show(); win.focus(); } } },
     { type: 'separator' },
     {
+      label: 'Start with the system',
+      type: 'checkbox',
+      checked: autostartEnabled(),
+      click: (item) => setAutostart(item.checked),
+    },
+    { type: 'separator' },
+    {
       label: 'Quit',
       click: () => { quitting = true; app.quit(); },
     },
@@ -137,6 +140,131 @@ function buildTray() {
     if (win.isVisible() && !win.isMinimized()) win.hide();
     else { win.show(); win.focus(); }
   });
+}
+
+/* Autostart is a launcher entry on Linux, a login item on macOS and a registry value on
+   Windows; Electron wraps all three in setLoginItemSettings. Reading it back per platform
+   matters because the three answer differently (Linux reports the .desktop file's existence). */
+function autostartEnabled() {
+  try {
+    if (process.platform === 'linux') {
+      const entry = path.join(app.getPath('appData'), 'autostart', 'nest.desktop');
+      return fs.existsSync(entry);
+    }
+    return app.getLoginItemSettings().openAtLogin;
+  } catch (err) { return false; }
+}
+
+function setAutostart(enabled) {
+  try {
+    if (process.platform === 'linux') {
+      /* Electron's setLoginItemSettings is a no-op on Linux, so the XDG entry is written by
+         hand. Exec is quoted because an AppImage path can contain spaces. */
+      const dir = path.join(app.getPath('appData'), 'autostart');
+      const entry = path.join(dir, 'nest.desktop');
+      if (!enabled) {
+        try { fs.unlinkSync(entry); } catch (err) { /* not there */ }
+        return true;
+      }
+      fs.mkdirSync(dir, { recursive: true });
+      /* %U lets the desktop environment pass a URL, which is how a nest:// link reaches a
+         cold launch. Hidden=false so it shows up in the usual autostart settings UI. */
+      const exec = process.env.APPIMAGE || process.execPath;
+      fs.writeFileSync(entry, [
+        '[Desktop Entry]',
+        'Type=Application',
+        'Name=Nest',
+        'Comment=Family messenger',
+        'Exec="' + exec + '" %U',
+        'Terminal=false',
+        'X-GNOME-Autostart-enabled=true',
+        'StartupNotify=false',
+        '',
+      ].join('\n'));
+      return true;
+    }
+    app.setLoginItemSettings({ openAtLogin: !!enabled, openAsHidden: true });
+    return true;
+  } catch (err) {
+    return false;
+  }
+}
+
+/* The tray icon is the badge: on Windows/Linux a tray has no count, so the tooltip carries
+   it and the window title carries the number (the dock badge does the same on macOS). */
+let unreadTotal = 0;
+function setUnread(count) {
+  unreadTotal = Math.max(0, Number(count) || 0);
+  if (tray) {
+    tray.setToolTip(unreadTotal ? 'Nest — ' + unreadTotal + ' unread' : 'Nest');
+    /* Linux tray icons cannot be overlaid with a number, so the title (shown by the window
+       manager and Alt-Tab) is where the count is visible. */
+    if (process.platform === 'linux' && win) win.setTitle(unreadTotal ? '(' + unreadTotal + ') Nest' : 'Nest');
+  }
+  if (process.platform === 'darwin' && app.dock) {
+    app.dock.setBadge(unreadTotal ? String(unreadTotal) : '');
+  }
+  /* Windows taskbar overlay: draw the number onto the icon at runtime instead of shipping
+     eleven PNGs. A 32×32 canvas is big enough for a two-digit count. */
+  if (process.platform === 'win32' && win) {
+    if (!unreadTotal) {
+      win.setOverlayIcon(null, '');
+    } else {
+      const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">' +
+        '<circle cx="16" cy="16" r="15" fill="#e5484d"/>' +
+        '<text x="16" y="22" font-family="sans-serif" font-size="17" font-weight="700" ' +
+        'fill="#fff" text-anchor="middle">' + (unreadTotal > 99 ? '99+' : unreadTotal) + '</text></svg>';
+      try { win.setOverlayIcon(nativeImage.createFromDataURL(
+        'data:image/svg+xml;base64,' + Buffer.from(svg).toString('base64')), unreadTotal + ' unread'); }
+      catch (err) { /* an overlay is cosmetic */ }
+    }
+  }
+}
+
+/* Native notifications. The page's own Notification API works, but Electron's gives a click
+   handler that can focus the window and route to the chat, which a bare web notification in
+   a shell cannot. */
+function nativeNotify(payload) {
+  if (!Notification.isSupported()) return false;
+  const note = new Notification({
+    title: payload.title || 'Nest',
+    body: payload.body || '',
+    silent: !!payload.silent,
+    urgency: payload.call ? 'critical' : 'normal',
+  });
+  note.on('click', () => {
+    if (!win) return;
+    win.show();
+    win.focus();
+    if (payload.chatId) win.webContents.send('nest:route', { chatId: payload.chatId, callId: payload.callId || null });
+  });
+  note.show();
+  return true;
+}
+
+/* Global shortcuts: a messenger that needs the window focused to be reached is a messenger
+   you stop using. Ctrl/Cmd+Shift+N toggles the window from anywhere; the search shortcut
+   focuses it and asks the page to open the search box. */
+function registerShortcuts() {
+  const toggle = process.platform === 'darwin' ? 'Command+Shift+N' : 'Control+Shift+N';
+  try {
+    globalShortcut.register(toggle, () => {
+      if (!win) return;
+      if (win.isVisible() && !win.isMinimized() && win.isFocused()) win.hide();
+      else { win.show(); win.focus(); }
+    });
+  } catch (err) { /* the combination is taken by the desktop environment */ }
+
+  /* Search from anywhere: focus the window and ask the page to open its search field. */
+  const search = process.platform === 'darwin' ? 'Command+Shift+F' : 'Control+Shift+F';
+  try {
+    globalShortcut.register(search, () => {
+      if (!win) return;
+      win.show();
+      win.focus();
+      win.webContents.send('nest:search');
+    });
+  } catch (err) { /* taken */ }
 }
 
 /* The setup screen, loaded from disk. It talks back through preload.js, so it can read the
@@ -272,11 +400,27 @@ app.whenReady().then(() => {
   configurePermissions();
   createWindow();
   buildTray();
+  registerShortcuts();
+  /* A link that launched the process on Windows/Linux arrives as an argv entry, not an
+     open-url event (which is macOS only). It is handled once the window exists, and by
+     loading the address directly: the page may not have bound its IPC listener yet, so
+     sending it a message here would race the boot. */
+  const fromArgv = deepLinkFromArgv(process.argv);
+  if (fromArgv && win) {
+    win.webContents.once('did-finish-load', () => {
+      const parsed = deepLinkToQuery(fromArgv);
+      if (parsed) win.loadURL(readServer() + '/' + parsed);
+    });
+  }
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
     else if (win) { win.show(); win.focus(); }
   });
+});
+
+app.on('will-quit', () => {
+  globalShortcut.unregisterAll();
 });
 
 app.on('window-all-closed', () => {
@@ -285,16 +429,90 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', () => { quitting = true; });
 
-/* Deep links: nest://chat/12 → /?chat=12 */
+/* Deep links. The grammar is shared with the web app and the Android intent filter, so a
+   link that works from a chat bubble works from the command line, a desktop shortcut and a
+   notification. Only the browser's query-string form is translated here; everything else is
+   handed to `nest://` and parsed by the page itself, which keeps one parser in charge. */
+function deepLinkFromArgv(argv) {
+  for (const arg of argv || []) {
+    const value = String(arg || '');
+    if (/^nest:\/\//i.test(value)) return value;
+    /* An https link is the form that survives a chat app and a text message, so it arrives
+       here as either a path (`/folder/CODE`, which the server also redirects) or a query. The
+       path is translated to the query instead of relying on the redirect, because a shortcut
+       may point straight at the page URL. */
+    const byPath = /^https?:\/\/[^/]+\/(folder|t|join)\/([A-Za-z0-9_-]+)\/?$/.exec(value);
+    if (byPath) {
+      const key = byPath[1] === 't' ? 't' : byPath[1];
+      return '?' + key + '=' + encodeURIComponent(byPath[2]);
+    }
+    const m = /^https?:\/\/[^/]+\/(?:\?(.+))?$/.exec(value);
+    if (m && m[1] && /(^|&)(chat|call|story|t|join|folder)=/.test(m[1])) return '?' + m[1];
+  }
+  return '';
+}
+
+/* The one translation from a shell-level link to the page's query form. Both the argv path
+   and the running-window path use it, so a new link kind is added in exactly one place.
+   Everything past this point is the page's parser: the shell only knows how to turn
+   `nest://chat/12` into `/?chat=12`. */
+function deepLinkToQuery(link) {
+  const raw = String(link || '').trim();
+  if (!raw) return '';
+  if (raw.startsWith('?')) return raw;
+  const body = raw.replace(/^nest:\/\//i, '');
+  const m = /^([a-z]+|@[a-z0-9_]+)\/?(.*)$/i.exec(body);
+  if (!m) return '';
+  const kind = m[1].toLowerCase();
+  const rest = (m[2] || '').replace(/\/+$/, '');
+  if (kind === 'chat') {
+    const [chatId, messageId] = rest.split('/');
+    if (!chatId) return '';
+    return '?chat=' + encodeURIComponent(chatId) +
+      (messageId ? '&message=' + encodeURIComponent(messageId) : '');
+  }
+  if (kind === 'call') return rest ? '?call=' + encodeURIComponent(rest) : '';
+  if (kind === 'story') return rest ? '?story=' + encodeURIComponent(rest) : '';
+  if (kind === 't') return rest ? '?t=' + encodeURIComponent(rest.replace(/^@/, '')) : '';
+  if (kind === 'join') return rest ? '?join=' + encodeURIComponent(rest) : '';
+  if (kind === 'folder') return rest ? '?folder=' + encodeURIComponent(rest) : '';
+  /* `nest://@alex` is the same invitation to open a profile as `nest://t/alex`. */
+  if (kind.startsWith('@')) {
+    const username = kind.slice(1) + (rest ? '/' + rest : '');
+    return '?t=' + encodeURIComponent(username.replace(/^@/, ''));
+  }
+  return '';
+}
+
+function routeDeepLink(link) {
+  if (!win) return;
+  const server = readServer();
+  if (!server) return;
+  const query = deepLinkToQuery(link);
+  if (!query) return;
+  win.show();
+  win.focus();
+  /* A loaded page routes the link itself (and keeps an open call alive); an unloaded one, or
+     the setup screen, is sent straight to the address, which is what a cold start needs. */
+  const current = win.webContents.getURL() || '';
+  if (current.startsWith(server)) {
+    win.webContents.send('nest:route', query);
+  } else {
+    win.loadURL(server + '/' + query);
+  }
+}
+
 app.setAsDefaultProtocolClient('nest');
 app.on('open-url', (event, url) => {
   event.preventDefault();
-  const m = /^nest:\/\/chat\/(\d+)/.exec(url);
-  const server = readServer();
-  if (m && win && server) {
-    win.show();
-    win.loadURL(server + '/?chat=' + m[1]);
-  }
+  routeDeepLink(url);
+});
+
+/* Windows/Linux: a second launch with a link reuses the running instance. */
+app.on('second-instance', (_event, argv) => {
+  const link = deepLinkFromArgv(argv);
+  if (link) routeDeepLink(link);
+  else if (win) { win.show(); win.focus(); }
 });
 
 ipcMain.handle('nest:version', () => app.getVersion());
@@ -322,3 +540,19 @@ ipcMain.handle('nest:server:clear', () => {
   return { ok: true };
 });
 ipcMain.handle('nest:platform', () => process.platform);
+
+/* Unread count, pushed by the page whenever the totals change. `send` (not `handle`) because
+   the page must never wait on the shell to paint the chat list. */
+ipcMain.on('nest:badge', (_event, count) => setUnread(count));
+
+/* A native notification, requested by the page when a message arrives in the background.
+   `false` means the shell could not post one and the page's own Notification fallback should
+   take over. */
+ipcMain.handle('nest:notify', (_event, payload) => nativeNotify(payload || {}));
+
+/* Autostart, read and written from the settings screen. */
+ipcMain.handle('nest:autostart:get', () => autostartEnabled());
+ipcMain.handle('nest:autostart:set', (_event, enabled) => setAutostart(!!enabled));
+
+/* The search shortcut needs the page to open the search box; the shell cannot draw it. */
+ipcMain.handle('nest:focus', () => { if (win) { win.show(); win.focus(); } return true; });

@@ -1,0 +1,550 @@
+package ru.newvisual.nest;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.media.AudioDeviceInfo;
+import android.media.AudioManager;
+import android.net.Uri;
+import android.os.Build;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.webkit.WebView;
+
+import androidx.core.app.NotificationManagerCompat;
+import androidx.core.content.ContextCompat;
+
+import com.getcapacitor.JSArray;
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * The native half of the features a WebView cannot reach on its own.
+ *
+ * <p>Everything here has a web fallback (or an honest "not available on this platform"),
+ * so the app is fully usable in a browser. On a phone these methods replace a browser
+ * approximation with the real system facility:
+ *
+ * <ul>
+ *   <li>{@code showMessageNotification} — a notification with an inline reply action,
+ *       grouped by chat, plus a summary group notification for several unread chats.</li>
+ *   <li>{@code showIncomingCall} — a full-screen intent that rings over the lock screen.</li>
+ *   <li>{@code setAudioRoute} — asking {@link AudioManager} for earpiece/speaker/Bluetooth
+ *       instead of hoping {@code setSinkId} exists.</li>
+ *   <li>{@code takeSharedFiles} — the share sheet's payload, copied to a readable cache and
+ *       served over loopback (see {@link SharedFiles}).</li>
+ *   <li>{@code getLaunchLink} — the deep link that started the process, consumed once.</li>
+ * </ul>
+ */
+@CapacitorPlugin(
+    name = "NestNative",
+    permissions = {
+        @Permission(alias = "notifications", name = "android.permission.POST_NOTIFICATIONS"),
+        @Permission(alias = "bluetooth", name = "android.permission.BLUETOOTH_CONNECT"),
+    }
+)
+public class NestNativePlugin extends Plugin {
+
+    private static final String CHANNEL_MESSAGES = "nest-messages";
+    private static final String CHANNEL_SILENT = "nest-messages-silent";
+    private static final String CHANNEL_CALLS = "nest-calls";
+    private static final String GROUP_MESSAGES = "ru.newvisual.nest.MESSAGES";
+
+    /** The launch intent's data, kept until the web layer asks for it once. */
+    private static String pendingLink = null;
+
+    static void rememberLink(String url) {
+        if (url != null && !url.isEmpty()) pendingLink = url;
+    }
+
+    @Override
+    public void load() {
+        createChannels();
+    }
+
+    private void createChannels() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+        NotificationManager manager = (NotificationManager) getContext().getSystemService(Context.NOTIFICATION_SERVICE);
+        if (manager == null) return;
+
+        NotificationChannel messages = new NotificationChannel(
+            CHANNEL_MESSAGES, "Messages", NotificationManager.IMPORTANCE_HIGH);
+        messages.setDescription("New messages in your chats");
+        messages.enableVibration(true);
+        messages.setShowBadge(true);
+        manager.createNotificationChannel(messages);
+
+        /* Silent messages get a channel that makes no sound and does not vibrate. A channel is
+           immutable once created, so this one is separate from the normal messages channel
+           rather than a flag the user could have flipped to "loud". */
+        NotificationChannel quiet = new NotificationChannel(
+            CHANNEL_SILENT, "Silent messages", NotificationManager.IMPORTANCE_LOW);
+        quiet.setDescription("Messages sent without sound");
+        quiet.setSound(null, null);
+        quiet.enableVibration(false);
+        quiet.setShowBadge(true);
+        manager.createNotificationChannel(quiet);
+
+        /* Calls get their own channel at maximum importance so the ring is not silenced by
+           a user who turned message sounds down. */
+        NotificationChannel calls = new NotificationChannel(
+            CHANNEL_CALLS, "Calls", NotificationManager.IMPORTANCE_HIGH);
+        calls.setDescription("Incoming voice and video calls");
+        calls.enableVibration(true);
+        calls.setBypassDnd(true);
+        calls.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+        manager.createNotificationChannel(calls);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* notifications                                                       */
+    /* ------------------------------------------------------------------ */
+
+    @PluginMethod
+    public void requestNotificationPermission(PluginCall call) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            JSObject out = new JSObject();
+            out.put("granted", NotificationManagerCompat.from(getContext()).areNotificationsEnabled());
+            call.resolve(out);
+            return;
+        }
+        if (getPermissionState("notifications") == com.getcapacitor.PermissionState.GRANTED) {
+            JSObject out = new JSObject();
+            out.put("granted", true);
+            call.resolve(out);
+            return;
+        }
+        requestPermissionForAlias("notifications", call, "notificationsCallback");
+    }
+
+    @PermissionCallback
+    private void notificationsCallback(PluginCall call) {
+        JSObject out = new JSObject();
+        out.put("granted", getPermissionState("notifications") == com.getcapacitor.PermissionState.GRANTED);
+        call.resolve(out);
+    }
+
+    /**
+     * Posts one message notification. `group` is the chat id, which makes every message from
+     * one conversation stack together instead of filling the shade; `summary` is set on the
+     * last one to draw the "3 messages from Ann" header.
+     */
+    @PluginMethod
+    public void showMessageNotification(PluginCall call) {
+        String chatId = call.getString("chatId", "0");
+        String title = call.getString("title", "Nest");
+        String body = call.getString("body", "");
+        String avatarUrl = call.getString("avatarUrl", null);
+        Integer count = call.getInt("count", 1);
+        Boolean summary = call.getBoolean("summary", false);
+        Boolean silent = call.getBoolean("silent", false);
+
+        Intent open = new Intent(getContext(), MainActivity.class);
+        open.setAction(Intent.ACTION_VIEW);
+        String link = call.getString("link", null);
+        if (link != null) open.setData(Uri.parse(link));
+        open.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
+
+        PendingIntent content = PendingIntent.getActivity(
+            getContext(), ("chat:" + chatId).hashCode(), open, flags);
+
+        Notification.Builder builder;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            /* Silence is a property of the channel from Android 8 on, so a silent message goes
+               to its own channel instead of trying to mute a ringing one. */
+            String channel = silent ? CHANNEL_SILENT : CHANNEL_MESSAGES;
+            builder = new Notification.Builder(getContext(), channel);
+        } else {
+            builder = new Notification.Builder(getContext());
+        }
+
+        builder.setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(summary ? title : (count > 1 ? title + " (" + count + ")" : title))
+            .setContentText(body)
+            .setStyle(new Notification.BigTextStyle().bigText(body))
+            .setContentIntent(content)
+            .setAutoCancel(true)
+            .setGroup(GROUP_MESSAGES)
+            .setGroupSummary(summary)
+            .setWhen(System.currentTimeMillis())
+            .setShowWhen(true);
+
+        if (silent) {
+            /* Below Android 8 the silence is the absence of the DEFAULT_ALL flags, because
+               Notification.Builder has no setSilent() at any API level. */
+            builder.setOnlyAlertOnce(true);
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                builder.setDefaults(0).setVibrate(null).setSound(null);
+            }
+        } else {
+            builder.setDefaults(Notification.DEFAULT_ALL);
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            builder.setPriority(summary ? Notification.PRIORITY_LOW : Notification.PRIORITY_HIGH);
+        }
+
+        /* Inline reply: a RemoteInput attached to the activity intent. The typed text lands
+           in a bundle that MainActivity reads back, not in the intent's data. */
+        String replyKey = call.getString("replyKey", "nest.reply");
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && call.getBoolean("inlineReply", true).booleanValue()) {
+            android.app.RemoteInput input = new android.app.RemoteInput.Builder(replyKey)
+                .setLabel("Reply")
+                .build();
+            Intent replyIntent = new Intent(getContext(), MainActivity.class);
+            replyIntent.setAction("ru.newvisual.nest.REPLY");
+            replyIntent.putExtra("chatId", chatId);
+            replyIntent.putExtra("replyKey", replyKey);
+            PendingIntent replyPending = PendingIntent.getActivity(
+                getContext(), ("reply:" + chatId).hashCode(), replyIntent, flags);
+            Notification.Action action = new Notification.Action.Builder(
+                android.graphics.drawable.Icon.createWithResource(getContext(), R.mipmap.ic_launcher),
+                "Reply", replyPending).addRemoteInput(input).build();
+            builder.addAction(action);
+        }
+
+        NotificationManagerCompat.from(getContext())
+            .notify(("chat:" + chatId).hashCode(), builder.build());
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void cancelNotification(PluginCall call) {
+        String chatId = call.getString("chatId", "0");
+        /* The page closes a ringing call with the same method, passing `call:<id>`; that is a
+           different notification key from a chat, so both forms resolve here instead of
+           adding a second plugin method for one line of logic. */
+        String key = chatId.startsWith("call:") ? chatId : "chat:" + chatId;
+        NotificationManagerCompat.from(getContext()).cancel(key.hashCode());
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void cancelAllNotifications(PluginCall call) {
+        NotificationManagerCompat.from(getContext()).cancelAll();
+        call.resolve();
+    }
+
+    /**
+     * Incoming call: a notification with a full-screen intent, so the phone rings and lights
+     * up even when locked. Answer/decline are two activities intents that carry the call id.
+     */
+    @PluginMethod
+    public void showIncomingCall(PluginCall call) {
+        String callId = call.getString("callId", "");
+        String title = call.getString("title", "Incoming call");
+        String body = call.getString("body", "Tap to answer");
+
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
+
+        Intent open = new Intent(getContext(), MainActivity.class);
+        open.setAction(Intent.ACTION_VIEW);
+        open.setData(Uri.parse("nest://call/" + callId));
+        open.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        PendingIntent full = PendingIntent.getActivity(getContext(), ("call:" + callId).hashCode(), open, flags);
+
+        Intent decline = new Intent(getContext(), MainActivity.class);
+        decline.setAction("ru.newvisual.nest.DECLINE");
+        decline.setData(Uri.parse("nest://call/" + callId));
+        decline.putExtra("decline", true);
+        PendingIntent declinePending = PendingIntent.getActivity(
+            getContext(), ("decline:" + callId).hashCode(), decline, flags);
+
+        Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+            ? new Notification.Builder(getContext(), CHANNEL_CALLS)
+            : new Notification.Builder(getContext());
+
+        builder.setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setCategory(Notification.CATEGORY_CALL)
+            .setOngoing(true)
+            .setAutoCancel(false)
+            .setContentIntent(full)
+            .setFullScreenIntent(full, true)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setDefaults(Notification.DEFAULT_ALL);
+
+        /* A ring nobody answers must not sit in the shade forever. setTimeoutAfter is API 26;
+           below it the server's call timeout and the in-app teardown end it. */
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) builder.setTimeoutAfter(60_000);
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            builder.addAction(new Notification.Action.Builder(
+                android.graphics.drawable.Icon.createWithResource(getContext(), R.mipmap.ic_launcher),
+                "Decline", declinePending).build());
+        }
+
+        NotificationManagerCompat.from(getContext())
+            .notify(("call:" + callId).hashCode(), builder.build());
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void vibrate(PluginCall call) {
+        Integer ms = call.getInt("ms", 60);
+        Vibrator v = (Vibrator) getContext().getSystemService(Context.VIBRATOR_SERVICE);
+        if (v != null && v.hasVibrator()) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                v.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE));
+            } else {
+                v.vibrate(ms);
+            }
+        }
+        call.resolve();
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* audio routing                                                       */
+    /* ------------------------------------------------------------------ */
+
+    @PluginMethod
+    public void setAudioRoute(PluginCall call) {
+        String route = call.getString("route", "speaker");
+        AudioManager manager = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+        JSObject out = new JSObject();
+        if (manager == null) {
+            out.put("route", route);
+            out.put("applied", false);
+            call.resolve(out);
+            return;
+        }
+
+        /* `mode` decides which routes the system will actually honour: a call needs
+           MODE_IN_COMMUNICATION before Bluetooth SCO becomes available. */
+        if ("earpiece".equals(route) || "speaker".equals(route) || "bluetooth".equals(route)) {
+            manager.setMode(AudioManager.MODE_IN_COMMUNICATION);
+        } else {
+            manager.setMode(AudioManager.MODE_NORMAL);
+        }
+
+        boolean applied = false;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            /* Android 12 replaced the old boolean setters with a device list. */
+            AudioDeviceInfo target = pickDevice(manager, route);
+            if (target != null) {
+                applied = manager.setCommunicationDevice(target);
+            } else if ("speaker".equals(route)) {
+                manager.setCommunicationDevice(null);
+                applied = true;
+            }
+        } else {
+            manager.setSpeakerphoneOn("speaker".equals(route));
+            if ("bluetooth".equals(route)) {
+                manager.startBluetoothSco();
+                manager.setBluetoothScoOn(true);
+                applied = true;
+            } else {
+                manager.stopBluetoothSco();
+                manager.setBluetoothScoOn(false);
+                applied = true;
+            }
+        }
+
+        out.put("route", route);
+        out.put("applied", applied);
+        call.resolve(out);
+    }
+
+    private AudioDeviceInfo pickDevice(AudioManager manager, String route) {
+        for (AudioDeviceInfo device : manager.getAvailableCommunicationDevices()) {
+            int type = device.getType();
+            if ("bluetooth".equals(route)
+                && (type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || type == AudioDeviceInfo.TYPE_BLE_HEADSET)) {
+                return device;
+            }
+            if ("earpiece".equals(route) && type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) {
+                return device;
+            }
+            if ("speaker".equals(route) && type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+                return device;
+            }
+            if ("wired".equals(route)
+                && (type == AudioDeviceInfo.TYPE_WIRED_HEADSET || type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES)) {
+                return device;
+            }
+        }
+        return null;
+    }
+
+    /** What the phone currently routes call audio to, for the in-call sheet's checkmark. */
+    @PluginMethod
+    public void getAudioRoute(PluginCall call) {
+        AudioManager manager = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+        JSObject out = new JSObject();
+        String route = "speaker";
+        boolean bluetooth = false;
+        if (manager != null) {
+            AudioDeviceInfo active = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                ? manager.getCommunicationDevice() : null;
+            int type = active != null ? active.getType()
+                : (manager.isSpeakerphoneOn() ? AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                    : AudioDeviceInfo.TYPE_BUILTIN_EARPIECE);
+            if (type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) route = "speaker";
+            else if (type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || type == AudioDeviceInfo.TYPE_BLE_HEADSET) {
+                route = "bluetooth";
+                bluetooth = true;
+            } else if (type == AudioDeviceInfo.TYPE_WIRED_HEADSET
+                || type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+                || type == AudioDeviceInfo.TYPE_USB_HEADSET) route = "wired";
+            else route = "earpiece";
+        }
+        out.put("route", route);
+        out.put("bluetooth", bluetooth);
+        call.resolve(out);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* share sheet                                                         */
+    /* ------------------------------------------------------------------ */
+
+    @PluginMethod
+    public void consumeSharedFiles(PluginCall call) {
+        /* The URIs come from the activity, not from the caller: the activity saw the actual
+           intent, and trusting a string from JavaScript would let the page read any content
+           URI it liked. */
+        String urls = MainActivity.takeSharedUris();
+        JSArray out = new JSArray();
+        if (urls == null || urls.isEmpty()) {
+            JSObject payload = new JSObject();
+            payload.put("files", out);
+            call.resolve(payload);
+            return;
+        }
+        String[] parts = urls.split("\\n");
+        for (String raw : parts) {
+            if (raw.trim().isEmpty()) continue;
+            try {
+                Uri uri = Uri.parse(raw.trim());
+                String mime = getContext().getContentResolver().getType(uri);
+                String name = "shared-" + System.currentTimeMillis();
+                File dir = new File(getContext().getCacheDir(), "shared");
+                if (!dir.exists() && !dir.mkdirs()) continue;
+                File target = new File(dir, name);
+                try (InputStream in = getContext().getContentResolver().openInputStream(uri);
+                     OutputStream fileOut = new FileOutputStream(target)) {
+                    if (in == null) continue;
+                    byte[] buffer = new byte[8192];
+                    int read;
+                    while ((read = in.read(buffer)) != -1) fileOut.write(buffer, 0, read);
+                }
+                String served = SharedFiles.get().publish(target, mime == null ? "application/octet-stream" : mime, name);
+                if (served == null) continue;
+                JSObject item = new JSObject();
+                item.put("url", served);
+                item.put("mime", mime == null ? "application/octet-stream" : mime);
+                item.put("name", name);
+                item.put("size", target.length());
+                out.put(item);
+            } catch (Exception err) {
+                /* One unreadable share target must not lose the others. */
+            }
+        }
+        JSObject payload = new JSObject();
+        payload.put("files", out);
+        call.resolve(payload);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* launch link                                                         */
+    /* ------------------------------------------------------------------ */
+
+    /** The last launch link, consumed once. A cold start's link is queued by the activity. */
+    @PluginMethod
+    public void getLaunchLink(PluginCall call) {
+        JSObject out = new JSObject();
+        out.put("link", pendingLink);
+        pendingLink = null;
+        call.resolve(out);
+    }
+
+    /** A call declined from the notification's action, so the page can end the ring. */
+    @PluginMethod
+    public void getDeclinedCall(PluginCall call) {
+        JSObject out = new JSObject();
+        out.put("callId", MainActivity.takeDeclinedCall());
+        call.resolve(out);
+    }
+
+    /** The reply text arrives through a RemoteInput bundle, so the notification's reply
+     *  action must be an activity (not a broadcast) to be allowed to read it. */
+    @PluginMethod
+    public void getPendingReply(PluginCall call) {
+        String packed = MainActivity.takeReply();
+        JSObject out = new JSObject();
+        if (packed == null) {
+            out.put("text", null);
+            out.put("chatId", null);
+            call.resolve(out);
+            return;
+        }
+        int split = packed.indexOf('\u0000');
+        if (split < 0) {
+            out.put("chatId", null);
+            out.put("text", packed);
+        } else {
+            out.put("chatId", packed.substring(0, split));
+            out.put("text", packed.substring(split + 1));
+        }
+        call.resolve(out);
+    }
+
+    @PluginMethod
+    public void copyToClipboard(PluginCall call) {
+        String text = call.getString("text", "");
+        android.content.ClipboardManager cm = (android.content.ClipboardManager)
+            getContext().getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) cm.setPrimaryClip(android.content.ClipData.newPlainText("Nest", text));
+        call.resolve();
+    }
+
+    /** True when a Bluetooth headset is connected, so the call sheet can show the row. */
+    @PluginMethod
+    public void bluetoothAvailable(PluginCall call) {
+        boolean present = false;
+        AudioManager manager = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+        if (manager != null) {
+            /* getAvailableCommunicationDevices() returns a List, getDevices() an array; the
+               two branches are kept apart rather than coerced into one type. */
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                for (AudioDeviceInfo device : manager.getAvailableCommunicationDevices()) {
+                    if (isBluetooth(device.getType())) { present = true; break; }
+                }
+            } else {
+                for (AudioDeviceInfo device : manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+                    if (isBluetooth(device.getType())) { present = true; break; }
+                }
+            }
+        }
+        JSObject out = new JSObject();
+        out.put("available", present);
+        call.resolve(out);
+    }
+
+    private static boolean isBluetooth(int type) {
+        return type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+            || type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+            || type == AudioDeviceInfo.TYPE_BLE_HEADSET;
+    }
+}
