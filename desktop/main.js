@@ -9,9 +9,122 @@
 
    Everything else is the same web app the phone loads, so there is one UI to maintain. */
 
-const { app, BrowserWindow, Menu, Tray, shell, ipcMain, nativeImage, session, globalShortcut, Notification } = require('electron');
+const { app, BrowserWindow, Menu, Tray, shell, ipcMain, nativeImage, session, globalShortcut, Notification, protocol, net } = require('electron');
 const path = require('path');
 const fs = require('fs');
+
+/* The UI is bundled with the app, exactly like the Android build. `app://nest/` serves the
+   files from `www/`; only Nest's own server paths are proxied to the configured address.
+   Loading the tunnel directly (the old behaviour) meant a cold start showed a blank window
+   whenever the server was asleep, and no part of the UI worked offline. */
+const BUNDLE_DIR = path.join(__dirname, 'www');
+const APP_ORIGIN = 'app://nest';
+
+protocol.registerSchemesAsPrivileged([{
+  scheme: 'app',
+  privileges: {
+    standard: true,
+    secure: true,
+    supportFetchAPI: true,
+    corsEnabled: true,
+    stream: true,
+  },
+}]);
+
+/* Paths that belong to the phone server. Everything else is a bundled file. Keep this list
+   in sync with public/native-boot.js. */
+function isServerPath(pathname) {
+  return pathname === '/api' || pathname.startsWith('/api/') ||
+    pathname === '/healthz' || pathname.startsWith('/healthz/') ||
+    pathname === '/media' || pathname.startsWith('/media/') ||
+    pathname.startsWith('/socket.io/') ||
+    pathname.startsWith('/apps/') ||
+    pathname.startsWith('/.well-known/');
+}
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.mp3': 'audio/mpeg',
+  '.ogg': 'audio/ogg',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.wasm': 'application/wasm',
+  '.txt': 'text/plain; charset=utf-8',
+};
+
+function mimeFor(filePath) {
+  return MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
+}
+
+/* Serve the bundle and proxy only the API. `net.fetch` keeps Chromium's cookie jar and proxy
+   settings, which a Node http request would bypass. */
+function registerAppProtocol() {
+  protocol.handle('app', async (request) => {
+    let url;
+    try { url = new URL(request.url); } catch (err) { return new Response('Bad request', { status: 400 }); }
+    let pathname;
+    try { pathname = decodeURIComponent(url.pathname); } catch (err) { pathname = url.pathname; }
+    if (!pathname || pathname === '/') pathname = '/index.html';
+
+    if (isServerPath(pathname)) {
+      const server = readServer();
+      if (!server) return new Response('Server not configured', { status: 503 });
+      /* Tuna's browser-warning page must never appear inside the app, and the tunnel edge
+         decides that from the request headers, not from the page's. */
+      const headers = new Headers(request.headers);
+      headers.set('tuna-skip-browser-warning', '1');
+      headers.set('user-agent', APP_USER_AGENT);
+      const init = {
+        method: request.method,
+        headers,
+        redirect: 'follow',
+      };
+      if (request.method !== 'GET' && request.method !== 'HEAD') {
+        init.body = request.body;
+        init.duplex = 'half';
+      }
+      try {
+        return await net.fetch(server + pathname + url.search, init);
+      } catch (err) {
+        return new Response('Server unreachable', { status: 502 });
+      }
+    }
+
+    const filePath = path.normalize(path.join(BUNDLE_DIR, pathname));
+    if (!filePath.startsWith(BUNDLE_DIR)) return new Response('Forbidden', { status: 403 });
+    try {
+      const data = await fs.promises.readFile(filePath);
+      return new Response(data, {
+        headers: { 'content-type': mimeFor(filePath), 'cache-control': 'no-cache' },
+      });
+    } catch (err) {
+      /* A deep link such as /?chat=12 is a route, not a file. Hand it to index.html so the
+         page's own parser decides what to open. */
+      if (!path.extname(pathname)) {
+        try {
+          const html = await fs.promises.readFile(path.join(BUNDLE_DIR, 'index.html'));
+          return new Response(html, { headers: { 'content-type': MIME['.html'] } });
+        } catch (e) { /* bundle missing */ }
+      }
+      return new Response('Not found', { status: 404 });
+    }
+  });
+}
 
 /* The one address this build opens. It is not a placeholder: first start goes straight here,
    with no setup screen in between. server.json exists only so the address can be changed
@@ -45,7 +158,7 @@ function writeServer(url) {
   return url;
 }
 
-const APP_USER_AGENT = 'Nest/4.1.0 (Linux; Electron)';
+const APP_USER_AGENT = 'Nest/4.4.0 (Electron)';
 
 function originOf(url) {
   try { return new URL(url).origin; } catch (err) { return ''; }
@@ -65,6 +178,7 @@ for (const extra of String(process.env.NEST_ALLOW || '').split(',')) {
 /* True when `url` belongs to the app: an allowed origin, or a new https origin reached by
    navigating from one. The second case is what makes the apex → tunnel redirect work. */
 function isAppUrl(url, fromUrl) {
+  if (url === APP_ORIGIN || String(url || '').startsWith(APP_ORIGIN + '/')) return true;
   const origin = originOf(url);
   if (!origin) return false;
   if (ALLOWED_ORIGINS.has(origin)) return true;
@@ -292,6 +406,14 @@ function addTunnelHeader() {
   });
 }
 
+/* Load the bundled UI. A query string is passed straight through, which is how a deep link
+   reaches the page's own router on a cold start. */
+function loadBundle(query) {
+  if (!win) return;
+  const suffix = query ? (query.charAt(0) === '?' ? query : '?' + query) : '';
+  win.loadURL(APP_ORIGIN + '/index.html' + suffix);
+}
+
 function createWindow() {
   win = new BrowserWindow({
     width: 1180,
@@ -319,19 +441,18 @@ function createWindow() {
   win.webContents.setUserAgent(APP_USER_AGENT);
   addTunnelHeader();
 
-  /* First start opens the built-in address directly. The setup screen is a fallback for a
-     server that does not answer, not a form to fill in before using the app. */
-  win.loadURL(readServer());
+  /* First start paints the bundled UI immediately. The chat list comes from IndexedDB, so the
+     window is never an empty grey rectangle while a tunnel wakes up. */
+  loadBundle();
 
-  /* A server that is down, still booting, or on a tunnel that has not been started must not
-     leave an empty grey window: that is what "the app does not work" looks like. Showing the
-     setup screen with the saved address and the error code turns it into an actionable
-     message, and it is also the only place the address can be changed. */
+  /* Only a failure to read the bundle itself is fatal enough to show the setup screen. A
+     dead server is handled inside the page: it paints cached chats and the reconnect bar. */
   win.webContents.on('did-fail-load', (_event, code, description, url, isMainFrame) => {
     if (!isMainFrame) return;
     /* -3 is ERR_ABORTED: a redirect or a reload, not a failure. */
     if (code === -3) return;
-    showSetup('NET::' + code);
+    if (!String(url || '').startsWith(APP_ORIGIN)) return;
+    showSetup('BUNDLE::' + code);
   });
 
   /* External links open in the user's browser, never inside the app shell. */
@@ -386,8 +507,11 @@ function configurePermissions() {
   });
 
   session.defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin) => {
-    /* An empty requestingOrigin means "the page itself" in Chromium's API. */
-    if (requestingOrigin && !ALLOWED_ORIGINS.has(originOf(requestingOrigin))) return false;
+    /* An empty requestingOrigin means "the page itself" in Chromium's API. The page itself is
+       now app://nest, which is not one of the server origins in ALLOWED_ORIGINS. */
+    if (requestingOrigin &&
+        !String(requestingOrigin).startsWith(APP_ORIGIN) &&
+        !ALLOWED_ORIGINS.has(originOf(requestingOrigin))) return false;
     return allowed.has(permission);
   });
 
@@ -397,6 +521,7 @@ function configurePermissions() {
 }
 
 app.whenReady().then(() => {
+  registerAppProtocol();
   configurePermissions();
   createWindow();
   buildTray();
@@ -409,7 +534,7 @@ app.whenReady().then(() => {
   if (fromArgv && win) {
     win.webContents.once('did-finish-load', () => {
       const parsed = deepLinkToQuery(fromArgv);
-      if (parsed) win.loadURL(readServer() + '/' + parsed);
+      if (parsed) loadBundle(parsed);
     });
   }
 
@@ -436,7 +561,7 @@ app.on('before-quit', () => { quitting = true; });
 function deepLinkFromArgv(argv) {
   for (const arg of argv || []) {
     const value = String(arg || '');
-    if (/^nest:\/\//i.test(value)) return value;
+    if (/^(?:nest|familytg):\/\//i.test(value)) return value;
     /* An https link is the form that survives a chat app and a text message, so it arrives
        here as either a path (`/folder/CODE`, which the server also redirects) or a query. The
        path is translated to the query instead of relying on the redirect, because a shortcut
@@ -445,6 +570,14 @@ function deepLinkFromArgv(argv) {
     if (byPath) {
       const key = byPath[1] === 't' ? 't' : byPath[1];
       return '?' + key + '=' + encodeURIComponent(byPath[2]);
+    }
+    /* The same routes in their conversational form: /chat/12, /call/12, /story/7. */
+    const byRoute = /^https?:\/\/[^/]+\/(chat|call|story)\/([^/?#]+)(?:\/([^/?#]+))?\/?$/.exec(value);
+    if (byRoute) {
+      const key = byRoute[1];
+      let query = '?' + key + '=' + encodeURIComponent(byRoute[2]);
+      if (key === 'chat' && byRoute[3]) query += '&message=' + encodeURIComponent(byRoute[3]);
+      return query;
     }
     const m = /^https?:\/\/[^/]+\/(?:\?(.+))?$/.exec(value);
     if (m && m[1] && /(^|&)(chat|call|story|t|join|folder)=/.test(m[1])) return '?' + m[1];
@@ -460,7 +593,7 @@ function deepLinkToQuery(link) {
   const raw = String(link || '').trim();
   if (!raw) return '';
   if (raw.startsWith('?')) return raw;
-  const body = raw.replace(/^nest:\/\//i, '');
+  const body = raw.replace(/^(?:nest|familytg):\/\//i, '');
   const m = /^([a-z]+|@[a-z0-9_]+)\/?(.*)$/i.exec(body);
   if (!m) return '';
   const kind = m[1].toLowerCase();
@@ -492,17 +625,18 @@ function routeDeepLink(link) {
   if (!query) return;
   win.show();
   win.focus();
-  /* A loaded page routes the link itself (and keeps an open call alive); an unloaded one, or
-     the setup screen, is sent straight to the address, which is what a cold start needs. */
+  /* A loaded page routes the link itself (and keeps an open call alive); the setup screen or
+     a cold start gets the bundled page with the query, which is what its router expects. */
   const current = win.webContents.getURL() || '';
-  if (current.startsWith(server)) {
+  if (current.startsWith(APP_ORIGIN)) {
     win.webContents.send('nest:route', query);
   } else {
-    win.loadURL(server + '/' + query);
+    loadBundle(query);
   }
 }
 
 app.setAsDefaultProtocolClient('nest');
+app.setAsDefaultProtocolClient('familytg');
 app.on('open-url', (event, url) => {
   event.preventDefault();
   routeDeepLink(url);
@@ -530,15 +664,20 @@ ipcMain.handle('nest:server:set', (_event, url) => {
   const value = String(url || '').replace(/\/+$/, '');
   if (!/^https?:\/\//i.test(value)) return { ok: false, error: 'bad url' };
   writeServer(value);
-  if (win) win.loadURL(value);
+  /* The bundle stays; only the proxied API origin changes. A reload re-runs the page with
+     the new address without losing the local chat cache. */
+  if (win) loadBundle();
   return { ok: true, url: value };
 });
 ipcMain.handle('nest:server:clear', () => {
   try { fs.unlinkSync(CONFIG_FILE()); } catch (err) { /* already gone */ }
   /* Back to the built-in address, not back to a blank form. */
-  if (win) win.loadURL(readServer());
+  if (win) loadBundle();
   return { ok: true };
 });
+/* Read synchronously in preload, before the page runs, so native-boot.js knows the server
+   origin on the very first fetch. */
+ipcMain.on('nest:server:url', (event) => { event.returnValue = readServer(); });
 ipcMain.handle('nest:platform', () => process.platform);
 
 /* Unread count, pushed by the page whenever the totals change. `send` (not `handle`) because

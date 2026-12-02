@@ -1,9 +1,13 @@
 package ru.newvisual.nest;
 
+import android.app.PictureInPictureParams;
 import android.app.RemoteInput;
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.util.Rational;
 
 import com.getcapacitor.BridgeActivity;
 
@@ -30,11 +34,81 @@ public class MainActivity extends BridgeActivity {
     /** A call the user declined from the notification's action button. */
     private static String declinedCall = null;
 
+    /** The activity that is currently on screen, for the PiP flag pushed from JavaScript. */
+    private static MainActivity current = null;
+
+    /** Whether a call is live, and whether it has video, so leaving the app can enter PiP. */
+    private static boolean callActive = false;
+    private static boolean callVideo = false;
+
     @Override
     public void onCreate(Bundle savedInstanceState) {
+        current = this;
         registerPlugin(NestNativePlugin.class);
         super.onCreate(savedInstanceState);
         inspect(getIntent(), true);
+    }
+
+    @Override
+    public void onDestroy() {
+        if (current == this) current = null;
+        super.onDestroy();
+    }
+
+    /**
+     * Called by the plugin when a call becomes active or ends. Android 12+ can enter PiP on
+     * its own when the user swipes home, but only after the activity has declared that it is
+     * allowed; older versions go through onUserLeaveHint below. Both paths use the same flag.
+     */
+    static void setCallActive(boolean active, boolean video) {
+        callActive = active;
+        callVideo = video;
+        final MainActivity activity = current;
+        if (activity != null) activity.runOnUiThread(activity::applyPipParams);
+    }
+
+    private void applyPipParams() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+        try {
+            PictureInPictureParams.Builder params = new PictureInPictureParams.Builder()
+                .setAspectRatio(new Rational(callVideo ? 16 : 1, callVideo ? 9 : 1));
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                params.setAutoEnterEnabled(callActive);
+            }
+            setPictureInPictureParams(params.build());
+        } catch (Exception err) {
+            /* A device without PiP support simply keeps the normal call screen. */
+        }
+    }
+
+    /** Enter the system PiP window now. Returns false when the platform refuses. */
+    boolean enterCallPip(boolean video) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false;
+        if (isInPictureInPictureMode()) return true;
+        try {
+            PictureInPictureParams.Builder params = new PictureInPictureParams.Builder()
+                .setAspectRatio(new Rational(video ? 16 : 1, video ? 9 : 1));
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                params.setSeamlessResizeEnabled(false);
+            }
+            return enterPictureInPictureMode(params.build());
+        } catch (Exception err) {
+            return false;
+        }
+    }
+
+    @Override
+    public void onUserLeaveHint() {
+        super.onUserLeaveHint();
+        /* Pressing Home during a call should keep the picture visible. API 31+ may already
+           have entered PiP through auto-enter; the guard makes the two paths idempotent. */
+        if (callActive) enterCallPip(callVideo);
+    }
+
+    @Override
+    public void onPictureInPictureModeChanged(boolean inPip, Configuration config) {
+        super.onPictureInPictureModeChanged(inPip, config);
+        NestNativePlugin.notifyPipChanged(inPip);
     }
 
     @Override

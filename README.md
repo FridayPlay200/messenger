@@ -71,9 +71,11 @@ Built for a Tecno Spark 20 running Termux 24/7, reachable from any phone through
 - **Preview before sending**, captions, paste screenshots with Ctrl+V, drag & drop
 - **1:1 and small group audio / video calls** — a mesh, no SFU: up to 6 people on audio and 4
   on video (each pair is one connection). Participant grid, per-tile mute state, active-speaker
-  highlight, a minimisable picture-in-picture card, and leaving a group call does not end it for
-  the others. **Screen sharing** in group calls: the display replaces the camera track on every
-  peer connection, and stopping it puts the camera back
+  highlight, an in-app minimise card, and **real Picture-in-Picture** — a Document PiP window
+  with the video or avatar, live timer, mute and hang-up, an element PiP fallback for browsers
+  without it, and Android's native PiP that survives leaving the app. Leaving a group call does
+  not end it for the others. **Screen sharing** in group calls: the display replaces the camera
+  track on every peer connection, and stopping it puts the camera back
 - **Audio output switcher** — earpiece, speaker, wired headset and Bluetooth (A2DP/HFP) with
   `enumerateDevices` + `devicechange`; a removed device falls back automatically
 - Call system messages in the chat (ended, declined, missed, cancelled, duration)
@@ -267,9 +269,10 @@ The free way is a redirect service that answers HTTPS for your apex domain:
 4. Result: `newvisual.ru` opens the messenger, but the address bar switches to the Tuna
    host. Zero cost, certificate handled by the redirect service.
 
-Because the app then runs on the tunnel origin, point `server.url` in
-`mobile/capacitor.config.json` and the deep-link host in the Android manifest at the tunnel
-address, not at the domain. Step-by-step with verification commands: [`DOMAIN.md`](DOMAIN.md).
+The native apps are no longer tied to the tunnel at build time: the UI is bundled, and the
+tunnel address is entered in **Server connection** (the gear on the login card) or read from
+`NEST_URL` in the desktop shell. Update the deep-link host in the Android manifest if you use
+verified https links. Step-by-step with verification commands: [`DOMAIN.md`](DOMAIN.md).
 
 ### Option B — paid: Tuna custom domain (apex)
 
@@ -328,8 +331,9 @@ plus a reliable SSH connection.
 The web app is the product; the two shells below only add native packaging. Neither is needed
 to use Nest on a phone — "Add to Home Screen" already gives you a full-screen app with push.
 
-**Android APK** (`mobile/`, Capacitor) — a thin WebView shell that loads your server, so a
-deploy updates every installed copy without a rebuild:
+**Android APK** (`mobile/`, Capacitor) — the UI is bundled in the APK, so it opens instantly and
+works offline; only `/api`, `/media` and `/socket.io` go to the server chosen in
+**Server connection**:
 
 ```bash
 cd mobile && npm install
@@ -340,18 +344,20 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 
 `npm run apk:debug` runs `apply-native.sh`, which copies the manifest and the checked-in
 icons into the generated project — `npx cap add android` resets both to Capacitor defaults —
-and stamps `mobile/package.json`'s version into `build.gradle`, so the APK reports `4.2.0`
+and stamps `mobile/package.json`'s version into `build.gradle`, so the APK reports `4.4.0`
 instead of Gradle's default `1.0`.
 
 There are two version numbers and they are allowed to differ: `package.json` at the root is
 the **server**, `mobile/package.json` and `desktop/package.json` are the **shells**. A shell
-only needs a rebuild when native code changes — the web app it shows comes from the server —
-so the pair moves independently. `tools/pack-apps.sh` names each artifact after the shell
-that produced it and prints both numbers, which is why a release is `Nest-4.2.0-*.apk`
-against a `6.3.0` server.
+rebuild is needed when native code changes or when you want the latest web UI inside the
+bundle (`npm run sync:www` copies `public/` into the shell before every build), so the pair
+moves independently. `tools/pack-apps.sh` names each artifact after the shell
+that produced it and prints both numbers, which is why a release is `Nest-4.4.0-*.apk`
+against a `6.5.0` server.
 Android builds need a JDK 17 and the Android SDK, so do this on a computer, not in Termux.
-Set `server.url` in `mobile/capacitor.config.json` to your public address first. Details:
-[`mobile/README.md`](mobile/README.md).
+No address is compiled in: install the APK, open **Server connection** from the login card,
+and enter the tunnel address (and, optionally, the home Wi-Fi address for automatic LAN
+failover). Details: [`mobile/README.md`](mobile/README.md).
 
 **Desktop** (`desktop/`, Electron) — a window with working microphone/camera permissions and a
 tray icon:
@@ -363,11 +369,12 @@ npm run dist:linux                          # AppImage + .deb
 npm run dist:win                            # NSIS installer + portable .exe
 ```
 
-The address is **not compiled in**: on first start the app shows a setup screen, asks for the
-server address, and saves it to `server.json` in its own config directory. One installed
-package therefore works with any tunnel, and moving to a new one is a field edit. If the saved
-address stops answering, the same screen comes back with the error code instead of an empty
-grey window. `NEST_URL` overrides it, which is how the dev server is tested.
+The UI is **bundled**: `desktop/www` is served through the `app://nest` protocol, so the window
+paints immediately and cached chats are readable without a network. The server address lives
+in **Server connection** (also editable from the login card) and is saved to `server.json` in
+the app's config directory; only `/api`, `/media` and `/socket.io` are proxied to it. If the
+address stops answering, the page shows its reconnect bar instead of an empty grey window.
+`NEST_URL` overrides it, which is how the dev server is tested.
 
 Both shells are built from one icon: edit `assets/icon-1024.png`, run
 `python3 tools/make_icons.py`, then rebuild.
@@ -692,6 +699,10 @@ they poll `/api/version` once a minute and show a green "New version — reload"
   iOS). On Android, Chrome honours it for A2DP output; HFP (headset microphone) depends on the
   OS mixing the route, and other browsers may ignore the request, in which case the phone's own
   output routing applies.
+- **Picture-in-Picture depends on the browser.** Chromium supports the Document PiP window
+  used for voice calls; Firefox supports only element PiP, so there a video call floats its
+  video while a voice call keeps the in-app card. Android uses the system PiP window and needs
+  the 4.3 shell or newer; the web app alone cannot create it.
 - **Video note camera flip** is offered on mobile only. On some browsers (Firefox) swapping tracks on a live `MediaRecorder` stops it, which is why the recorder consumes a canvas instead.
 - **Video stickers work but are not created in the app.** A `.webm` sticker uploaded through the
   API is stored, flagged animated, rendered as a looping muted video in the picker and in the
@@ -711,6 +722,10 @@ they poll `/api/version` once a minute and show a green "New version — reload"
 ```bash
 pkill -f "node server.js"
 ```
+
+**Tuna shows a «Посетить» page on the first visit** — that is Tuna's own interstitial for a
+free tunnel, not Nest. Tap it once; the tunnel then forwards to the app, and the installed
+shells and a custom domain do not show it.
 
 **`tuna: command not found`** — add `$HOME/bin` to `PATH` (`source ~/.bashrc`) or run `~/bin/tuna`.
 
@@ -739,10 +754,10 @@ sure you are on the current build: the header shows the call buttons in direct *
 chats, and an older cached `app.js` hid them in groups. Reload once, or wait for the
 "New version — reload" bar.
 
-**A new deploy does not reach the phone** — open tabs poll `/api/version` once a minute while
-visible and show a green "New version — reload" bar when the served `app.js` changes. Tapping
-it clears the cache and reloads. Nothing needs downloading: the app is served by the phone, not
-shipped inside the APK.
+**A new deploy does not reach the phone** — the browser build polls `/api/version` once a
+minute and shows a green "New version — reload" bar. The Android and desktop apps ship the UI
+inside the package, so a web change reaches them on the next `npm run sync:www` + rebuild; the
+server-side API changes do not need a new APK.
 
 **My new avatar still shows initials** — the photo is only readable by people who share a chat
 with you, and the client falls back to initials when the image fails. If the upload succeeded

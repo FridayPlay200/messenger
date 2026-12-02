@@ -15,12 +15,12 @@ npm start                 # opens DEFAULT_SERVER
 NEST_URL=http://127.0.0.1:4020 npm start   # or point it at a local server
 ```
 
-`DEFAULT_SERVER` in `main.js` is the address the app opens. **First start goes straight there**
-— there is no form to fill in. A setup screen appears only when that address does not answer;
-it arrives pre-filled, explains the failure with the error code, and can save a different
-address to `server.json` (`~/.config/nest-desktop/server.json` on Linux) or forget it. So a
-moved tunnel is a field edit rather than a rebuild, and a dead one is a message rather than an
-empty grey window. `NEST_URL` overrides both.
+The UI is bundled in `desktop/www` (copied from `public/` by `scripts/sync-www.js`) and served
+through the `app://nest` protocol, so the window paints immediately and cached chats survive an
+offline start. Only `/api`, `/media` and `/socket.io` are proxied to `DEFAULT_SERVER` in
+`main.js`; the address is editable from **Server connection** (login card or profile menu) and
+is saved to `server.json` (`~/.config/nest-desktop/server.json` on Linux). `NEST_URL` overrides
+both. The setup screen remains only as a fallback for a missing bundle.
 
 `127.0.0.1` is a secure context, so `getUserMedia` works there without TLS.
 
@@ -50,9 +50,10 @@ npm run dist
 Output lands in `desktop/dist/`:
 
 ```
-Nest-4.0.0-win-x64.exe
-Nest-4.0.0-linux-x86_64.AppImage
-Nest-4.0.0-linux-amd64.deb
+Nest-4.4.0-win-x64-setup.exe
+Nest-4.4.0-win-x64-portable.exe
+Nest-4.4.0-linux-x86_64.AppImage
+Nest-4.4.0-linux-amd64.deb
 ```
 
 ### Icons

@@ -74,13 +74,25 @@ public class NestNativePlugin extends Plugin {
     /** The launch intent's data, kept until the web layer asks for it once. */
     private static String pendingLink = null;
 
+    /** The live plugin, so MainActivity can report a PiP mode change without a bridge call. */
+    private static NestNativePlugin instance = null;
+
     static void rememberLink(String url) {
         if (url != null && !url.isEmpty()) pendingLink = url;
     }
 
     @Override
     public void load() {
+        instance = this;
         createChannels();
+    }
+
+    /** Called from MainActivity when the system enters or leaves PiP. */
+    static void notifyPipChanged(boolean active) {
+        if (instance == null) return;
+        JSObject out = new JSObject();
+        out.put("active", active);
+        instance.notifyListeners("pipChanged", out);
     }
 
     private void createChannels() {
@@ -512,6 +524,51 @@ public class NestNativePlugin extends Plugin {
         call.resolve(out);
     }
 
+    /**
+     * Hands a media URL to Android's DownloadManager. The WebView cannot save a response that
+     * needs a bearer token: `download` on an anchor is ignored for a cross-origin request, so
+     * the file never reaches the phone. DownloadManager accepts both the URL and the header,
+     * and the download keeps going when the app is closed.
+     */
+    @PluginMethod
+    public void downloadFile(PluginCall call) {
+        String url = call.getString("url");
+        String name = call.getString("name", "nest-file");
+        String token = call.getString("token", null);
+        JSObject out = new JSObject();
+        if (url == null || url.isEmpty()) {
+            out.put("started", false);
+            call.resolve(out);
+            return;
+        }
+        try {
+            android.app.DownloadManager manager = (android.app.DownloadManager)
+                getContext().getSystemService(Context.DOWNLOAD_SERVICE);
+            if (manager == null) {
+                out.put("started", false);
+                call.resolve(out);
+                return;
+            }
+            android.app.DownloadManager.Request request =
+                new android.app.DownloadManager.Request(Uri.parse(url));
+            request.setTitle(name);
+            request.setDescription("Nest");
+            request.setNotificationVisibility(
+                android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            request.setDestinationInExternalPublicDir(
+                android.os.Environment.DIRECTORY_DOWNLOADS, name);
+            if (token != null && !token.isEmpty()) {
+                request.addRequestHeader("Authorization", "Bearer " + token);
+            }
+            manager.enqueue(request);
+            out.put("started", true);
+        } catch (Exception err) {
+            out.put("started", false);
+            out.put("error", err.getMessage());
+        }
+        call.resolve(out);
+    }
+
     @PluginMethod
     public void copyToClipboard(PluginCall call) {
         String text = call.getString("text", "");
@@ -542,6 +599,59 @@ public class NestNativePlugin extends Plugin {
         JSObject out = new JSObject();
         out.put("available", present);
         call.resolve(out);
+    }
+
+    /**
+     * Tells the activity whether leaving the app should enter Picture-in-Picture, and whether
+     * the picture is a video (16:9) or an avatar (1:1). Called when a call becomes active and
+     * again when it ends.
+     */
+    @PluginMethod
+    public void setCallActive(PluginCall call) {
+        boolean active = Boolean.TRUE.equals(call.getBoolean("active", false));
+        boolean video = Boolean.TRUE.equals(call.getBoolean("video", false));
+        MainActivity.setCallActive(active, video);
+        call.resolve();
+    }
+
+    /**
+     * Starts the foreground service that keeps a connected call alive when the user switches
+     * apps. Separate from {@link #setCallActive} because that one is a PiP flag and must not
+     * hold a microphone service for a call that is still ringing.
+     */
+    @PluginMethod
+    public void startCallService(PluginCall call) {
+        String title = call.getString("title", "Nest call");
+        boolean video = Boolean.TRUE.equals(call.getBoolean("video", false));
+        CallForegroundService.start(getContext(), title, video);
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void stopCallService(PluginCall call) {
+        CallForegroundService.stop(getContext());
+        call.resolve();
+    }
+
+    /**
+     * Enters the system PiP window now. The explicit button uses this; leaving the app during
+     * a call is handled by MainActivity.onUserLeaveHint without a round trip through the page.
+     */
+    @PluginMethod
+    public void enterPictureInPicture(PluginCall call) {
+        final boolean video = Boolean.TRUE.equals(call.getBoolean("video", false));
+        JSObject out = new JSObject();
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || !(getActivity() instanceof MainActivity)) {
+            out.put("entered", false);
+            call.resolve(out);
+            return;
+        }
+        final MainActivity activity = (MainActivity) getActivity();
+        activity.runOnUiThread(() -> {
+            boolean entered = activity.enterCallPip(video);
+            out.put("entered", entered);
+            call.resolve(out);
+        });
     }
 
     private static boolean isBluetooth(int type) {

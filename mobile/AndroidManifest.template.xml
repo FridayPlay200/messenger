@@ -30,6 +30,10 @@
     READ_EXTERNAL_STORAGE             the same on Android 12 and older
     MANAGE_OWN_CALLS                  report an active call to the system (audio focus, DND)
 
+  The activity declares `supportsPictureInPicture` so a call keeps its picture while the user
+  is in another app. PiP is not a configChanges flag: the activity is not recreated, and the
+  mode change arrives through onPictureInPictureModeChanged.
+
   Queries list the packages whose intents we ask about: the share sheet needs a way to
   resolve "send with…", and the dialer is used to hand a phone call back to the system.
 
@@ -61,10 +65,14 @@
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+    <!-- DownloadManager writes to the public Downloads folder. Android 10+ allows that without
+         a permission; only the legacy versions need this one. -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
 
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
+    <uses-feature android:name="android.software.picture_in_picture" android:required="false" />
 
     <!-- What the app asks the system about. The share sheet resolves "send with…" through
          this list; without it Android 11+ returns nothing and the sheet is empty. -->
@@ -104,6 +112,8 @@
             android:launchMode="singleTask"
             android:showWhenLocked="true"
             android:turnScreenOn="true"
+            android:supportsPictureInPicture="true"
+            android:resizeableActivity="true"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -118,6 +128,7 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="nest" />
+                <data android:scheme="familytg" />
             </intent-filter>
 
             <!-- https links, verified through /.well-known/assetlinks.json. autoVerify makes
@@ -151,6 +162,14 @@
         <!-- Incoming call on the lock screen is delivered as a full-screen-intent notification
              by NestNativePlugin, which needs no extra activity: tapping it opens MainActivity
              with the call id, exactly like an ordinary deep link. -->
+
+        <!-- Keeps a connected call alive (microphone + optional camera) when the app is no
+             longer the foreground activity. Android 14 rejects a microphone service whose type
+             is not declared here, even when RECORD_AUDIO is granted. -->
+        <service
+            android:name=".CallForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="microphone|camera" />
 
         <provider
             android:name="androidx.core.content.FileProvider"

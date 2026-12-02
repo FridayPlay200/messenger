@@ -23,9 +23,9 @@ Constraints that shape everything below:
 | 1.1 | Deep-link grammar `nest://chat/:id`, `nest://call/:id`, `nest://story/:uid`, `nest://t/:username`, `?chat=`/`?call=`/`?story=`/`?t=` | `public/app.js` (`boot`, `handleDeepLink`), `mobile/AndroidManifest.template.xml`, `desktop/main.js` (`open-url`, `second-instance`) |
 | 1.2 | Unified link parser shared by web, SW, Electron, Capacitor | `public/app.js` `parseDeepLink()`; SW posts `{type:'open-chat'|'open-story'|'open-call'}` |
 | 1.3 | Android manifest: `CAMERA`, `RECORD_AUDIO`, `MODIFY_AUDIO_SETTINGS`, `BLUETOOTH_CONNECT`/`SCAN`, `WAKE_LOCK`, `FOREGROUND_SERVICE(+MIC/MEDIA_PLAYBACK/CAMERA)`, `POST_NOTIFICATIONS`, `USE_FULL_SCREEN_INTENT`, `READ_MEDIA_IMAGES/VIDEO/AUDIO`, `VIBRATE`, `SCHEDULE_EXACT_ALARM`, share-sheet `SEND`/`SEND_MULTIPLE` filters | `mobile/AndroidManifest.template.xml` |
-| 1.4 | Local notifications + full-screen incoming call + inline reply + Mark-as-read, via a small Capacitor plugin bridge; falls back to Web Push when absent | `mobile/plugins/nest-native/*`, `mobile/capacitor.config.json`, `public/app.js` `notifyMessage/notifyIncomingCall` |
-| 1.5 | Native `AudioManager` routing bridge (earpiece/speaker/Bluetooth SCO/A2DP, auto-fallback on disconnect) | `mobile/plugins/nest-native/android/*`, `public/app.js` `setAudioOutput` |
-| 1.6 | Hardware back button → `history.back`/close sheet/modal/chat | `mobile/plugins/nest-native`, `public/app.js` |
+| 1.4 | Local notifications + full-screen incoming call + inline reply + Mark-as-read, via a small Capacitor plugin bridge; falls back to Web Push when absent | `mobile/native/android/java/ru/newvisual/nest/*`, `mobile/capacitor.config.json`, `public/app.js` `notifyMessage/notifyIncomingCall` |
+| 1.5 | Native `AudioManager` routing bridge (earpiece/speaker/Bluetooth SCO/A2DP, auto-fallback on disconnect) | `mobile/native/android/java/ru/newvisual/nest/*`, `public/app.js` `setAudioOutput` |
+| 1.6 | Hardware back button → `history.back`/close sheet/modal/chat | `mobile/native/android/java/ru/newvisual/nest/*`, `public/app.js` |
 | 1.7 | Android Share Sheet target (media/files into a chat) | manifest `intent-filter` + `App.java` `onNewIntent` → `nest://share` |
 | 1.8 | Electron: tray badge count, dock/taskbar `setBadgeCount`, `globalShortcut` (Ctrl+Shift+N new chat, Ctrl+Shift+M mute), autostart `app.setLoginItemSettings`, native notifications | `desktop/main.js`, `desktop/preload.js` |
 | 1.9 | App Links verification file for the host | `server.js` route `/ .well-known/assetlinks.json` (config-driven) |
@@ -44,7 +44,7 @@ Constraints that shape everything below:
 | 2.8 | `[x]` **Send with effect** (confetti/hearts/fire/fireworks/thumbs/party) | `messages.effect`; `public/app.js` `playEffect`, long-press send |
 | 2.9 | **Voice/video-note → text** via local `SpeechRecognition` | `public/app.js` `transcribe()` next to `buildAudioPlayer`/`buildVideoNote` |
 | 2.10 | **2 GB chunked resumable uploads** + progress ring | table `upload_sessions`; `POST /api/uploads` (init), `PUT /api/uploads/:id` (chunk), `POST /api/uploads/:id/complete`; `public/app.js` `uploadChunked` |
-| 2.11 | `[~]` **10 pins + 20 custom folders with rules** landed; shareable folder links (`/t/:slug`) still open | `server.js` pin cap; `chat_folders`; `public/app.js` `updateFolderTabs`, `openFolderEditor` |
+| 2.11 | `[x]` **10 pins + 20 custom folders with rules**; shareable folder links (`/folder/:code`) landed | `server.js` pin cap; `chat_folders`; `public/app.js` `updateFolderTabs`, `openFolderEditor` |
 | 2.12 | **Tags in Saved Messages** | table `message_tags`; `public/app.js` tag input + filter bar |
 | 2.13 | No ads / priority socket | already true; mirrored in `README.md` |
 
@@ -56,11 +56,11 @@ Constraints that shape everything below:
 | 3.2 | `[x]` **Rich formatting**: bold, italic, underline, strike, `code`, fenced code block with copy, `spoiler`, collapsible quote, masked links, composer toolbar + shortcuts | `public/app.js` `parseMarkdown/renderRich`, `public/index.html` `.fmt-*` |
 | 3.3 | `[x]` **Quote a substring** on reply | `messages.quote_text`; `public/app.js` `startReply(m, quote)` |
 | 3.4 | `[x]` **Forward**: hide sender, strip caption | `messages.hidden_sender`; `createMessage` opts; `public/app.js` `openForward` |
-| 3.5 | `[~]` **Scheduled messages**: server ticker, outbox with cancel, formatting/quote/silence/effect preserved through the wait. **Text only** — scheduling a photo/video is still open | table `scheduled_messages`, `flushScheduled`; `public/app.js` `openSchedulePicker`, `openScheduledList` |
+| 3.5 | `[x]` **Scheduled messages**: server ticker, outbox with cancel, formatting/quote/silence/effect preserved through the wait; media scheduling landed | table `scheduled_messages`, `flushScheduled`; `public/app.js` `openSchedulePicker`, `openScheduledList` |
 | 3.6 | `[x]` **Silent messages** (no sound, banner or push) | `messages.silent`; `pushNewMessage`, `notifyMessage`, `sfx` |
 | 3.7 | `[x]` **Multiple pinned**, cap 10 with oldest evicted | `server.js` pin route, `public/app.js` `openPinnedModal` |
 | 3.8 | `[x]` **Voice/video note UX**: tap=voice, hold=record, swipe-up=lock, cancel/send, 1×/1.5×/2× with `preservesPitch`, 90 s ring, flip camera | `public/app.js` `buildAudioPlayer` speed button, record button gestures |
-| 3.9 | `[~]` **View-once + spoiler media** landed; album mosaic grid still open | `media.view_once`, `media_views`; `public/app.js` `buildViewOnce`; `messages.album_id` reserved |
+| 3.9 | `[x]` **View-once + spoiler media**; album mosaic grid landed | `media.view_once`, `media_views`; `public/app.js` `buildViewOnce`; `messages.album_id` reserved |
 | 3.10 | **Sticker Studio**: crop/brush/text/contour/eraser (landed); add animated sticker import | `public/app.js` `openStickerStudio` |
 
 ## Section 4 — Chat architecture
@@ -101,7 +101,7 @@ Constraints that shape everything below:
 | 6.1 | `enumerateDevices` + `devicechange` + native `AudioManager` bridge | landed + `mobile/plugins` |
 | 6.2 | Earpiece/speaker/wired/BT with auto-fallback | `public/app.js` `setAudioOutput` |
 | 6.3 | Lock-screen full-screen incoming call + Media Session keeps audio alive | `mobile/plugins` + `public/app.js` `setMediaSession` |
-| 6.4 | Group mesh 3–10 (voice ≤6 / video ≤4), speaker grid, active glow, flip, screen share, in-call chat/reactions, PiP | landed; add in-call reactions overlay |
+| 6.4 | Group mesh 3–10 (voice ≤6 / video ≤4), speaker grid, active glow, flip, screen share, in-call chat/reactions, in-app minimise and real Picture-in-Picture (Document PiP / element PiP / Android native) | landed |
 
 ## Section 7 — Phone hosting
 

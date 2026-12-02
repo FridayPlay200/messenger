@@ -25,6 +25,9 @@ function on(channel) {
 contextBridge.exposeInMainWorld('nestDesktop', {
   isDesktop: true,
   platform: process.platform,
+  /* Read before the page's scripts run. native-boot.js uses it to point /api, /media and
+     /socket.io at the phone server while the UI itself is served from app://nest. */
+  serverUrl: ipcRenderer.sendSync('nest:server:url'),
   version: () => ipcRenderer.invoke('nest:version'),
   getServer: () => ipcRenderer.invoke('nest:server:get'),
   setServer: (url) => ipcRenderer.invoke('nest:server:set', url),

@@ -72,10 +72,41 @@ const FAKE_MEDIA = `(() => {
   ]);
 })();`;
 
+/* Playwright's Firefox has neither the Document Picture-in-Picture API nor element PiP, so
+   both are stubbed. The stub is deliberately a real second document: the product builds its
+   window with `createElement`, styles and media elements, and a plain object would hide a
+   mistake in any of those. `__pipWindows` keeps the windows so the test can inspect them. */
+const PIP_STUB = `(() => {
+  window.__pipWindows = [];
+  Object.defineProperty(window, 'documentPictureInPicture', {
+    configurable: true,
+    value: {
+      requestWindow: async () => {
+        const doc = document.implementation.createHTMLDocument('Nest call');
+        const listeners = {};
+        const win = {
+          document: doc,
+          closed: false,
+          close() {
+            if (this.closed) return;
+            this.closed = true;
+            (listeners.pagehide || []).forEach((fn) => { try { fn(); } catch (e) {} });
+          },
+          focus() {},
+          addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+        };
+        window.__pipWindows.push(win);
+        return win;
+      },
+    },
+  });
+})();`;
+
 async function openAs(account, name) {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 } });
   const page = await ctx.newPage();
   await page.addInitScript(FAKE_MEDIA);
+  await page.addInitScript(PIP_STUB);
   const errors = [];
   page.on('pageerror', (e) => errors.push(name + ': ' + e.message));
   await page.goto(R + '/', { waitUntil: 'domcontentloaded' });
@@ -192,6 +223,119 @@ ok('1:1 audio flows both ways', oneA2.remoteAudio && oneB2.remoteAudio,
   JSON.stringify({ a: oneA2.remoteAudio, b: oneB2.remoteAudio }));
 ok('1:1 shows the timer', /^\d+:\d\d$/.test(oneA2.status), oneA2.status);
 ok('no peer audio elements in 1:1', oneA2.peerAudio === 0, 'peerAudio=' + oneA2.peerAudio);
+
+console.log('\n== a real Picture-in-Picture window ==');
+/* The call is still up from the 1:1 block above. Document PiP is stubbed with a real second
+   document, so this exercises the window the product builds: name, timer, avatar for a voice
+   call, mute, and hang-up. */
+const pipOffered = await a.page.evaluate(() => {
+  const b = Array.from(document.querySelectorAll('#callControls .call-ctl'))
+    .find((x) => /Picture-in-Picture/.test(x.textContent));
+  if (!b) return false;
+  b.click();
+  return true;
+});
+ok('the call screen offers Picture-in-Picture', pipOffered);
+await a.page.waitForTimeout(800);
+const pipState = await a.page.evaluate(() => {
+  const wins = window.__pipWindows || [];
+  const w = wins[0];
+  if (!w) return { count: 0 };
+  const q = (sel) => w.document.querySelector(sel);
+  const video = q('video');
+  return {
+    count: wins.length,
+    name: q('.name') ? q('.name').textContent : null,
+    status: q('.status') ? q('.status').textContent : null,
+    avatar: q('.avatar') ? q('.avatar').textContent : null,
+    videoHidden: video ? video.hidden : null,
+    muteOn: q('.ctl') ? q('.ctl').classList.contains('on') : null,
+    mainVisible: !document.getElementById('call').hidden,
+  };
+});
+ok('a Picture-in-Picture window is created', pipState.count === 1, JSON.stringify(pipState));
+ok('the window names the person', pipState.name === 'Bob', JSON.stringify(pipState));
+ok('the window shows the call timer', /^\d+:\d\d$/.test(pipState.status || ''), pipState.status);
+ok('a voice call shows the avatar, not an empty video',
+  pipState.avatar === 'B' && pipState.videoHidden === true, JSON.stringify(pipState));
+ok('the main call screen is untouched', pipState.mainVisible);
+
+await a.page.evaluate(() => { window.__pipWindows[0].document.querySelector('.ctl').click(); });
+await a.page.waitForTimeout(400);
+const pipMuted = await a.page.evaluate(() => ({
+  pipOn: window.__pipWindows[0].document.querySelector('.ctl').classList.contains('on'),
+  labels: Array.from(document.querySelectorAll('#callControls .call-ctl')).map((x) => x.textContent.trim()),
+}));
+ok('muting in the small window reaches the call',
+  pipMuted.pipOn && pipMuted.labels.includes('Unmute'), JSON.stringify(pipMuted));
+
+/* The status is repainted on a one-second interval, so a fixed 1.1 s wait can sample the
+   same second twice. Poll until the value moves instead of racing the tick. */
+const pipTick1 = await a.page.evaluate(() => window.__pipWindows[0].document.querySelector('.status').textContent);
+let pipTick2 = pipTick1;
+const pipDeadline = Date.now() + 4000;
+while (pipTick2 === pipTick1 && Date.now() < pipDeadline) {
+  await a.page.waitForTimeout(200);
+  pipTick2 = await a.page.evaluate(() => window.__pipWindows[0].document.querySelector('.status').textContent);
+}
+ok('the small window timer advances', pipTick1 !== pipTick2, pipTick1 + ' -> ' + pipTick2);
+
+await a.page.evaluate(() => { window.__pipWindows[0].document.querySelector('.ctl.end').click(); });
+await a.page.waitForTimeout(1500);
+const pipEnded = await a.page.evaluate(() => ({
+  closed: window.__pipWindows[0].closed,
+  callVisible: !document.getElementById('call').hidden,
+}));
+ok('hanging up from the small window ends the call', pipEnded.closed && !pipEnded.callVisible,
+  JSON.stringify(pipEnded));
+const bAfterPip = await snap(b.page);
+ok('the other side is told the call ended', !bAfterPip.callVisible);
+
+console.log('\n== video call: the element PiP fallback ==');
+await openChat(a.page, dm.id);
+await a.page.evaluate(() => document.getElementById('videoCallBtn').click());
+await a.page.waitForTimeout(1300);
+await b.page.evaluate(() => document.getElementById('callAccept').click());
+await b.page.waitForTimeout(3000);
+const fallbackReady = await a.page.evaluate(() => {
+  /* Remove the Document PiP stub and expose the standard element API instead. */
+  delete window.documentPictureInPicture;
+  try {
+    Object.defineProperty(document, 'pictureInPictureEnabled', { configurable: true, value: true });
+  } catch (e) { /* already readable */ }
+  window.__elementPip = null;
+  HTMLVideoElement.prototype.requestPictureInPicture = function requestPictureInPicture() {
+    window.__elementPip = this;
+    return Promise.resolve();
+  };
+  return { documentPip: !!window.documentPictureInPicture, enabled: document.pictureInPictureEnabled };
+});
+ok('the fallback is the only PiP path left', !fallbackReady.documentPip && fallbackReady.enabled,
+  JSON.stringify(fallbackReady));
+const fallbackClicked = await a.page.evaluate(() => {
+  const b = Array.from(document.querySelectorAll('#callControls .call-ctl'))
+    .find((x) => /Picture-in-Picture/.test(x.textContent));
+  if (!b) return false;
+  b.click();
+  return true;
+});
+await a.page.waitForTimeout(600);
+const elementPip = await a.page.evaluate(() => {
+  const video = document.getElementById('remoteVideo');
+  return {
+    used: !!window.__elementPip,
+    isRemoteVideo: window.__elementPip === video,
+    hasVideo: !!(window.__elementPip && window.__elementPip.srcObject &&
+      window.__elementPip.srcObject.getVideoTracks().length),
+  };
+});
+ok('a video call floats its remote video through element PiP',
+  fallbackClicked && elementPip.used && elementPip.isRemoteVideo && elementPip.hasVideo,
+  JSON.stringify(elementPip));
+await press(a.page, /End|Leave/);
+await a.page.waitForTimeout(1200);
+const afterFallback = await snap(a.page);
+ok('the video call ends normally afterwards', !afterFallback.callVisible, afterFallback.status);
 
 console.log('\n== errors ==');
 const allErr = a.errors.concat(b.errors, c.errors);

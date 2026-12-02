@@ -1024,7 +1024,17 @@ function parseCookies(header) {
 function tokenFromRequest(req) {
   const header = req.headers.authorization || '';
   if (header.startsWith('Bearer ')) return header.slice(7);
-  return parseCookies(req.headers.cookie)[COOKIE_NAME] || '';
+  const cookie = parseCookies(req.headers.cookie)[COOKIE_NAME];
+  if (cookie) return cookie;
+  /* A native bundle serves the UI from app://nest (desktop) or https://localhost (Android),
+     so an <img>/<video> pointed at /media cannot send an Authorization header and does not
+     share the server's cookie jar. Those elements append the session token to the media URL
+     instead; the scope is limited to /media so no other endpoint accepts it. */
+  if (typeof req.path === 'string' && req.path.indexOf('/media/') === 0 &&
+      req.query && typeof req.query.token === 'string') {
+    return req.query.token;
+  }
+  return '';
 }
 
 function setSessionCookie(req, res, token, remember) {
@@ -2173,20 +2183,34 @@ function requestOrigin(req) {
   return proto + '://' + host;
 }
 
+/* The native shells serve the UI from a local origin, so their requests carry `app://nest`
+   (Electron) or `https://localhost` (Capacitor). Those origins are part of the app, not a
+   third-party site, and must keep working when ALLOWED_ORIGINS is used to lock the server
+   down to one public hostname. */
+function isNativeOrigin(origin) {
+  return origin === 'app://nest' ||
+    origin === 'https://localhost' ||
+    origin === 'capacitor://localhost' ||
+    origin === 'http://localhost';
+}
+
 function originAllowed(req) {
   if (!EXTRA_ORIGINS.length) return true;
   const origin = requestOrigin(req);
   const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  const browserOrigin = String(req.headers.origin || '');
   return (
     EXTRA_ORIGINS.includes(origin) ||
     EXTRA_ORIGINS.includes(host) ||
+    EXTRA_ORIGINS.includes(browserOrigin) ||
+    isNativeOrigin(browserOrigin) ||
     EXTRA_ORIGINS.includes('*')
   );
 }
 
 app.use((req, res, next) => {
   const origin = req.headers.origin;
-  if (origin && (originAllowed(req) || EXTRA_ORIGINS.includes('*'))) {
+  if (origin && (originAllowed(req) || isNativeOrigin(origin) || EXTRA_ORIGINS.includes('*'))) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Access-Control-Allow-Credentials', 'true');
     res.setHeader('Vary', 'Origin');
@@ -2237,9 +2261,13 @@ app.get('/healthz', (_req, res) => {
    poll from every open tab costs two `stat` calls and no re-read of a half-megabyte bundle. */
 function shellBuildHash() {
   try {
-    const app = hashFor(path.join(PUBLIC_DIR, 'app.js'));
-    const shell = hashFor(path.join(PUBLIC_DIR, 'index.html'));
-    return crypto.createHash('sha256').update(app + ':' + shell).digest('hex').slice(0, 12);
+    /* Every file the shell loads before the first paint, not just app.js and index.html.
+       A change to native-boot.js or local-db.js used to leave `/api/version` reporting the
+       old build, so open tabs never showed "new version" even though the page they would
+       get on reload was different. */
+    const parts = ['app.js', 'index.html', 'native-boot.js', 'local-db.js', 'qrcode.js', 'sw.js']
+      .map((name) => hashFor(path.join(PUBLIC_DIR, name)));
+    return crypto.createHash('sha256').update(parts.join(':')).digest('hex').slice(0, 12);
   } catch (err) {
     /* First run before public/ exists, or a half-written deploy: report no build rather than a
        value that changes on every request. */
@@ -5553,7 +5581,8 @@ const io = new Server(server, {
     const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
     const allowed = EXTRA_ORIGINS.includes('*') ||
       EXTRA_ORIGINS.includes(origin) ||
-      EXTRA_ORIGINS.includes(host);
+      EXTRA_ORIGINS.includes(host) ||
+      isNativeOrigin(origin);
     callback(null, allowed);
   },
 });
@@ -6088,10 +6117,9 @@ function shellWithHashes(filePath, stat) {
   /* The key includes app.js, not just the shell: the `?v=` on /app.js must always equal what
      /api/version reports, or every open tab insists a new version is waiting. `filePath` is the
      shell itself, so a change to either file invalidates the rendered copy. */
-  const appPath = path.join(PUBLIC_DIR, 'app.js');
-  let appStat = { mtimeMs: 0, size: 0 };
-  try { appStat = fs.statSync(appPath); } catch (err) { /* first run */ }
-  const key = filePath + ':' + stat.mtimeMs + ':' + stat.size + ':' + appStat.mtimeMs + ':' + appStat.size;
+  /* The key is the build id itself, so any file in shellBuildHash() invalidates the rendered
+     copy and the `?v=` on /app.js can never disagree with /api/version. */
+  const key = filePath + ':' + stat.mtimeMs + ':' + stat.size + ':' + shellBuildHash();
   const hit = shellCache.get(key);
   if (hit) return hit;
   let html = fs.readFileSync(filePath, 'utf8');

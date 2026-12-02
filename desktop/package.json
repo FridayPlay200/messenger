@@ -1,6 +1,6 @@
 {
   "name": "nest-desktop",
-  "version": "4.2.0",
+  "version": "4.4.0",
   "private": true,
   "description": "Electron wrapper for Nest: tray icon, OS permission handling for mic/camera, and native builds for Windows and Linux.",
   "homepage": "https://newvisual.ru",
@@ -10,9 +10,14 @@
   },
   "main": "main.js",
   "scripts": {
+    "sync:www": "node scripts/sync-www.js",
+    "prestart": "npm run sync:www",
     "start": "electron .",
+    "predist": "npm run sync:www",
     "dist": "electron-builder",
+    "predist:win": "npm run sync:www",
     "dist:win": "electron-builder --win",
+    "predist:linux": "npm run sync:www",
     "dist:linux": "electron-builder --linux"
   },
   "build": {
@@ -23,7 +28,8 @@
       "main.js",
       "preload.js",
       "setup.html",
-      "*.png"
+      "*.png",
+      "www/**/*"
     ],
     "win": {
       "target": [
@@ -43,10 +49,14 @@
       "icon": "build/icon.ico"
     },
     "nsis": {
+      "artifactName": "Nest-${version}-win-${arch}-setup.${ext}",
       "oneClick": false,
       "perMachine": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true
+    },
+    "portable": {
+      "artifactName": "Nest-${version}-win-${arch}-portable.${ext}"
     },
     "linux": {
       "target": [

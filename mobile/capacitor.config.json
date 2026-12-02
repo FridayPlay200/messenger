@@ -1,7 +1,7 @@
 {
   "appId": "ru.newvisual.nest",
   "appName": "Nest",
-  "overrideUserAgent": "Nest/4.2.0 (Android; +https://merry-squid-2022.a.tuna.free)",
+  "overrideUserAgent": "Nest/4.4.0 (Android)",
   "webDir": "www",
   "android": {
     "allowMixedContent": true,
@@ -9,14 +9,9 @@
     "webContentsDebuggingEnabled": false
   },
   "server": {
-    "url": "https://merry-squid-2022.a.tuna.free",
     "cleartext": true,
     "androidScheme": "https",
-    "errorPath": "index.html?error=1",
-    "allowNavigation": [
-      "merry-squid-2022.a.tuna.free",
-      "*.tuna.free"
-    ]
+    "errorPath": "index.html"
   },
   "plugins": {
     "PushNotifications": {

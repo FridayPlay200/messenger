@@ -32,7 +32,8 @@ mkdir -p "$OUT"
 # A release folder that mixes generations is how an old build gets uploaded by accident.
 # Every artifact this script owns is removed first; the landing page, the screenshots and
 # anything else a human put there are left alone.
-rm -f "$OUT"/Nest-*-android.apk "$OUT"/Nest-*-linux-*.AppImage "$OUT"/Nest-*-linux-*.deb
+rm -f "$OUT"/Nest-*-android.apk "$OUT"/Nest-*-linux-*.AppImage "$OUT"/Nest-*-linux-*.deb \
+  "$OUT"/Nest-*-win-*.exe
 
 copy() { # copy <source> <dest-name>
   if [ ! -f "$1" ]; then
@@ -49,6 +50,10 @@ copy "desktop/dist/Nest-$DESKTOP_VERSION-linux-x86_64.AppImage" \
   "Nest-$DESKTOP_VERSION-linux-x86_64.AppImage" || true
 copy "desktop/dist/Nest-$DESKTOP_VERSION-linux-amd64.deb" \
   "Nest-$DESKTOP_VERSION-linux-amd64.deb" || true
+copy "desktop/dist/Nest-$DESKTOP_VERSION-win-x64-setup.exe" \
+  "Nest-$DESKTOP_VERSION-win-x64-setup.exe" || true
+copy "desktop/dist/Nest-$DESKTOP_VERSION-win-x64-portable.exe" \
+  "Nest-$DESKTOP_VERSION-win-x64-portable.exe" || true
 
 echo
 cd "$OUT"

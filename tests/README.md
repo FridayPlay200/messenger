@@ -29,8 +29,13 @@ node groupcall.mjs    # button visible in a group, mesh forms, screen share reac
 node clearall.mjs     # both clear scopes, admin rule, the other window updates live
 node update.mjs       # /api/version and the "new version" bar
 node polish.mjs       # Telegram-like row and bubble geometry, jump-to-latest pill
+node layout.mjs       # image/video boxes, previews, stickers, call-over-story z-order
 node messaging.mjs    # v6: rich text, quotes, forwards, silent, effects, view-once,
                       # scheduled sends, cloud drafts, folders, pin and reaction caps
+node profiles.mjs     # profile sheet/editor, gallery, tabs, long names and bios
+node upload.mjs       # a dropped 4 MB slice resumes and the file still arrives whole
+node shells.mjs       # node --check on every entry point + javac for the native bridge
+node premium.mjs      # stories, custom emoji, tags, invites, topics, privacy, 2FA, storage
 ```
 
 Or all of them, with a fresh server per script:

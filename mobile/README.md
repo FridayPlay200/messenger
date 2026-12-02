@@ -1,29 +1,31 @@
 # Nest on Android (Capacitor)
 
-The APK is a thin shell: it loads `https://merry-squid-2022.a.tuna.free` in a WebView, so a
-deploy updates every installed copy without shipping a new binary. Only a change to the
-manifest, the icon or the permissions needs a rebuild.
+The APK bundles the UI (`mobile/www`, copied from `public/` by `scripts/sync-www.js`). It opens
+instantly, paints cached chats without a network, and only sends `/api`, `/media` and
+`/socket.io` to the server. A web-only deploy reaches an installed APK on the next rebuild;
+an API change needs no rebuild at all.
 
 ## The server address
 
-`server.url` in `capacitor.config.json` is the address the app opens; the deep-link host in
-`AndroidManifest.template.xml` matches it. **Nothing is asked on first launch** — the WebView
-opens that address directly (see `overrideUserAgent` below, which is what keeps Tuna's
-warning page out of the way). If the address ever stops answering,
-Capacitor shows `server.errorPath`, which is `mobile/www/index.html`: a small page that asks
-for the server address (pre-filled with the same URL), remembers it in `localStorage`, and
-opens it on the next launch. So a changed tunnel host costs one field edit on the phone, not a
-rebuild — no new APK. `?reset=1` forgets it.
+There is no `server.url` in `capacitor.config.json` any more. On first launch the login card
+has a gear (**Server connection**) where the tunnel address is entered; an optional home Wi-Fi
+address is raced against it on every start and the faster one wins. The values live in
+`localStorage` and are read by `public/native-boot.js` before the first request. To move to a
+new tunnel, edit the field on the phone — no new APK.
 
-`overrideUserAgent` matters: Tuna answers a browser-looking request with its «Требуется
+`overrideUserAgent` still matters: Tuna answers a browser-looking request with its «Требуется
 подтверждение» page, whose button stays disabled for five seconds while it loads a stylesheet
 from `fonts.cdnfonts.com` — that can hang, and the app then never starts. Tuna skips that page
-for a non-browser User-Agent, so the WebView reports one. It only ever opens the configured
-server, so identifying itself is honest.
+for a non-browser User-Agent, so the WebView reports one. It only ever talks to the server the
+user configured, so identifying itself is honest.
 
-Capacitor 6 cannot attach custom request headers to `server.url`, so the header route is only
-used by the desktop shell and by the service worker (which is what covers the plain browser).
-The UA is what covers the APK.
+## Native pieces
+
+* `NestNativePlugin.java` — notification channels, inline reply, full-screen incoming calls,
+  audio routing, share-sheet intake, PiP.
+* `CallForegroundService.java` — keeps a connected call's microphone (and camera) alive when the
+  app is in the background. Declared with `foregroundServiceType="microphone|camera"`.
+* `MainActivity.java` — deep links (`nest://` and `familytg://`), hardware back, PiP.
 
 ## One-time setup on a computer (not on the phone)
 

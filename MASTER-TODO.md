@@ -22,9 +22,9 @@ This plan closes the rest of the Telegram + Premium surface.
 | 1.1 | Deep-link grammar `nest://chat/:id[/:msg]`, `call/:id`, `story/[:uid]`, `t/:username`, `@username`, `join/:code`, `folder/:code`, `share`; `?chat=`/`?call=`/`?story=`/`?t=`/`?join=`/`?folder=` | `public/app.js` `parseDeepLink`/`handleDeepLink`, `mobile/AndroidManifest.template.xml`, `desktop/main.js` | [x] |
 | 1.2 | One parser shared by web, SW, Electron, Capacitor | `public/app.js`, `public/sw.js` | [x] |
 | 1.3 | Android permissions: `BLUETOOTH_CONNECT`/`SCAN`, `FOREGROUND_SERVICE_CAMERA`, `USE_FULL_SCREEN_INTENT`, `READ_MEDIA_*`, `SCHEDULE_EXACT_ALARM`, share-sheet `SEND`/`SEND_MULTIPLE` | `mobile/AndroidManifest.template.xml` | [x] |
-| 1.4 | Local notifications + full-screen incoming call + inline reply + mark-as-read via a Capacitor bridge; Web Push fallback | `mobile/plugins/nest-native/*`, `public/app.js` | [x] |
-| 1.5 | Native `AudioManager` routing (earpiece/speaker/BT SCO/A2DP, fallback) | `mobile/plugins/nest-native/android/*`, `public/app.js` | [x] |
-| 1.6 | Hardware back button → close sheet/modal/chat | `mobile/plugins/nest-native`, `public/app.js` | [x] |
+| 1.4 | Local notifications + full-screen incoming call + inline reply + mark-as-read via a Capacitor bridge; Web Push fallback | `mobile/native/android/java/ru/newvisual/nest/*`, `public/app.js` | [x] |
+| 1.5 | Native `AudioManager` routing (earpiece/speaker/BT SCO/A2DP, fallback) | `mobile/native/android/java/ru/newvisual/nest/*`, `public/app.js` | [x] |
+| 1.6 | Hardware back button → close sheet/modal/chat | `mobile/native/android/java/ru/newvisual/nest/*`, `public/app.js` | [x] |
 | 1.7 | Share-sheet target → `nest://share` → file picker into a chat | manifest + `public/app.js` | [x] |
 | 1.8 | Electron tray badge, dock/taskbar count, global shortcuts, autostart, native notifications | `desktop/main.js`, `desktop/preload.js` | [x] |
 | 1.9 | App Links verification `/ .well-known/assetlinks.json` | `server.js` | [x] |
@@ -101,7 +101,7 @@ This plan closes the rest of the Telegram + Premium surface.
 | 6.2 | Earpiece/speaker/wired/BT + fallback | landed | [x] |
 | 6.3 | Lock-screen incoming call + Media Session | `public/app.js`, native bridge | [x] |
 | 6.4 | Group mesh, grid, active glow, flip, screen share; **in-call reactions** | `public/app.js` | [x] |
-| 6.4b | **Real Picture-in-Picture** — only the in-page `#pipCall` card exists. The browser PiP API (`requestPictureInPicture`, or a Document PiP window) and Android's native `PictureInPictureParams` are not wired, so leaving the app still drops the call view. | `public/app.js`, `MainActivity.kt` | [ ] |
+| 6.4b | **Real Picture-in-Picture** — a Document PiP window (remote video or avatar, live timer, mute, hang-up), the element PiP fallback for browsers without it, and Android `PictureInPictureParams` with auto-enter on Home. The in-page `#pipCall` card stays as the in-app minimise. | `public/app.js`, `mobile/native/android/java/ru/newvisual/nest/*`, `mobile/AndroidManifest.template.xml`, `tests/call.mjs` | [x] |
 
 ## Section 7 — Phone hosting
 
@@ -134,10 +134,14 @@ Every wave ships with checks in `tests/premium.mjs` and a green `run-all.sh`.
 | K | Chunked `upload_sessions` (2 GB), `folder_links` + `/folder/:code`, local `SpeechRecognition` transcription, `ffmpeg` thumbnails served from `/media/:id?thumb=1`, auto-download rules + tap-to-load placeholder |
 | L | `mobile/AndroidManifest.template.xml`, `mobile/native/android/java/ru/newvisual/nest/*`, `desktop/main.js` + `desktop/preload.js`, `/.well-known/assetlinks.json`, `/.well-known/apple-app-site-association` |
 
-## Not testable from a web suite
+## Native checks
 
-The Java and Electron shells are built outside this sandbox (no Android SDK in the test
-environment), so they are compile-checked with `javac` against the platform `android.jar` and
-the checked-in Capacitor stubs, and `desktop/*.js` is `node --check`ed. Everything they call
-into — the deep-link grammar, the notification payloads, the audio routes, the share-sheet
-hand-off — is exercised through the web app in `tests/premium.mjs`.
+`tests/shells.mjs` parses `server.js`, `public/app.js`, `public/sw.js` and both `desktop/*.js`
+files with `node --check`, then compiles the three Java sources with `javac` against the
+platform `android.jar` and the Capacitor stubs in `tests/java-stubs/`. It finds the SDK through
+`ANDROID_HOME`, `ANDROID_SDK_ROOT`, `mobile/android/local.properties`, or the SDK bundled with
+Unity; without one it prints a skip rather than a false pass. The manifest check asserts that
+the activity opts into Picture-in-Picture and is resizable. The Gradle build in `mobile/` is
+still the final word on the APK. Everything the shells call into — the deep-link grammar, the
+notification payloads, the audio routes, the share-sheet hand-off and the PiP mode change — is
+exercised through the web app in `tests/premium.mjs` and `tests/call.mjs`.

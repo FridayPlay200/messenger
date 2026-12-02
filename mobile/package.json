@@ -1,11 +1,13 @@
 {
   "name": "nest-mobile",
-  "version": "4.2.0",
+  "version": "4.4.0",
   "private": true,
-  "description": "Capacitor shell that wraps Nest for Android. The web app itself is loaded from your server, so a deploy updates every installed APK without a rebuild.",
+  "description": "Capacitor shell that bundles the Nest UI in the APK. Only the API, media and socket are fetched from the server chosen in Server connection.",
   "scripts": {
-    "add:android": "npx cap add android && ./apply-native.sh",
+    "sync:www": "node scripts/sync-www.js",
+    "add:android": "npm run sync:www && npx cap add android && ./apply-native.sh",
     "native": "./apply-native.sh",
+    "presync": "npm run sync:www",
     "sync": "./apply-native.sh && npx cap sync android",
     "open": "npx cap open android",
     "icons": "python3 ../tools/make_icons.py && ./apply-native.sh",

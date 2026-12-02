@@ -177,7 +177,7 @@
 
   /* ---------------- auth ---------------- */
   .auth {
-    position: fixed; inset: 0; z-index: 60;
+    position: fixed; inset: 0; z-index: var(--z-auth);
     display: grid; place-items: center; padding: 20px;
     background:
       radial-gradient(700px 420px at 20% 0%, rgba(97, 168, 232, .16), transparent 65%),
@@ -348,7 +348,7 @@
   /* Telegram's list rhythm: a 54 px avatar with a 15 px name over a 14 px preview, and a
      row tall enough that the two lines sit together instead of drifting apart. */
   .ci-av { position: relative; flex: none; }
-  .chat-item .avatar { width: 54px; height: 54px; font-size: 18px; }
+  .chat-item .avatar { width: 52px; height: 52px; font-size: 17px; flex: 0 0 auto; }
   .ci-av .online-dot {
     position: absolute; right: 1px; bottom: 1px;
     width: 12px; height: 12px; border: 2.5px solid var(--bg);
@@ -532,7 +532,7 @@
 
   /* Floating mini-call card while browsing chats. */
   .pip-call {
-    position: fixed; right: 14px; bottom: 88px; z-index: 45;
+    position: fixed; right: 14px; bottom: 88px; z-index: var(--z-conn);
     display: flex; align-items: center; gap: 10px;
     padding: 8px 10px; width: 224px;
     border-radius: 16px; border: 1px solid rgba(97,169,232,.35);
@@ -554,6 +554,19 @@
     width: 32px; height: 32px; flex: none; border: 0; border-radius: 50%;
     display: grid; place-items: center; background: var(--danger); color: #fff;
   }
+
+  /* Android's own Picture-in-Picture scales the whole activity into the system window.
+     The call overlay already covers the app, but its chrome (name, timer, a row of 58 px
+     buttons) becomes unreadable at that size, so only the picture is kept. The page adds
+     `native-pip` when MainActivity reports the mode change. */
+  body.native-pip .call-top,
+  body.native-pip .call-controls,
+  body.native-pip .call-incoming-actions,
+  body.native-pip .call-viz,
+  body.native-pip .tile-name,
+  body.native-pip .tile-mute { display: none !important; }
+  body.native-pip .call-stage { padding: 0; }
+  body.native-pip .call-tile { min-height: 0; border: 0; border-radius: 0; }
 
   /* ---------------- audio output sheet ---------------- */
   .output-sheet { display: flex; flex-direction: column; gap: 2px; }
@@ -636,7 +649,8 @@
   .msg.cont .avatar { visibility: hidden; }
   .bubble {
     position: relative; min-width: 0; max-width: min(76%, 560px);
-    padding: 7px 11px 5px;
+    /* 8/4 px rhythm: 8 top, 14 sides, 6 bottom (the last line's descender needs less). */
+    padding: 8px 14px 6px;
     background: linear-gradient(180deg, #1a2938, var(--in));
     border: 1px solid rgba(255,255,255,.035);
     border-radius: 15px 15px 15px 5px;
@@ -1455,7 +1469,7 @@
 
   /* ---------------- sheets / modals ---------------- */
   .sheet-wrap {
-    position: fixed; inset: 0; z-index: 70;
+    position: fixed; inset: 0; z-index: var(--z-sheet);
     background: rgba(0,0,0,.55); backdrop-filter: blur(2px);
     display: flex; align-items: flex-end; justify-content: center;
     animation: fadeIn .16s ease;
@@ -1508,7 +1522,7 @@
   }
 
   .modal-wrap {
-    position: fixed; inset: 0; z-index: 75;
+    position: fixed; inset: 0; z-index: var(--z-modal);
     background: rgba(0,0,0,.64); backdrop-filter: blur(3px);
     display: grid; place-items: center; padding: 16px;
     animation: fadeIn .16s ease;
@@ -1527,7 +1541,7 @@
   /* Dropdown anchored to the header's ⋮ button. On phones it becomes a bottom sheet so the
      targets stay thumb-sized. */
   .menu-pop {
-    position: fixed; z-index: 80; width: 246px;
+    position: fixed; z-index: var(--z-menu); width: 246px;
     padding: 6px; border-radius: 14px;
     background: linear-gradient(180deg, #1d2d3d, var(--panel));
     border: 1px solid var(--line-2); box-shadow: 0 24px 60px rgba(0,0,0,.55);
@@ -1836,7 +1850,7 @@
   /* ---------------- call ---------------- */
   .call-wrap {
     /* Above the story viewer: a call is the one thing that outranks anything you are watching. */
-    position: fixed; inset: 0; z-index: 9600;
+    position: fixed; inset: 0; z-index: var(--z-call);
     display: flex; flex-direction: column;
     padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
     background:
@@ -1930,7 +1944,7 @@
   .call-big.decline { background: linear-gradient(135deg, #e05a5a, #c54444); box-shadow: 0 10px 28px rgba(224,90,90,.35); }
 
   .lightbox {
-    position: fixed; inset: 0; z-index: 95; background: rgba(0,0,0,.95);
+    position: fixed; inset: 0; z-index: var(--z-lightbox); background: rgba(0,0,0,.95);
     display: grid; place-items: center; padding: 14px; cursor: zoom-out;
     animation: fadeIn .16s ease;
   }
@@ -1939,7 +1953,7 @@
   .toast {
     /* Above the call screen and the story viewer: a message about the action the user just
        took has to be readable even when a full-screen layer owns the screen. */
-    position: fixed; left: 50%; bottom: calc(88px + env(safe-area-inset-bottom)); z-index: 9700;
+    position: fixed; left: 50%; bottom: calc(88px + env(safe-area-inset-bottom)); z-index: var(--z-toast);
     max-width: 86vw; padding: 10px 17px;
     background: rgba(36,53,69,.96); border: 1px solid var(--line-2); border-radius: 22px;
     font-size: 13px; text-align: center; box-shadow: 0 12px 34px rgba(0,0,0,.4);
@@ -1978,7 +1992,15 @@
     .call-ctl .orb { width: 54px; height: 54px; }
     .chat-head { gap: 4px; }
     .chat-head .icon-btn { width: 38px; }
+
+    /* Opening a conversation pushes the list out and the chat in, like a native stack. The
+       animation runs when `display` flips, so the transition is visible without keeping both
+       panes mounted (which would double the number of live video elements). */
+    body.chat-open .main { animation: paneInRight .22s cubic-bezier(.2,.8,.2,1); }
+    body:not(.chat-open) .sidebar { animation: paneInLeft .22s cubic-bezier(.2,.8,.2,1); }
   }
+  @keyframes paneInRight { from { opacity: .5; transform: translateX(22px); } to { opacity: 1; transform: none; } }
+  @keyframes paneInLeft { from { opacity: .5; transform: translateX(-22px); } to { opacity: 1; transform: none; } }
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; }
   }
@@ -2060,7 +2082,7 @@
     /* Below the call screen and the toast: a ringing call must interrupt a story, and a toast
        ("sent", "no connection") must stay readable over it. Before this the viewer sat at 9500
        and an incoming call at 90 was painted *behind* it — the phone rang invisibly. */
-    z-index: 9500;
+    z-index: var(--z-story);
     background: #05080c;
     display: flex;
     flex-direction: column;
@@ -2386,6 +2408,93 @@
   @media (prefers-reduced-motion: reduce) {
     .call-reaction { animation-duration: 1.4s; }
   }
+
+  /* ---------------- strict layering & long-content guards ---------------- */
+  /* One documented scale instead of numbers invented per component. The values already in
+     use above are mapped here: header 20, floating bars 30, drawers 40, modal/dropdown 50,
+     lightbox/call 60, toast 70. New components must pick from this list. */
+  :root {
+    --z-header: 20;
+    --z-float: 30;
+    --z-conn: 45;
+    --z-auth: 60;
+    --z-sheet: 70;
+    --z-modal: 75;
+    --z-menu: 80;
+    --z-lightbox: 95;
+    --z-story: 9500;
+    --z-call: 9600;
+    --z-toast: 9700;
+  }
+
+  /* A single unbroken token (a URL, a base64 blob, a long username) must never widen a row
+     or a bubble and push the timestamp off-screen. `overflow-wrap:anywhere` is the one
+     property that also covers flex/grid children whose automatic minimum is `auto`. */
+  .ci-title, .ci-preview, .ci-text, .chat-title, .chat-sub,
+  .msg-text, .reply-bar span, .file-name, .session-device,
+  .mini-title, .mini-sub, .menu-pop button, .modal p, .modal .muted {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+  /* The chat row is a 68–72 px target: 54 px avatar + 7 px vertical padding on each side.
+     `min-height` makes it uniform even when a preview has no second line. */
+  .chat-item { min-height: 68px; }
+  .chat-item .ci-av, .chat-item .avatar { flex: 0 0 auto; aspect-ratio: 1 / 1; }
+  /* Every icon-only control is at least 44×44 on touch. The visual circle stays 40 px, the
+     hit area grows with an invisible pseudo-element so the header does not get taller. */
+  @media (max-width: 767px) {
+    .icon-btn, .mini-btn, .chat-head .icon-btn { min-width: 44px; min-height: 44px; }
+    .chat-item { padding: 8px 12px; }
+    .messages { padding-left: 12px; padding-right: 12px; }
+  }
+
+  /* Dynamic viewport height: Android's URL bar and the on-screen keyboard change the real
+     height without a resize on some WebViews. app.js writes `--app-height` from
+     visualViewport; the fallback keeps the layout correct when the API is missing. */
+  .app { height: var(--app-height, 100dvh); min-height: 0; }
+  body.keyboard-open .app { height: var(--app-height, 100dvh); }
+
+  /* ---------------- server connection manager ---------------- */
+  .auth-card { position: relative; }
+  .auth-gear {
+    position: absolute; top: 12px; right: 12px;
+    width: 40px; height: 40px; color: var(--muted);
+  }
+  .auth-gear:hover { color: var(--text); }
+  .conn-form { display: flex; flex-direction: column; gap: 12px; }
+  .conn-field { display: flex; flex-direction: column; gap: 6px; }
+  .conn-field span { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+  .conn-field input {
+    width: 100%; padding: 12px 14px; border-radius: 11px;
+    background: rgba(11, 17, 24, .7); border: 1px solid var(--line);
+    color: var(--text); font-size: 15px; outline: none;
+  }
+  .conn-field input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(97, 168, 232, .14); }
+  .conn-status {
+    min-height: 20px; font-size: 12.5px; color: var(--muted);
+    padding: 8px 10px; border-radius: 9px; background: rgba(11, 17, 24, .45);
+  }
+  .conn-status.ok { color: var(--green); }
+  .conn-status.bad { color: #ff9d9d; }
+  .conn-qr {
+    display: grid; place-items: center; gap: 8px;
+    padding: 12px; border-radius: 14px; background: #fff; color: #0b1118;
+    max-width: 260px; margin: 0 auto;
+  }
+  .conn-qr canvas, .conn-qr img { width: 220px; height: 220px; image-rendering: pixelated; }
+  .conn-qr .conn-qr-label { font-size: 11.5px; text-align: center; color: #33475b; overflow-wrap: anywhere; }
+  .conn-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+  .conn-actions .btn { flex: 1 1 auto; min-width: 120px; }
+  .conn-scan {
+    position: relative; width: 100%; aspect-ratio: 4 / 3; border-radius: 14px;
+    overflow: hidden; background: #000; display: none;
+  }
+  .conn-scan.on { display: block; }
+  .conn-scan video { width: 100%; height: 100%; object-fit: cover; }
+  .conn-scan .conn-scan-hint {
+    position: absolute; inset: auto 8px 8px; text-align: center; font-size: 12px;
+    color: #fff; text-shadow: 0 1px 3px #000;
+  }
 </style>
 </head>
 <body>
@@ -2455,10 +2564,19 @@
   <symbol id="i-plus-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></symbol>
   <symbol id="i-expand" viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></symbol>
   <symbol id="i-collapse" viewBox="0 0 24 24"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/></symbol>
+  <symbol id="i-pip" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="16" rx="2.5"/><rect x="12" y="11" width="8" height="6.5" rx="1.2"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.6 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.6h.09A1.65 1.65 0 0 0 10 3.09V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></symbol>
+  <symbol id="i-qr" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM20 14h1M14 20h1M18 18h3v3h-3z"/></symbol>
 </svg>
 
 <div class="auth" id="auth">
   <form class="auth-card" id="authForm">
+    <!-- Server Connection: the native builds bundle this page, so the address of the phone
+         server is no longer implied by the URL. Reachable before the first login and again
+         from Settings → Server connection. -->
+    <button class="icon-btn auth-gear" id="authGear" type="button" title="Server connection" aria-label="Server connection">
+      <svg class="ic"><use href="#i-settings"></use></svg>
+    </button>
     <div class="brand"><span class="dot"></span>Nest</div>
     <p class="auth-sub">Private chats, groups, media and calls for your circle.</p>
     <div class="tabs" id="authTabs">
@@ -2738,6 +2856,16 @@
 <!-- Only the app itself is loaded up front. socket.io is 37 KB gzipped and is needed by
      nobody standing on the login screen, so app.js pulls it in on demand the moment a login
      succeeds. The shell now paints without waiting for it. -->
+<!-- Native runtime: rewrites only server paths (/api, /media, /socket.io) to the configured
+     phone server when the UI is bundled locally. On the web build it is a no-op. It must run
+     before app.js and without `defer`, so the very first fetch already has the right base. -->
+<script src="/native-boot.js"></script>
+<!-- Local-first IndexedDB (chat cache, drafts, outbox). Loaded before app.js so the first
+     paint can read cached rows without waiting for a module import. -->
+<script src="/local-db.js"></script>
+<!-- Offline QR generator (MIT, Kazuhiko Arase). Used by Server Connection to show the host's
+     LAN + tunnel addresses as a code a family member can scan without any network call. -->
+<script src="/qrcode.js"></script>
 <script src="/app.js" defer></script>
 </body>
 </html>

@@ -73,11 +73,15 @@ Two real defects were found while making screen share actually arrive:
 
 ## Still open
 
-- [ ] The mobile upload abort at exactly 16 000 bytes is client/network side and unresolved.
-- [ ] A plain browser needs one «Посетить» tap on the first visit (the tunnel does not send
-      an SW header); packaged builds are unaffected.
-- [ ] `PLAN.md` Phase 5 still ticks screen share as if it had been implemented last round.
-      It is implemented now, but the note should say when.
+- [x] The mobile upload abort at exactly 16 000 bytes: the chunked uploader now catches a
+      rejected `fetch` (a dropped tunnel request has no HTTP status at all), re-reads the
+      server cursor and retries with exponential backoff. `tests/upload.mjs` aborts the first
+      PUT and asserts the same file still arrives complete.
+- [x] The one «Посетить» tap is Tuna's own interstitial for a free tunnel, not the app: the
+      tunnel answers the first navigation with a landing page before it forwards to Nest. It
+      cannot be removed from this codebase; the README explains it. Packaged builds are
+      unaffected.
+- [x] `PLAN.md` Phase 5 now says screen share was implemented in round 5.
 
 ## Version numbers
 

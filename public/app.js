@@ -664,8 +664,8 @@
      answers. This is the main fix for the slow desktop first paint. */
   const CACHE_KEY = 'nest_cache_v1';
   function saveCache() {
+    const chats = Array.from(S.chats.values()).slice(0, 60);
     try {
-      const chats = Array.from(S.chats.values()).slice(0, 60);
       const messages = {};
       for (const [id, list] of S.messages) messages[id] = list.slice(-40);
       localStorage.setItem(CACHE_KEY, JSON.stringify({
@@ -675,7 +675,79 @@
         messages,
       }));
     } catch (e) { /* quota or private mode */ }
+    /* The same snapshot goes to IndexedDB, where it is not limited to 5 MB and does not
+       block the main thread while a large chat is being serialised. localStorage stays for
+       the synchronous first paint; IndexedDB is the durable copy. */
+    if (window.NestDB) {
+      window.NestDB.putAll('chats', chats).catch(() => {});
+      if (S.me) window.NestDB.put('users', S.me).catch(() => {});
+      for (const [id, list] of S.messages) {
+        window.NestDB.replaceMessages(id, list.slice(-80)).catch(() => {});
+      }
+    }
   }
+
+  /* A message is written to the outbox before the first attempt. If the app is killed, the
+     phone sleeps or the tunnel drops, the row survives and is replayed on the next connect.
+     The server deduplicates on clientId, so a replay of a message that did arrive is a no-op. */
+  function queueOutbox(chatId, payload) {
+    if (!window.NestDB || !payload || !payload.clientId) return;
+    window.NestDB.queueSend({
+      clientId: payload.clientId,
+      chatId: Number(chatId),
+      payload,
+      createdAt: Date.now(),
+    }).catch(() => {});
+  }
+
+  function settleOutbox(clientId) {
+    if (!window.NestDB || !clientId) return;
+    window.NestDB.dropSend(clientId).catch(() => {});
+  }
+
+  let outboxFlushing = false;
+  /* Replay is serial and stops at the first hard failure, so a long queue does not hammer a
+     server that is still waking up. `pending` is never cleared on failure: that row is the
+     user's message. */
+  async function flushOutbox() {
+    if (!window.NestDB || outboxFlushing || !S.token) return;
+    outboxFlushing = true;
+    try {
+      const rows = await window.NestDB.pendingSends();
+      for (const row of rows) {
+        if (!row || !row.payload || !row.chatId) {
+          await window.NestDB.dropSend(row && row.clientId);
+          continue;
+        }
+        try {
+          const res = await api('/api/chats/' + row.chatId + '/messages', {
+            method: 'POST',
+            body: JSON.stringify(row.payload),
+          });
+          await window.NestDB.dropSend(row.clientId);
+          if (res && res.message) onMessageNew({ chatId: row.chatId, message: res.message });
+        } catch (err) {
+          /* A validation error will never succeed on retry; a network error will. 4xx is
+             dropped (after marking) so one bad message cannot block the queue forever. */
+          await window.NestDB.markAttempt(row.clientId, err.message);
+          if (err.status && err.status >= 400 && err.status < 500) {
+            await window.NestDB.dropSend(row.clientId);
+            toast('A queued message could not be sent: ' + err.message);
+            continue;
+          }
+          break;
+        }
+      }
+    } catch (e) { /* storage unavailable */ }
+    outboxFlushing = false;
+  }
+  /* Coalesces the many small updates that follow a burst of messages into one write. */
+  let cacheTimer = 0;
+  function scheduleCacheSave() {
+    clearTimeout(cacheTimer);
+    cacheTimer = setTimeout(saveCache, 1200);
+  }
+
   function hydrateFromCache() {
     let data = null;
     try { data = JSON.parse(localStorage.getItem(CACHE_KEY) || 'null'); } catch (e) { data = null; }
@@ -807,11 +879,14 @@
     updateNotifyBanner();
     startUpdateWatch();
     connectSocket();
+    /* Anything that was typed offline is attempted as soon as a session exists, even if the
+       socket is still handshaking. */
+    flushOutbox().catch(() => {});
     loadFolders();
     loadStories();
     /* Native shell: probe once, then bind the hardware back button. Both are no-ops in a
        browser, so the same file serves the web app and the APK. */
-    if (nativePlugin()) bindNativeBack();
+    if (nativePlugin()) { bindNativeBack(); bindNativePip(); }
     maybeLockApp();
     /* Service worker + push + stickers are all non-critical. Deferring them keeps the
        first desktop paint independent of SW installs, VAPID keys and media permissions. */
@@ -1145,9 +1220,10 @@
   function parseDeepLink(input) {
     if (!input) return null;
     let raw = String(input).trim();
-    /* Accept the custom scheme, the https form a browser link might use, and a bare query
-       string produced by the service worker. */
-    raw = raw.replace(/^nest:\/\//i, '').replace(/^https?:\/\/[^/]+\//i, '');
+    /* Accept both custom schemes (nest:// and the familytg:// alias used by the notification
+       templates), the https form a browser link might use, and a bare query string produced
+       by the service worker. */
+    raw = raw.replace(/^(?:nest|familytg):\/\//i, '').replace(/^https?:\/\/[^/]+\//i, '');
     if (raw.startsWith('?')) {
       const q = new URLSearchParams(raw);
       if (q.get('chat')) return { kind: 'chat', chatId: Number(q.get('chat')), messageId: q.get('message') ? Number(q.get('message')) : null };
@@ -1389,10 +1465,25 @@
   };
 
 
+  /* The origin every share link, download and QR code should point at. On the web it is the
+     page's own origin; in a native bundle the page is local, so it is the configured phone
+     server instead. Keeping this in one place stops a bundled app from handing out
+     `https://localhost/...` links. */
+  function serverOrigin() {
+    const base = String(window.NEST_SERVER || '').replace(/\/+$/, '');
+    return base || location.origin;
+  }
+
   async function boot() {
     /* The theme has to be on <body> before anything paints, otherwise a returning user on the
        light theme sees a single dark frame. This is synchronous and reads localStorage only. */
     applyTheme();
+    /* Native bundles start from a local file. Race the saved LAN address against the tunnel
+       before the first request so a phone on home Wi-Fi talks to the host directly. A failed
+       race keeps the last address and the cached chat list still paints. */
+    if (window.NEST_NATIVE && typeof window.nestResolveServer === 'function') {
+      await window.nestResolveServer().catch(() => '');
+    }
     S.token = getStoredToken();
     const params = new URLSearchParams(location.search);
     const initialLink = parseDeepLink('?' + params.toString());
@@ -1498,6 +1589,9 @@
   }
 
   function registerServiceWorker() {
+    /* A native bundle is already local and offline-capable; a service worker there would
+       cache a second copy and can intercept the rewritten /api paths. */
+    if (window.NEST_NATIVE) return;
     if (!('serviceWorker' in navigator)) return;
     navigator.serviceWorker.register('/sw.js').then((reg) => {
       S.swReg = reg;
@@ -1551,6 +1645,7 @@
   }
 
   async function ensureServiceWorker() {
+    if (window.NEST_NATIVE) return null;
     if (!('serviceWorker' in navigator)) return null;
     if (S.swReg) return S.swReg;
     try {
@@ -1631,7 +1726,7 @@
     if (socketIoLoader) return socketIoLoader;
     socketIoLoader = new Promise((resolve, reject) => {
       const el = document.createElement('script');
-      el.src = '/socket.io/socket.io.js';
+      el.src = window.nestUrl ? window.nestUrl('/socket.io/socket.io.js') : '/socket.io/socket.io.js';
       el.async = true;
       el.onload = () => (typeof io === 'function' ? resolve() : reject(new Error('socket.io missing')));
       el.onerror = () => reject(new Error('socket.io failed'));
@@ -1660,23 +1755,51 @@
       }
     }
     if (typeof io !== 'function') { $('connBar').hidden = false; return; }
-    const socket = io({
+    /* In a native bundle `window.location` is the local package, not the server. socket.io
+       needs the real origin or it would try to open a socket to the WebView itself. */
+    const socketBase = window.NEST_NATIVE ? String(window.NEST_SERVER || '') : '';
+    const socketOptions = {
       auth: { token: S.token },
       transports: ['websocket', 'polling'],
       reconnection: true,
       reconnectionDelay: 800,
       reconnectionDelayMax: 6000,
       timeout: 20000,
-    });
+    };
+    const socket = socketBase ? io(socketBase, socketOptions) : io(socketOptions);
     S.socket = socket;
 
+    /* Mid-session failover: the phone may walk out of Wi-Fi range while the tunnel is fine,
+       or the tunnel may die while home Wi-Fi is up. Re-probe both routes after a few seconds
+       of failed reconnects and reload onto the winner. A reload is deliberate — every cached
+       URL, upload and socket belongs to the old origin. */
+    let failoverTimer = 0;
+    const scheduleFailover = () => {
+      if (!window.NEST_NATIVE || typeof window.nestResolveServer !== 'function') return;
+      clearTimeout(failoverTimer);
+      failoverTimer = setTimeout(async () => {
+        const before = String(window.NEST_SERVER || '');
+        const next = await window.nestResolveServer().catch(() => '');
+        if (!next || next === before) return;
+        /* Do not bounce between two half-working routes: one reload per 30 s at most. */
+        let last = 0;
+        try { last = Number(sessionStorage.getItem('nest_failover_at') || 0); } catch (e) { last = 0; }
+        if (Date.now() - last < 30000) return;
+        try { sessionStorage.setItem('nest_failover_at', String(Date.now())); } catch (e) { /* ignore */ }
+        location.reload();
+      }, 4000);
+    };
+
     socket.on('connect', () => {
+      clearTimeout(failoverTimer);
       S.connected = true;
       $('connBar').hidden = true;
       $('connBar').textContent = 'Reconnecting…';
       offlineMode = false;
       loadChats();
       if (S.activeId) reloadActive();
+      /* Anything typed while offline leaves the phone now, in order, before new messages. */
+      flushOutbox().catch(() => {});
       if (S.swReg && S.swReg.active) {
         S.swReg.active.postMessage({ type: 'token', token: S.token });
       }
@@ -1690,6 +1813,7 @@
     socket.on('connect_error', (err) => {
       if (err && err.message === 'unauthorized') return logout();
       $('connBar').hidden = false;
+      scheduleFailover();
     });
 
     socket.on('message:new', onMessageNew);
@@ -2455,7 +2579,7 @@
         folder.shareCode = code;
       } catch (err) { return toast(err.message); }
     }
-    const link = location.origin + url;
+    const link = serverOrigin() + url;
     const card = document.createElement('div');
     card.innerHTML = '<h2>Share folder</h2><p class="muted">Anyone with this link can copy the folder. ' +
       'Chats are not included — the link carries the filter, not the conversations.</p>';
@@ -2708,6 +2832,19 @@
       scrollBottom(false);
     } else {
       showMessageSkeleton();
+      /* localStorage only keeps the last 40 messages of the last few chats. IndexedDB has
+         more, and it is what makes a chat readable on a cold, offline start. The network
+         response below wins if it arrives first. */
+      if (window.NestDB) {
+        window.NestDB.messagesFor(id, 80).then((rows) => {
+          if (S.activeId !== id) return;
+          if ((S.messages.get(id) || []).length) return;
+          if (!rows || !rows.length) return;
+          S.messages.set(id, rows);
+          renderMessages();
+          scrollBottom(false);
+        }).catch(() => {});
+      }
     }
 
     try {
@@ -2732,6 +2869,7 @@
       markRead();
       applyDraft(id);
       scheduleChatList();
+      scheduleCacheSave();
     } catch (err) {
       /* The skeleton must not stay forever: an offline chat opens to an empty pane with the
          error toast, which is honest, instead of pulsing bars that never resolve. */
@@ -5523,7 +5661,7 @@
     openModal(card, true);
   }
 
-  function downloadMedia(url, name) {
+  function anchorDownload(url, name) {
     const a = document.createElement('a');
     a.href = url;
     a.download = name || 'file';
@@ -5531,6 +5669,26 @@
     document.body.appendChild(a);
     a.click();
     a.remove();
+  }
+
+  /* On Android the WebView ignores `download` for a cross-origin response that needs a
+     bearer token, so the file simply never appears. DownloadManager takes the URL *and* the
+     Authorization header, shows progress in the notification shade and writes to Downloads.
+     The anchor stays as the browser/desktop fallback. */
+  function downloadMedia(url, name) {
+    const target = window.nestUrl ? window.nestUrl(url) : url;
+    if (nativePlugin() && /^https?:/i.test(target)) {
+      nativeCall('downloadFile', {
+        url: target,
+        name: name || 'file',
+        token: S.token,
+      }, { started: false }).then((res) => {
+        if (res && res.started) toast('Downloading…');
+        else anchorDownload(target, name);
+      }).catch(() => anchorDownload(target, name));
+      return;
+    }
+    anchorDownload(target, name);
   }
 
   function openLightbox(url) {
@@ -6077,6 +6235,9 @@
 
   function saveDraft(chatId, text) {
     if (!chatId) return;
+    /* Local copy first: a draft typed with no network must survive the app being closed,
+       and the server copy is only a convenience for the other devices. */
+    if (window.NestDB) window.NestDB.saveDraft(chatId, text).catch(() => {});
     clearTimeout(draftTimer);
     draftPending = { chatId, text };
     if (!text.trim()) {
@@ -6109,6 +6270,12 @@
         const data = await api('/api/drafts');
         for (const d of data.drafts || []) S.draftCache.set(d.chatId, d);
         draft = S.draftCache.get(chatId) || null;
+        /* The server copy wins when it exists; otherwise fall back to the local one that was
+           written while offline. */
+        if (!draft && window.NestDB) {
+          const local = await window.NestDB.loadDraft(chatId).catch(() => '');
+          if (local) draft = { chatId, text: local };
+        }
         if (S.activeId !== chatId) return;
       }
       const ta = $('input');
@@ -6472,6 +6639,7 @@
       replyTo: reply ? reply.id : null, clientId, silent, effect,
       quoteText: temp.quoteText,
     };
+    queueOutbox(chatId, payload);
     if (!S.socket || !S.socket.connected) {
       await deliverText(temp, chatId, payload);
       return;
@@ -6487,6 +6655,7 @@
         return;
       }
       /* The send actually reached the server, so this is the moment the effect is honest. */
+      settleOutbox(clientId);
       if (effect) playEffect(effect);
     });
   }
@@ -6500,6 +6669,7 @@
         method: 'POST',
         body: JSON.stringify(payload),
       });
+      settleOutbox(payload.clientId);
       onMessageNew({ chatId, message: res.message });
     } catch (err) {
       temp.pending = false;
@@ -9997,6 +10167,332 @@
     return data;
   }
 
+  /* ------------------------------------------------------------------ */
+  /* server connection (native LAN + tunnel)                             */
+  /* ------------------------------------------------------------------ */
+  /* The native bundles are self-contained: the UI is local, so the phone server address has
+     to be chosen once and can then fail over automatically between home Wi-Fi and the tunnel.
+     This screen is the one place that writes those addresses, shows them as a QR code for a
+     family member, and scans the code the host displays. */
+  function normaliseServerInput(value) {
+    let v = String(value || '').trim().replace(/\/+$/, '');
+    if (!v) return '';
+    if (!/^https?:\/\//i.test(v)) {
+      const host = v.split('/')[0].split(':')[0].toLowerCase();
+      const local = host === 'localhost' || host === '[::1]' ||
+        /^127\./.test(host) || /^10\./.test(host) ||
+        /^192\.168\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+        /\.local$/.test(host);
+      v = (local ? 'http://' : 'https://') + v;
+    }
+    try {
+      const u = new URL(v);
+      return u.hostname ? u.origin : '';
+    } catch (e) { return ''; }
+  }
+
+  function connectionSnapshot() {
+    let remote = '';
+    let lan = '';
+    try {
+      remote = localStorage.getItem('nest_remote') || '';
+      lan = localStorage.getItem('nest_lan') || '';
+    } catch (e) { /* private mode */ }
+    const info = typeof window.nestConnectionInfo === 'function' ? window.nestConnectionInfo() : {};
+    const active = info.active || window.NEST_SERVER || '';
+    return {
+      native: !!window.NEST_NATIVE,
+      remote: info.remote || remote || (window.NEST_NATIVE ? '' : location.origin),
+      lan: info.lan || lan,
+      active: active || location.origin,
+    };
+  }
+
+  function parseConnectionPayload(text) {
+    const raw = String(text || '').trim();
+    if (!raw) return null;
+    try {
+      const obj = JSON.parse(raw);
+      if (obj && typeof obj === 'object') {
+        const remote = normaliseServerInput(obj.remote || obj.server || obj.url || '');
+        const lan = normaliseServerInput(obj.lan || obj.local || '');
+        if (remote || lan) return { remote, lan };
+      }
+    } catch (e) { /* not JSON */ }
+    const query = /[?&](?:server|url)=([^&]+)/i.exec(raw);
+    if (query) return { remote: normaliseServerInput(decodeURIComponent(query[1])), lan: '' };
+    const direct = normaliseServerInput(raw);
+    return direct ? { remote: direct, lan: '' } : null;
+  }
+
+  async function probeServer(url, timeout) {
+    const target = normaliseServerInput(url);
+    if (!target) throw new Error('Enter a valid address first');
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = setTimeout(() => { if (controller) controller.abort(); }, timeout || 2500);
+    const started = Date.now();
+    try {
+      const res = await fetch(target + '/healthz', {
+        cache: 'no-store',
+        signal: controller ? controller.signal : undefined,
+        headers: { 'tuna-skip-browser-warning': '1' },
+      });
+      clearTimeout(timer);
+      if (!res.ok && res.status !== 204) throw new Error('HTTP ' + res.status);
+      return { url: target, ms: Date.now() - started };
+    } catch (err) {
+      clearTimeout(timer);
+      throw new Error('No answer from ' + target.replace(/^https?:\/\//, ''));
+    }
+  }
+
+  function renderConnectionQr(container, text) {
+    container.innerHTML = '';
+    const box = document.createElement('div');
+    box.className = 'conn-qr';
+    let drawn = false;
+    try {
+      if (typeof qrcode === 'function') {
+        const qr = qrcode(0, 'M');
+        qr.addData(text);
+        qr.make();
+        const holder = document.createElement('div');
+        holder.innerHTML = qr.createSvgTag(4, 0);
+        const svg = holder.querySelector('svg');
+        if (svg) {
+          svg.setAttribute('width', '220');
+          svg.setAttribute('height', '220');
+          svg.style.display = 'block';
+          box.appendChild(svg);
+          drawn = true;
+        }
+      }
+    } catch (e) { drawn = false; }
+    if (!drawn) {
+      const p = document.createElement('p');
+      p.className = 'conn-qr-label';
+      p.textContent = 'QR unavailable — copy the link instead.';
+      box.appendChild(p);
+    }
+    const label = document.createElement('div');
+    label.className = 'conn-qr-label';
+    label.textContent = text;
+    box.appendChild(label);
+    container.appendChild(box);
+  }
+
+  async function scanConnectionQr(container, onText) {
+    /* Prefer the native scanner (no WebView camera permission quirks). */
+    try {
+      const plugin = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.BarcodeScanner;
+      if (plugin && typeof plugin.scan === 'function') {
+        const result = await plugin.scan({ formats: ['QR_CODE'] });
+        const value = result && result.barcodes && result.barcodes[0] && result.barcodes[0].rawValue;
+        if (value) onText(value);
+        return;
+      }
+    } catch (e) { /* fall through to the web scanner */ }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      toast('This device has no camera scanner — paste the link instead');
+      return;
+    }
+    let stream = null;
+    let timer = 0;
+    let detector = null;
+    const stop = () => {
+      clearInterval(timer);
+      if (stream) stream.getTracks().forEach((track) => { try { track.stop(); } catch (e) { /* ignore */ } });
+      container.classList.remove('on');
+      container.innerHTML = '';
+    };
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
+      const video = document.createElement('video');
+      video.playsInline = true;
+      video.muted = true;
+      video.setAttribute('playsinline', '');
+      video.srcObject = stream;
+      const hint = document.createElement('div');
+      hint.className = 'conn-scan-hint';
+      hint.textContent = 'Point the camera at the connection QR code';
+      container.innerHTML = '';
+      container.appendChild(video);
+      container.appendChild(hint);
+      container.classList.add('on');
+      await video.play().catch(() => {});
+      const Detector = window.BarcodeDetector;
+      if (!Detector) {
+        stop();
+        toast('QR scanning needs a newer WebView — paste the link instead');
+        return;
+      }
+      detector = new Detector({ formats: ['qr_code'] });
+      timer = setInterval(async () => {
+        try {
+          const codes = await detector.detect(video);
+          if (codes && codes.length && codes[0].rawValue) {
+            const text = codes[0].rawValue;
+            stop();
+            onText(text);
+          }
+        } catch (e) { /* a frame that cannot be decoded is normal */ }
+      }, 350);
+    } catch (err) {
+      stop();
+      toast('Camera unavailable: ' + (err && err.message ? err.message : 'permission denied'));
+    }
+  }
+
+  function openServerConnection() {
+    const snap = connectionSnapshot();
+    const card = document.createElement('div');
+    card.innerHTML = '<h2>Server connection</h2>';
+
+    const intro = document.createElement('p');
+    intro.className = 'muted';
+    intro.textContent = snap.native
+      ? 'The app is installed locally. Enter the phone server’s tunnel address and, optionally, its home Wi-Fi address. The faster one is used automatically.'
+      : 'This browser is already talking to the server that served the page. The fields below are used by the installed Android and desktop apps.';
+    card.appendChild(intro);
+
+    const form = document.createElement('div');
+    form.className = 'conn-form';
+
+    const remoteField = document.createElement('label');
+    remoteField.className = 'conn-field';
+    const remoteLabel = document.createElement('span');
+    remoteLabel.textContent = 'Remote / tunnel address';
+    const remoteInput = document.createElement('input');
+    remoteInput.type = 'url';
+    remoteInput.inputMode = 'url';
+    remoteInput.autocomplete = 'off';
+    remoteInput.spellcheck = false;
+    remoteInput.placeholder = 'https://calm-otter-4821.a.tuna.am';
+    remoteInput.value = snap.remote;
+    remoteField.appendChild(remoteLabel);
+    remoteField.appendChild(remoteInput);
+    form.appendChild(remoteField);
+
+    const lanField = document.createElement('label');
+    lanField.className = 'conn-field';
+    const lanLabel = document.createElement('span');
+    lanLabel.textContent = 'Home Wi-Fi (LAN) address — optional';
+    const lanInput = document.createElement('input');
+    lanInput.type = 'url';
+    lanInput.inputMode = 'url';
+    lanInput.autocomplete = 'off';
+    lanInput.spellcheck = false;
+    lanInput.placeholder = 'http://192.168.1.105:3000';
+    lanInput.value = snap.lan;
+    lanField.appendChild(lanLabel);
+    lanField.appendChild(lanInput);
+    form.appendChild(lanField);
+    card.appendChild(form);
+
+    const status = document.createElement('div');
+    status.className = 'conn-status';
+    status.textContent = 'Active: ' + (snap.active || 'not configured');
+    card.appendChild(status);
+
+    const setStatus = (text, kind) => {
+      status.className = 'conn-status' + (kind ? ' ' + kind : '');
+      status.textContent = text;
+    };
+
+    const actions = document.createElement('div');
+    actions.className = 'conn-actions';
+
+    const testBtn = button('Test both', 'ghost', async () => {
+      const remote = normaliseServerInput(remoteInput.value);
+      const lan = normaliseServerInput(lanInput.value);
+      if (!remote && !lan) return setStatus('Enter at least one address', 'bad');
+      setStatus('Testing…');
+      const probes = [];
+      if (lan) probes.push(probeServer(lan, 1200).then((r) => ({ ok: true, r })).catch((e) => ({ ok: false, e })));
+      if (remote) probes.push(probeServer(remote, 3000).then((r) => ({ ok: true, r })).catch((e) => ({ ok: false, e })));
+      const results = await Promise.all(probes);
+      const good = results.filter((x) => x.ok).map((x) => x.r).sort((a, b) => a.ms - b.ms);
+      if (!good.length) {
+        setStatus('Neither address answered. Check the server and the tunnel.', 'bad');
+        return;
+      }
+      const fastest = good[0];
+      setStatus('Fastest: ' + fastest.url.replace(/^https?:\/\//, '') + ' (' + fastest.ms + ' ms)', 'ok');
+    });
+    actions.appendChild(testBtn);
+
+    const saveBtn = button('Save & reconnect', 'primary', () => {
+      const remote = normaliseServerInput(remoteInput.value);
+      const lan = normaliseServerInput(lanInput.value);
+      const target = remote || lan;
+      if (!target) return setStatus('Enter at least one address', 'bad');
+      if (typeof window.nestApplyServer === 'function') {
+        window.nestApplyServer(target, { remote: remote || target, lan });
+        setStatus('Saved — reconnecting…', 'ok');
+        return;
+      }
+      try {
+        localStorage.setItem('nest_remote', remote || target);
+        localStorage.setItem('nest_lan', lan);
+        localStorage.setItem('nest_server', target);
+      } catch (e) { /* private mode */ }
+      setStatus('Saved — reloading…', 'ok');
+      setTimeout(() => location.reload(), 250);
+    });
+    actions.appendChild(saveBtn);
+
+    const scanBtn = button('Scan QR', 'ghost', () => {
+      scanContainer.classList.add('on');
+      scanConnectionQr(scanContainer, (text) => {
+        const parsed = parseConnectionPayload(text);
+        if (!parsed) return setStatus('That code is not a connection code', 'bad');
+        if (parsed.remote) remoteInput.value = parsed.remote;
+        if (parsed.lan) lanInput.value = parsed.lan;
+        setStatus('Code scanned. Tap Save & reconnect.', 'ok');
+      });
+    });
+    actions.appendChild(scanBtn);
+
+    const showQrBtn = button('Show my QR', 'ghost', () => {
+      const remote = normaliseServerInput(remoteInput.value);
+      const lan = normaliseServerInput(lanInput.value);
+      if (!remote && !lan) return setStatus('Enter an address before showing a code', 'bad');
+      qrContainer.hidden = false;
+      renderConnectionQr(qrContainer, JSON.stringify({ nest: 1, remote, lan }));
+      setStatus('Let a family member scan this from Server connection.', 'ok');
+    });
+    actions.appendChild(showQrBtn);
+
+    if (snap.native) {
+      actions.appendChild(button('Forget', 'danger', () => {
+        try {
+          localStorage.removeItem('nest_remote');
+          localStorage.removeItem('nest_lan');
+          localStorage.removeItem('nest_server');
+        } catch (e) { /* ignore */ }
+        if (window.nestDesktop && typeof window.nestDesktop.clearServer === 'function') {
+          window.nestDesktop.clearServer().catch(() => {});
+        }
+        setStatus('Saved connection forgotten. Reloading…', 'ok');
+        setTimeout(() => location.reload(), 250);
+      }));
+    }
+    actions.appendChild(button('Close', '', closeModal));
+    card.appendChild(actions);
+
+    const scanContainer = document.createElement('div');
+    scanContainer.className = 'conn-scan';
+    card.appendChild(scanContainer);
+
+    const qrContainer = document.createElement('div');
+    qrContainer.hidden = true;
+    qrContainer.style.marginTop = '12px';
+    card.appendChild(qrContainer);
+
+    openModal(card, true);
+    setTimeout(() => remoteInput.focus(), 60);
+  }
+
   function openProfile() {
     const card = document.createElement('div');
     card.innerHTML = '<h2>My profile</h2>';
@@ -10378,6 +10874,7 @@
     );
     actions.appendChild(notifyBtn);
     actions.appendChild(button('Appearance', '', openAppearance));
+    actions.appendChild(button('Server connection', '', openServerConnection));
     actions.appendChild(button('Sessions', '', openSessions));
     actions.appendChild(button('Privacy', '', openPrivacy));
     actions.appendChild(button('Security', '', openSecurity));
@@ -10721,6 +11218,10 @@
 
   function updatePip() {
     if (!S.call) return hidePip();
+    /* The timer calls this once a second, and the document PiP window is independent of the
+       in-app card: it must repaint even when the card is hidden, which is the normal state
+       while a call is in a system window. */
+    if (callPip) paintCallPip();
     const box = $('pipCall');
     if (!box || box.hidden) return;
     const s = S.call;
@@ -10732,6 +11233,280 @@
     if (s.call.group) status = s.call.joinedCount + ' on the call · ' + status;
     const el = $('pipStatus');
     if (el && el.textContent !== status) el.textContent = status;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Picture-in-Picture                                                  */
+  /* ------------------------------------------------------------------ */
+  /* Three paths, because the platforms differ. A browser with the Document Picture-in-Picture
+     API gets a small window we own: the remote video when there is one, otherwise the avatar,
+     with mute and end. A browser without it can still float the call's <video> through the
+     standard element PiP. Android is native: MainActivity enters PiP itself when the user
+     leaves, and reports the mode change back so the call chrome can get out of the way.
+     `callPip` holds the window we built, if any. */
+  let callPip = null;
+
+  function pipStatusText(session) {
+    let status;
+    if (session.phase === 'ringing') status = 'Ringing…';
+    else if (session.phase === 'incoming') status = 'Incoming…';
+    else if (session.phase === 'connecting') status = 'Connecting…';
+    else if (session.phase === 'failed') status = 'Call failed';
+    else status = fmtDur((Date.now() - (session.startedAt || Date.now())) / 1000);
+    if (session.call.group) status = session.call.joinedCount + ' on the call · ' + status;
+    return status;
+  }
+
+  /* The picture to show: the active speaker in a group, the peer in a 1:1. A voice call with
+     a screen share has video too, so the test is the track, never the call kind. */
+  function pipVideoStream(session) {
+    const live = (stream) => stream && stream.getVideoTracks &&
+      stream.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled);
+    if (!session.call.group) return live(S.remoteStream) ? S.remoteStream : null;
+    const order = [];
+    if (session.activeSpeaker) order.push(Number(session.activeSpeaker));
+    for (const id of S.remoteStreams.keys()) order.push(Number(id));
+    for (const id of order) {
+      const stream = S.remoteStreams.get(id);
+      if (live(stream)) return stream;
+    }
+    return null;
+  }
+
+  function callPipAvailable() {
+    if (nativeIsAndroid()) return true;
+    if (window.documentPictureInPicture) return true;
+    const video = $('remoteVideo');
+    return !!(document.pictureInPictureEnabled && video && video.srcObject &&
+      video.srcObject.getVideoTracks && video.srcObject.getVideoTracks().length);
+  }
+
+  function paintPipAvatar(el, peer) {
+    const name = peer.name || '';
+    el.style.background = peer.color || 'hsl(210, 40%, 45%)';
+    el.textContent = '';
+    if (peer.avatarUrl) {
+      const doc = el.ownerDocument;
+      const img = doc.createElement('img');
+      img.src = peer.avatarUrl + (peer.avatarUrl.indexOf('/media/') === 0 ? '?thumb=1' : '');
+      img.alt = '';
+      img.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;object-fit:cover;border-radius:50%';
+      el.appendChild(img);
+    } else {
+      el.textContent = initials(name);
+    }
+  }
+
+  /* The PiP document has no stylesheet from the app, so the few rules it needs are copied in.
+     Everything is a plain element: a Document PiP window is a separate document and the app's
+     sprite sheet is not there. */
+  function buildCallPip(win) {
+    const doc = win.document;
+    doc.documentElement.style.cssText = 'height:100%;margin:0';
+    doc.body.style.cssText = 'margin:0;height:100%;background:#05080c;color:#eaf1f8;' +
+      'font:13px system-ui,-apple-system,Segoe UI,Roboto,sans-serif;overflow:hidden';
+    const style = doc.createElement('style');
+    style.textContent = [
+      '.stage{position:relative;height:100%;display:grid;place-items:center;background:#05080c;cursor:pointer}',
+      '.stage video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:#000}',
+      '.avatar{position:relative;width:76px;height:76px;border-radius:50%;display:grid;place-items:center;',
+      'font-size:26px;font-weight:800;overflow:hidden;box-shadow:0 8px 24px rgba(0,0,0,.5)}',
+      '.bar{position:absolute;left:0;right:0;bottom:0;display:flex;align-items:center;gap:8px;',
+      'padding:8px 10px;background:linear-gradient(0deg,rgba(0,0,0,.86),rgba(0,0,0,.25) 70%,transparent)}',
+      '.meta{flex:1;min-width:0}',
+      '.name{font-size:12.5px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+      '.status{font-size:10.5px;color:#9fb3c6;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+      '.ctl{width:32px;height:32px;flex:none;border:0;border-radius:50%;display:grid;place-items:center;',
+      'background:rgba(255,255,255,.14);color:#fff;cursor:pointer;padding:0}',
+      '.ctl.on{background:rgba(255,255,255,.32)}',
+      '.ctl.end{background:#e05a5a}',
+      '.ctl svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}',
+      '[hidden]{display:none!important}',
+    ].join('');
+    doc.head.appendChild(style);
+
+    const stage = doc.createElement('div');
+    stage.className = 'stage';
+    const video = doc.createElement('video');
+    video.autoplay = true;
+    video.playsInline = true;
+    video.muted = true;
+    video.hidden = true;
+    const avatar = doc.createElement('div');
+    avatar.className = 'avatar';
+    stage.appendChild(video);
+    stage.appendChild(avatar);
+
+    const bar = doc.createElement('div');
+    bar.className = 'bar';
+    const meta = doc.createElement('div');
+    meta.className = 'meta';
+    const name = doc.createElement('div');
+    name.className = 'name';
+    const status = doc.createElement('div');
+    status.className = 'status';
+    meta.appendChild(name);
+    meta.appendChild(status);
+
+    const svg = (paths) => {
+      const s = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      s.setAttribute('viewBox', '0 0 24 24');
+      for (const d of paths) {
+        const path = doc.createElementNS('http://www.w3.org/2000/svg', 'path');
+        path.setAttribute('d', d);
+        s.appendChild(path);
+      }
+      return s;
+    };
+    const micPaths = [
+      'M12 3a3 3 0 0 1 3 3v5a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3Z',
+      'M5 11a7 7 0 0 0 14 0',
+      'M12 18v3',
+    ];
+    const micOffPaths = [
+      'M3 3l18 18',
+      'M9 9v2a3 3 0 0 0 4.5 2.6',
+      'M15 9V6a3 3 0 0 0-5.4-1.8',
+      'M5 11a7 7 0 0 0 10.7 6',
+      'M19 11a7 7 0 0 1-1 3.6',
+      'M12 18v3',
+    ];
+    const endPaths = ['M3 14c5-4 13-4 18 0', 'M7 13l-1.5 4', 'M17 13l1.5 4'];
+
+    const mute = doc.createElement('button');
+    mute.type = 'button';
+    mute.className = 'ctl';
+    mute.title = 'Mute';
+    mute.appendChild(svg(micPaths));
+    const end = doc.createElement('button');
+    end.type = 'button';
+    end.className = 'ctl end';
+    end.title = 'End call';
+    end.appendChild(svg(endPaths));
+
+    mute.addEventListener('click', (e) => { e.stopPropagation(); toggleMute(); });
+    end.addEventListener('click', (e) => { e.stopPropagation(); endCall(true, false); });
+    /* Tapping the picture is the way back: close the small window and raise the app. */
+    stage.addEventListener('click', () => {
+      try { win.close(); } catch (err) { /* already closed */ }
+      try { window.focus(); } catch (err) { /* not focusable */ }
+    });
+
+    bar.appendChild(meta);
+    bar.appendChild(mute);
+    bar.appendChild(end);
+    doc.body.appendChild(stage);
+    doc.body.appendChild(bar);
+
+    const state = { win, doc, video, avatar, name, status, mute, micPaths, micOffPaths, svg };
+    win.addEventListener('pagehide', () => { if (callPip === state) callPip = null; });
+    return state;
+  }
+
+  function paintCallPip() {
+    if (!callPip) return;
+    if (!S.call) { closeCallPip(); return; }
+    const session = S.call;
+    const pip = callPip;
+    const peer = callPeerName(session);
+    if (pip.name.textContent !== peer.name) pip.name.textContent = peer.name;
+    const status = pipStatusText(session);
+    if (pip.status.textContent !== status) pip.status.textContent = status;
+
+    const stream = pipVideoStream(session);
+    if (stream) {
+      pip.video.hidden = false;
+      pip.avatar.hidden = true;
+      if (pip.video.srcObject !== stream) {
+        pip.video.srcObject = stream;
+        pip.video.play().catch(() => {});
+      }
+    } else {
+      pip.video.hidden = true;
+      pip.avatar.hidden = false;
+      if (pip.avatar._peerName !== peer.name || pip.avatar._peerUrl !== (peer.avatarUrl || '')) {
+        pip.avatar._peerName = peer.name;
+        pip.avatar._peerUrl = peer.avatarUrl || '';
+        paintPipAvatar(pip.avatar, peer);
+      }
+    }
+
+    pip.mute.classList.toggle('on', !!session.muted);
+    pip.mute.title = session.muted ? 'Unmute' : 'Mute';
+    pip.mute.setAttribute('aria-label', pip.mute.title);
+    pip.mute.replaceChildren(pip.svg(session.muted ? pip.micOffPaths : pip.micPaths));
+  }
+
+  async function enterCallPip() {
+    if (!S.call) return;
+    if (callPip) {
+      try { callPip.win.focus(); } catch (err) { /* optional */ }
+      return;
+    }
+    const stream = pipVideoStream(S.call);
+    /* Android's activity knows how to enter the system PiP window; the web APIs are not
+       involved and the call screen stays the same, just scaled. */
+    if (nativeIsAndroid()) {
+      const out = await nativeCall('enterPictureInPicture', { video: !!stream }, { entered: false });
+      if (out && out.entered) return;
+    }
+    if (window.documentPictureInPicture && typeof window.documentPictureInPicture.requestWindow === 'function') {
+      let win;
+      try {
+        win = await window.documentPictureInPicture.requestWindow({
+          width: stream ? 300 : 260,
+          height: stream ? 190 : 260,
+        });
+      } catch (err) {
+        toast('Picture-in-Picture was blocked');
+        return;
+      }
+      callPip = buildCallPip(win);
+      paintCallPip();
+      return;
+    }
+    /* Standard element PiP: it can only float a playing video, which is exactly the case
+       when this is a video call (or a screen share) on a browser without Document PiP. */
+    const video = $('remoteVideo');
+    if (document.pictureInPictureEnabled && video && video.srcObject &&
+      typeof video.requestPictureInPicture === 'function') {
+      try {
+        await video.requestPictureInPicture();
+        return;
+      } catch (err) { /* fall through to the honest message */ }
+    }
+    toast('Picture-in-Picture is not available here');
+  }
+
+  function closeCallPip() {
+    if (callPip) {
+      const win = callPip.win;
+      callPip = null;
+      try { win.close(); } catch (err) { /* already closed */ }
+    }
+    const video = $('remoteVideo');
+    if (document.pictureInPictureElement && document.pictureInPictureElement === video &&
+      typeof document.exitPictureInPicture === 'function') {
+      document.exitPictureInPicture().catch(() => {});
+    }
+    document.body.classList.remove('native-pip');
+  }
+
+  /* Android reports the mode change so the call chrome can be hidden while the window is
+     small. The listener is optional: a browser never fires it. */
+  function bindNativePip() {
+    const plugin = nativePlugin();
+    if (!plugin || typeof plugin.addListener !== 'function') return;
+    try {
+      plugin.addListener('pipChanged', ({ active }) => {
+        document.body.classList.toggle('native-pip', !!active);
+        if (active && S.call) {
+          $('call').hidden = false;
+          hidePip();
+          renderCall();
+        }
+      });
+    } catch (err) { /* the plugin is optional */ }
   }
 
   /* Who the call is "about": the peer in a 1:1, the group in a group call. */
@@ -10776,6 +11551,7 @@
     const statusEl = $('callStatus');
     if (statusEl.textContent !== status) statusEl.textContent = status;
     statusEl.classList.toggle('warn', session.phase === 'failed');
+    if (callPip) paintCallPip();
 
     /* Group calls get a tile per participant; 1:1 keeps the original avatar/video stage. */
     const stage = $('callStage');
@@ -10838,6 +11614,9 @@
           toggleScreenShare();
         });
       }
+      /* The in-app card and the system window are different things: Minimise keeps the call
+         inside Nest, Picture-in-Picture keeps it visible over other apps. */
+      if (callPipAvailable()) add('pip', 'Picture-in-Picture', {}, enterCallPip);
       add('collapse', 'Minimise', {}, () => { $('call').hidden = true; showPip(); });
       /* In a group, leaving is per-person; only the starter sees "End for all". */
       const endAll = group && call.caller.id === S.me.id;
@@ -11816,6 +12595,16 @@
 
   function startCallTimer() {
     clearInterval(S.callTimer);
+    /* Android may only enter PiP while the activity knows a call is live; the flag is what
+       onUserLeaveHint consults, and it is cleared in cleanupCall. */
+    nativeCall('setCallActive', { active: true, video: !!(S.call && S.call.kind === 'video') }, null);
+    /* A connected call needs a foreground service or Android freezes the microphone as soon
+       as another app is in front. PiP is only the visible half of staying alive. */
+    const callChat = S.call && S.call.call ? S.chats.get(S.call.call.chatId) : null;
+    nativeCall('startCallService', {
+      title: (callChat && (callChat.title || callChat.name)) || 'Nest call',
+      video: !!(S.call && S.call.kind === 'video'),
+    }, null);
     S.callTimer = setInterval(() => {
       if (!S.call || S.call.phase !== 'active') return;
       $('callStatus').textContent = fmtDur((Date.now() - S.call.startedAt) / 1000);
@@ -11917,6 +12706,9 @@
     S.callTimer = null;
     stopRingtone();
     hidePip();
+    closeCallPip();
+    nativeCall('setCallActive', { active: false, video: false }, null);
+    nativeCall('stopCallService', {}, null);
     closeOutputSheet();
     for (const id of Array.from(S.peers.keys())) closePeer(id);
     S.peers.clear();
@@ -11991,6 +12783,7 @@
       if (isNew && message.effect && message.sender.id !== S.me.id) playEffect(message.effect);
     }
     scheduleChatList();
+    scheduleCacheSave();
   }
 
   function onMessageUpdated(payload) {
@@ -12005,6 +12798,7 @@
     }
     if (chatId === S.activeId) replaceNode(message);
     scheduleChatList();
+    scheduleCacheSave();
   }
 
   function onMessageDeleted(payload) {
@@ -12018,6 +12812,7 @@
     }
     if (chatId === S.activeId) removeNode(payload.messageId);
     scheduleChatList();
+    scheduleCacheSave();
   }
 
   function onDelivered(payload) {
@@ -13298,13 +14093,14 @@
         row.className = 'privacy-row';
         const label = document.createElement('span');
         label.className = 'privacy-label';
-        label.textContent = (location.origin + '/join/' + inv.code).replace(/^https?:\/\//, '');
+        const inviteUrl = serverOrigin() + '/join/' + inv.code;
+        label.textContent = inviteUrl.replace(/^https?:\/\//, '');
         label.title = inv.requiresApproval ? 'Requires approval' : '';
         row.appendChild(label);
         row.appendChild(button('Copy', 'ghost small', () => {
-          navigator.clipboard.writeText(location.origin + '/join/' + inv.code)
+          navigator.clipboard.writeText(inviteUrl)
             .then(() => toast('Copied'))
-            .catch(() => toast(location.origin + '/join/' + inv.code));
+            .catch(() => toast(inviteUrl));
         }));
         row.appendChild(button('Revoke', 'danger small', async () => {
           try {
@@ -14189,6 +14985,7 @@
      only while it is being sent; a resume asks the server how many bytes it already has and
      continues from there, so a tunnel drop at 1.9 GB does not restart the upload. */
   const CHUNK_SIZE = 4 * 1024 * 1024;
+  const UPLOAD_CHUNK_RETRIES = 6;
 
   async function uploadChunked(blob, kind, name, extra, chatId) {
     const total = blob.size;
@@ -14214,25 +15011,48 @@
     const id = init.upload.id;
     let offset = init.upload.received || 0;
     const onProgress = extra && extra.onProgress;
+    /* A tunnel or a mobile radio can drop the request itself, which rejects `fetch` instead
+       of producing a response. The old loop only handled HTTP 5xx, so a dropped connection
+       ended the upload even though the server had a resumable session waiting. Six attempts
+       with exponential backoff cover a transient handover; the cursor is re-read after every
+       failure, so bytes that did arrive are never sent twice. */
+    let attempts = 0;
     while (offset < total) {
       const slice = blob.slice(offset, Math.min(offset + CHUNK_SIZE, total));
-      const res = await fetch('/api/uploads/' + id, {
-        method: 'PUT',
-        headers: { Authorization: 'Bearer ' + S.token, 'Content-Type': 'application/octet-stream' },
-        body: slice,
-      });
-      if (!res.ok) {
-        /* A 5xx or a dropped connection is retried by re-reading the cursor; a 4xx on the
-           chunk itself is a real refusal and is surfaced. */
-        if (res.status >= 500) {
-          const state = await api('/api/uploads/' + id).catch(() => null);
-          if (state && state.upload) { offset = state.upload.received; continue; }
-        }
-        throw new Error('Upload failed at ' + fmtSize(offset));
+      let res = null;
+      let networkError = null;
+      try {
+        res = await fetch('/api/uploads/' + id, {
+          method: 'PUT',
+          headers: { Authorization: 'Bearer ' + S.token, 'Content-Type': 'application/octet-stream' },
+          body: slice,
+        });
+      } catch (err) {
+        networkError = err;
       }
-      const data = await res.json();
-      offset = data.upload.received;
-      if (onProgress) onProgress(offset / total);
+      if (res && res.ok) {
+        const data = await res.json();
+        offset = data.upload.received;
+        attempts = 0;
+        if (onProgress) onProgress(offset / total);
+        continue;
+      }
+      /* 408/429 are retriable; every other 4xx on the chunk itself is a real refusal. */
+      const retriable = networkError || (res && (res.status >= 500 || res.status === 408 || res.status === 429));
+      if (!retriable) throw new Error('Upload failed at ' + fmtSize(offset));
+      attempts += 1;
+      if (attempts > UPLOAD_CHUNK_RETRIES) {
+        throw new Error('Upload failed at ' + fmtSize(offset) + ' — check the connection');
+      }
+      const state = await api('/api/uploads/' + id).catch(() => null);
+      if (state && state.upload && state.upload.received > offset) {
+        /* Some of the failed slice reached the server. Start the next attempt at the new
+           cursor and give it a fresh budget: progress is what proves the link is alive. */
+        offset = state.upload.received;
+        attempts = 0;
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, Math.min(8000, 400 * 2 ** (attempts - 1))));
+      }
     }
     if (onProgress) onProgress(1);
     const done = await api('/api/uploads/' + id + '/finish', { method: 'POST', body: '{}' });
@@ -14604,8 +15424,43 @@
     S.pending = [];
   }
 
+  /* The real visible height, not `100vh`. Android's URL bar and the on-screen keyboard change
+     the viewport without firing a window resize on some WebViews, so the composer ended up
+     underneath the keyboard. visualViewport reports both, and the CSS uses --app-height. */
+  function bindViewport() {
+    const root = document.documentElement;
+    let frame = 0;
+    const apply = () => {
+      frame = 0;
+      const vv = window.visualViewport;
+      const height = vv ? vv.height : window.innerHeight;
+      if (height > 0) root.style.setProperty('--app-height', Math.round(height) + 'px');
+      const keyboard = !!(vv && window.innerHeight - vv.height > 120);
+      document.body.classList.toggle('keyboard-open', keyboard);
+      if (keyboard && document.activeElement === $('input')) {
+        const messages = $('messages');
+        if (messages) messages.scrollTop = messages.scrollHeight;
+      }
+    };
+    const schedule = () => {
+      if (frame) return;
+      frame = requestAnimationFrame(apply);
+    };
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', schedule);
+      window.visualViewport.addEventListener('scroll', schedule);
+    }
+    window.addEventListener('resize', schedule);
+    window.addEventListener('orientationchange', () => setTimeout(schedule, 140));
+    apply();
+  }
+
   function init() {
+    bindViewport();
     $('authForm').addEventListener('submit', submitAuth);
+    /* The gear on the login card opens Server connection before there is a session, which is
+       the only way a freshly installed APK can learn where the server is. */
+    if ($('authGear')) $('authGear').addEventListener('click', openServerConnection);
     document.querySelectorAll('#authTabs button').forEach((b) => {
       b.addEventListener('click', () => setAuthMode(b.dataset.mode));
     });

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Nest 4.2.0 — установка</title>
+<title>Nest 4.4.0 — установка</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -34,18 +34,20 @@
 </head>
 <body>
 <div class="wrap">
-  <h1><span>●</span> Nest 4.2.0</h1>
-  <p class="sub">Собранные приложения. Приложение — тонкая оболочка: оно открывает ваш сервер,
-     поэтому обновление сервера подхватывают все уже установленные копии.</p>
-  <p class="note">Версия оболочки <b>4.2.0</b>; сервер, к которому она подключается — <b>6.3.0</b>.
-     Номер у оболочки свой, потому что править её нужно только при смене нативного кода:
-     всё остальное приезжает с сервера.</p>
+  <h1><span>●</span> Nest 4.4.0</h1>
+  <p class="sub">Собранные приложения. Интерфейс лежит внутри пакета, поэтому окно и переписка
+     открываются сразу, даже на спящем сервере. Сервер нужен для синхронизации, звонков
+     и доставки новых сообщений.</p>
+  <p class="note">Версия оболочки <b>4.4.0</b>; сервер, к которому она подключается — <b>6.5.0</b>.
+     Номер у оболочки свой: интерфейс обновляется вместе с пакетом, а не подтягивается
+     с сервера, поэтому после изменений в UI поставьте новую сборку.</p>
 
   <div class="card">
     <h2>Адрес сервера</h2>
-    <p>Один адрес, зашитый в обе сборки:</p>
+    <p>Адрес по умолчанию, уже вписанный в сборки:</p>
     <div class="url">https://merry-squid-2022.a.tuna.free</div>
-    <p class="note">Менять ничего не нужно — приложение открывает его при запуске.</p>
+    <p class="note">Если сервер переехал, адрес меняется на экране подключения — вручную или
+       сканированием QR-кода из «Настроек» на другом устройстве.</p>
   </div>
 
   <img src="shots/app-desktop.png" alt="Nest — переписка" width="640" style="width:100%;height:auto;border-radius:14px;border:1px solid #1e2a37;margin:0 0 8px">
@@ -55,36 +57,52 @@
 
   <div class="card">
     <h2>Android</h2>
-    <p>APK для телефона. Открывает адрес выше сразу; если сервер не ответит — покажет экран,
-       где адрес можно вписать или поправить.</p>
-    <a class="dl" href="Nest-4.2.0-android.apk">Скачать APK · 4.9 МБ</a>
-    <div class="meta"><span>ru.newvisual.nest · 4.2.0 (40200) · minSdk 22 · targetSdk 34</span><span>debug-подпись</span></div>
+    <p>APK для телефона. Интерфейс внутри, поэтому запуск не ждёт сеть; адрес сервера
+       задаётся один раз или сканируется с QR-кода.</p>
+    <a class="dl" href="Nest-4.4.0-android.apk">Скачать APK · 4.8 МБ</a>
+    <div class="meta"><span>ru.newvisual.nest · 4.4.0 (40400) · minSdk 22 · targetSdk 34</span><span>debug-подпись</span></div>
+  </div>
+
+  <div class="card">
+    <h2>Windows — установщик</h2>
+    <p>Ставится в меню «Пуск», работает в трее, поддерживает уведомления и звонки.
+       Интерфейс внутри — сеть нужна только для данных.</p>
+    <a class="dl" href="Nest-4.4.0-win-x64-setup.exe">Скачать установщик · x64</a>
+    <div class="meta"><span>Windows 10/11 · Electron 31.7.7</span><span>выбор папки при установке</span></div>
+  </div>
+
+  <div class="card">
+    <h2>Windows — portable</h2>
+    <p>Один .exe без установки: удобно с флешки или если нет прав администратора.</p>
+    <a class="dl" href="Nest-4.4.0-win-x64-portable.exe">Скачать portable · x64</a>
+    <div class="meta"><span>Windows 10/11 · Electron 31.7.7</span><span>ничего не пишет в систему</span></div>
   </div>
 
   <div class="card">
     <h2>Linux — AppImage</h2>
-    <p>Один файл, ничего ставить не нужно. Адрес уже внутри.</p>
-    <a class="dl" href="Nest-4.2.0-linux-x86_64.AppImage">Скачать AppImage · 104 МБ</a>
+    <p>Один файл, ничего ставить не нужно. Интерфейс уже внутри.</p>
+    <a class="dl" href="Nest-4.4.0-linux-x86_64.AppImage">Скачать AppImage · 104 МБ</a>
     <div class="meta"><span>x86_64 · Electron 31.7.7</span><span>микрофон и камера разрешены</span></div>
-    <pre>chmod +x Nest-4.2.0-linux-x86_64.AppImage
-./Nest-4.2.0-linux-x86_64.AppImage</pre>
+    <pre>chmod +x Nest-4.4.0-linux-x86_64.AppImage
+./Nest-4.4.0-linux-x86_64.AppImage</pre>
   </div>
 
   <div class="card">
     <h2>Linux — .deb</h2>
     <p>Для Debian / Ubuntu / Mint, ставится в меню приложений и в трей.</p>
-    <a class="dl" href="Nest-4.2.0-linux-amd64.deb">Скачать .deb · 72 МБ</a>
-    <pre>sudo apt install ./Nest-4.2.0-linux-amd64.deb</pre>
+    <a class="dl" href="Nest-4.4.0-linux-amd64.deb">Скачать .deb · 72 МБ</a>
+    <pre>sudo apt install ./Nest-4.4.0-linux-amd64.deb</pre>
   </div>
 
   <div class="card">
     <h2>Первый запуск</h2>
-    <p>Ничего вводить не нужно: приложение сразу открывает адрес выше. Экран настройки
-       появляется только если сервер не ответил — с причиной и кнопкой «Забыть адрес»,
-       вместо пустого окна.</p>
+    <p>Интерфейс появляется сразу из пакета. Если сервер недоступен, приложение остаётся
+       рабочим: показывает сохранённые чаты и экран подключения с причиной и кнопкой
+       «Забыть адрес» — вместо пустого окна.</p>
     <img src="shots/desktop-setup.png" alt="Экран адреса сервера" style="width:100%;max-width:420px;height:auto;border-radius:12px;border:1px solid #1e2a37;display:block;margin:0 auto">
-    <p class="note" style="margin:12px 0 0">Адрес хранится в файле приложения, поэтому смена
-       туннеля — это правка поля, а не пересборка. Поле уже заполнено текущим адресом.</p>
+    <p class="note" style="margin:12px 0 0">Адрес хранится в настройках приложения, поэтому смена
+       туннеля — это правка поля или сканирование QR, а не пересборка. Поле уже заполнено
+       текущим адресом.</p>
   </div>
 
   <div class="card">
@@ -95,12 +113,13 @@
        пройдёт, она больше не появится.</p>
     <p class="note">Кнопка «Посетить» пять секунд неактивна, а шрифт страница грузит с
        внешнего сайта — на медленной связи это выглядит как «висит навсегда». В приложениях
-       (APK, AppImage, .deb) этой страницы нет вовсе: они сразу открывают сервер.</p>
+       (APK, установщик Windows, AppImage, .deb) этой страницы нет: интерфейс уже внутри,
+       к серверу идут только запросы данных и сокет.</p>
   </div>
 
   <div class="card">
     <h2>Android через adb</h2>
-    <pre>adb install -r Nest-4.2.0-android.apk</pre>
+    <pre>adb install -r Nest-4.4.0-android.apk</pre>
     <p class="note">Если ставите вручную: разрешите файловому менеджеру установку из неизвестных
       источников. Debug-подпись годится для личного использования; при переходе на release
       нужен свой keystore.</p>
