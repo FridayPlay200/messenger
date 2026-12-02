@@ -622,6 +622,60 @@ const silentMark = await page.evaluate(async () => {
 ok('the silent switch toggles on and resets after the send', silentMark.ok, JSON.stringify(silentMark));
 ok('a silent bubble carries the bell-off mark', silentMark.mark === true, String(silentMark.mark));
 
+/* The chat row advertises whether the other person has read your last message, the way
+   Telegram's tick sits beside the timestamp. It is rendered from the same `lastMessage` the
+   preview uses, so a row whose preview says "you wrote this" and whose tick says nothing is a
+   contradiction the product was shipping: `chatItemParts` looked up `.ci-ticks` and no code
+   ever created the span. */
+console.log('\n== the row reports whether your last message was read ==');
+{
+  await send(dm.id, { type: 'text', text: 'read receipt please' }, A.token);
+  await page.waitForTimeout(900);
+  const rowTick = async () => page.evaluate((chatId) => {
+    const row = document.querySelector('.chat-item[data-chat="' + chatId + '"]');
+    const t = row && row.querySelector('.ci-ticks');
+    if (!t) return { missing: 'span' };
+    const b = t.getBoundingClientRect();
+    return {
+      hidden: t.hidden,
+      icon: !!t.querySelector('svg'),
+      read: t.classList.contains('read'),
+      box: [Math.round(b.width), Math.round(b.height)],
+    };
+  }, String(dm.id));
+
+  const before = await rowTick();
+  ok('a sent message shows a tick', !before.missing && before.hidden === false && before.icon === true,
+    JSON.stringify(before));
+  ok('it is a single tick until it is read', before.read === false, JSON.stringify(before));
+
+  /* A second real client reads the chat. Nothing is faked: this is the same socket event the
+     phone receives when the other person opens the conversation. */
+  const ctxB = await browser.newContext({ viewport: { width: 420, height: 860 } });
+  const pageB = await ctxB.newPage();
+  await pageB.goto(R + '/', { waitUntil: 'domcontentloaded' });
+  await pageB.evaluate((t) => localStorage.setItem('nest_token', t), B.token);
+  await pageB.reload({ waitUntil: 'domcontentloaded' });
+  await pageB.waitForSelector('.chat-item', { timeout: 20000 });
+  await openChatById(pageB, dm.id);
+  await page.waitForTimeout(1600);
+
+  const after = await rowTick();
+  ok('reading it turns the tick double and accent-coloured',
+    after.read === true && after.icon === true, JSON.stringify(after));
+  ok('the row tick does not leave its column',
+    after.box && after.box[0] > 8 && after.box[0] < 24 && after.box[1] > 8,
+    JSON.stringify(after.box));
+  const ownB = await pageB.evaluate((chatId) => {
+    const row = document.querySelector('.chat-item[data-chat="' + chatId + '"]');
+    const t = row && row.querySelector('.ci-ticks');
+    return t ? { hidden: t.hidden } : { missing: true };
+  }, String(dm.id));
+  ok('the reader sees no tick for the writer\'s message', ownB.missing || ownB.hidden === true,
+    JSON.stringify(ownB));
+  await ctxB.close();
+}
+
 console.log('\n== errors ==');
 ok('no page errors', errors.length === 0, errors.join(' | '));
 

@@ -100,7 +100,8 @@ This plan closes the rest of the Telegram + Premium surface.
 | 6.1 | `enumerateDevices` + `devicechange` + native AudioManager | landed | [x] |
 | 6.2 | Earpiece/speaker/wired/BT + fallback | landed | [x] |
 | 6.3 | Lock-screen incoming call + Media Session | `public/app.js`, native bridge | [x] |
-| 6.4 | Group mesh, grid, active glow, flip, screen share, PiP; **in-call reactions** | `public/app.js` | [x] |
+| 6.4 | Group mesh, grid, active glow, flip, screen share; **in-call reactions** | `public/app.js` | [x] |
+| 6.4b | **Real Picture-in-Picture** — only the in-page `#pipCall` card exists. The browser PiP API (`requestPictureInPicture`, or a Document PiP window) and Android's native `PictureInPictureParams` are not wired, so leaving the app still drops the call view. | `public/app.js`, `MainActivity.kt` | [ ] |
 
 ## Section 7 — Phone hosting
 

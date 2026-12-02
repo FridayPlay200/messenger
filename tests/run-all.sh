@@ -16,7 +16,7 @@ if [ ! -d node_modules/playwright ] && [ ! -d node_modules ]; then
   echo "tests/node_modules is missing. Run: cd tests && npm i playwright && npx playwright install firefox"
   exit 2
 fi
-SUITES="${*:-apitest pollanon ui saved mobile audio call captest offline retry pollui avatars groupcall clearall update polish messaging profiles premium}"
+SUITES="${*:-apitest pollanon ui saved mobile audio call captest offline retry pollui avatars groupcall clearall update polish layout messaging profiles premium}"
 fails=0
 
 stop_server() {

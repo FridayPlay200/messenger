@@ -1891,6 +1891,13 @@
     top.appendChild(title);
     const time = document.createElement('div');
     time.className = 'ci-time';
+    /* Read receipt for *my* last message, the way Telegram shows it beside the timestamp. The
+       span was already looked up by chatItemParts but nothing ever created it, so a direct chat
+       never told you whether the other person had read what you sent until you opened it. */
+    const ticks = document.createElement('span');
+    ticks.className = 'ci-ticks';
+    ticks.hidden = true;
+    top.appendChild(ticks);
     top.appendChild(time);
     body.appendChild(top);
 
@@ -1967,6 +1974,24 @@
     p.time.classList.remove('count');
 
     if (p.time.textContent !== fmtListTime(chatStamp(c))) p.time.textContent = fmtListTime(chatStamp(c));
+
+    /* Read state of my own last message. Only a direct chat has a single recipient to report, and
+       only when the last message is mine: a pending upload or the other person's message carries
+       no receipt. Saved Messages has no recipient at all, so it gets no tick. */
+    if (p.ticks) {
+      const lm = c.lastMessage;
+      const mine = lm && lm.sender && lm.sender.id === S.me.id && !lm.pending;
+      const state = mine && c.type === 'dm' && !c.isSelf ? tickState(lm, c) : '';
+      p.ticks.hidden = !mine;
+      if (mine) {
+        const want = state === 'sent' ? 'check' : 'check-check';
+        if (p.ticks.dataset.tick !== want) {
+          p.ticks.dataset.tick = want;
+          p.ticks.innerHTML = icon(want);
+        }
+        p.ticks.classList.toggle('read', state === 'read');
+      }
+    }
 
     /* Online dot only for a 1:1 with a live peer. */
     const online = c.type === 'dm' && c.other && c.other.online;
@@ -4932,8 +4957,9 @@
     });
 
     /* On-device transcription lives under the player, and only for voice notes: a music track
-       is not something the browser's speech service can help with. */
-    if (opts.voice) addTranscribeButton(wrap, url);
+       is not something the browser's speech service can help with. A note that already carries
+       a transcript (recognised while it was recorded) shows it without asking again. */
+    if (opts.voice) addTranscribeButton(wrap, url, media && media.transcript);
     return wrap;
   }
 
@@ -5354,9 +5380,9 @@
       }, { threshold: 0.6 });
       io.observe(wrap);
     }
-    /* A video message carries speech too, and the browser can hear it. The audio element used
-       for recognition is the video's own soundtrack. */
-    addTranscribeButton(wrap, url, 'video');
+    /* A video message carries speech too. The note's soundtrack is routed into recognition as
+       a media track — no playback involved. */
+    addTranscribeButton(wrap, url, media && media.transcript);
     return wrap;
   }
 
@@ -5745,6 +5771,9 @@
       if (extra.width) params.set('width', String(extra.width));
       if (extra.height) params.set('height', String(extra.height));
       if (extra.waveform && extra.waveform.length) params.set('waveform', extra.waveform.join(','));
+      /* Recognised on this device while the note was recorded. Sent as a query parameter so the
+         single-shot route needs no second request; empty means "not transcribed". */
+      if (extra.transcript) params.set('transcript', String(extra.transcript).slice(0, 4000));
     }
     const res = await fetch('/api/chats/' + target + '/upload?' + params.toString(), {
       method: 'POST',
@@ -6906,6 +6935,11 @@
     rec.starting = false;
     rec.start = Date.now();
     pauseOtherPlayers(null);
+    /* Recognition listens to the same microphone the recorder is writing, so the note carries
+       its own transcript the moment it is sent. Started after `active` so a failure to start is
+       never mistaken for a failed recording; a null session simply means this engine or this
+       microphone cannot do it. */
+    rec.transcription = startLiveTranscription(stream);
     attachRecAnalyser(stream);
     watchRecLevels();
     if (rec.mode === 'video') {
@@ -6941,6 +6975,9 @@
     hideRecBar();
     $('recordBar').classList.remove('locked', 'starting');
 
+    /* Stop recognition before the tracks go away, so the last phrases are flushed into the
+       session rather than dropped with the stream. */
+    const transcript = stopLiveTranscription(rec.transcription);
     const stream = rec.camera || rec.stream;
     const videoTrack = stream && stream.getVideoTracks()[0];
     const settings = videoTrack ? videoTrack.getSettings() : {};
@@ -6968,6 +7005,7 @@
           width: side || settings.width || 480,
           height: side || settings.height || 480,
           ext,
+          transcript,
         });
       } else {
         if (blob.size < 1200) return toast('Recording too short');
@@ -6976,7 +7014,7 @@
         /* Voice sends immediately: there is nothing to review that the waveform in the chat
            does not already show. Only the video note gets a review screen, because its
            framing is worth one look before it is permanent. */
-        sendRecordedBlob(blob, 'voice', 'voice.' + ext, { duration: dur, waveform });
+        sendRecordedBlob(blob, 'voice', 'voice.' + ext, { duration: dur, waveform, transcript });
       }
     };
     try { recorder.stop(); } catch (e) { /* already stopped */ }
@@ -7031,6 +7069,7 @@
         duration: meta.duration,
         width: meta.width,
         height: meta.height,
+        transcript: meta.transcript,
       });
     };
     del.addEventListener('click', () => finish(false));
@@ -9267,26 +9306,110 @@
     }));
     card.appendChild(actions);
 
+    /* The photo gallery sits above the shared-media tabs, the way Telegram's profile shows the
+       album strip before the conversation history. Loaded separately because it is a different
+       permission (`photos`) from shared media, and a private gallery must not blank the tabs. */
+    const gallery = document.createElement('div');
+    gallery.className = 'profile-photos';
+    card.appendChild(gallery);
+    loadPhotoGallery(gallery, user.id, false);
+
     /* Shared media tabs. Empty tabs stay visible with a count so the layout never jumps. */
     const tabs = document.createElement('div');
     tabs.className = 'profile-tabs';
     const panes = document.createElement('div');
     panes.className = 'profile-media';
     const groups = [
-      ['photo', 'Photos'],
+      ['photo', 'Media'],
       ['video', 'Videos'],
-      ['voice', 'Voice'],
+      ['stories', 'Stories'],
       ['file', 'Files'],
+      ['music', 'Music'],
+      ['voice', 'Voice'],
+      ['gif', 'GIFs'],
+      ['links', 'Links'],
     ];
     let active = 'photo';
+    /* One place that answers "how many things are in this tab", so the label and the empty
+       state can never disagree. Links, stories and albums do not live under `media`. */
+    const countFor = (key) => {
+      if (key === 'links') return (data.links || []).length;
+      if (key === 'stories') return (data.stories || []).length;
+      return ((data.media && data.media[key]) || []).length;
+    };
+    const emptyText = (key) => (key === 'links' ? 'No links shared yet'
+      : key === 'stories' ? 'No profile stories'
+        : key === 'music' ? 'No music shared yet'
+          : 'Nothing shared yet');
     const renderPane = () => {
       tabs.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.k === active));
       panes.innerHTML = '';
+      if (active === 'links') {
+        const list = data.links || [];
+        if (!list.length) {
+          const p = document.createElement('p');
+          p.className = 'muted';
+          p.textContent = emptyText(active);
+          panes.appendChild(p);
+          return;
+        }
+        const wrap = document.createElement('div');
+        wrap.className = 'link-list';
+        for (const item of list) {
+          const a = document.createElement('a');
+          a.className = 'link-row';
+          a.href = item.url;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          /* The URL is shown, not a title: there is no crawler here, and inventing one would be
+             a lie about what the server knows. */
+          a.textContent = item.url.replace(/^https?:\/\//, '');
+          wrap.appendChild(a);
+        }
+        panes.appendChild(wrap);
+        return;
+      }
+      if (active === 'stories') {
+        const list = data.stories || [];
+        if (!list.length) {
+          const p = document.createElement('p');
+          p.className = 'muted';
+          p.textContent = emptyText(active);
+          panes.appendChild(p);
+          return;
+        }
+        const wrap = document.createElement('div');
+        wrap.className = 'highlight-grid';
+        for (const h of list) {
+          const cell = document.createElement('button');
+          cell.type = 'button';
+          cell.className = 'highlight-cell';
+          if (h.coverUrl) {
+            const img = document.createElement('img');
+            img.src = h.coverUrl;
+            img.alt = h.title;
+            img.loading = 'lazy';
+            cell.appendChild(img);
+          } else {
+            const ph = document.createElement('span');
+            ph.className = 'highlight-ph';
+            ph.textContent = '★';
+            cell.appendChild(ph);
+          }
+          const cap = document.createElement('span');
+          cap.textContent = h.title + (h.count ? ' · ' + h.count : '');
+          cell.appendChild(cap);
+          cell.addEventListener('click', () => { if (h.coverUrl) openLightbox(h.coverUrl); });
+          wrap.appendChild(cell);
+        }
+        panes.appendChild(wrap);
+        return;
+      }
       const items = (data.media && data.media[active]) || [];
       if (!items.length) {
         const p = document.createElement('p');
         p.className = 'muted';
-        p.textContent = 'Nothing shared yet';
+        p.textContent = emptyText(active);
         panes.appendChild(p);
         return;
       }
@@ -9296,7 +9419,7 @@
         const cell = document.createElement('button');
         cell.type = 'button';
         cell.className = 'media-cell';
-        if (active === 'photo') {
+        if (active === 'photo' || active === 'gif') {
           const img = document.createElement('img');
           img.src = item.url;
           img.loading = 'lazy';
@@ -9305,11 +9428,17 @@
           cell.addEventListener('click', () => openLightbox(item.url));
         } else {
           cell.innerHTML = '<svg class="ic"><use href="#i-' +
-            (active === 'video' ? 'video' : active === 'voice' ? 'mic' : 'file') + '"></use></svg>' +
+            (active === 'video' ? 'video' : active === 'voice' ? 'mic'
+              : active === 'music' ? 'music' : 'file') + '"></use></svg>' +
             '<span>' + esc(item.name || (active === 'voice' ? 'Voice message' : 'File')) + '</span>';
           cell.addEventListener('click', () => {
-            if (active === 'voice' || active === 'video') window.open(item.url, '_blank');
-            else downloadMedia(item.url, item.name);
+            /* Media opens in the same preview used inside a chat, so a voice note from the
+               profile plays with its waveform and speed control instead of a bare new tab. */
+            if (active === 'video' || active === 'voice' || active === 'music') {
+              openFilePreview({ media: Object.assign({ kind: active === 'music' ? 'audio' : active }, item) });
+            } else {
+              downloadMedia(item.url, item.name);
+            }
           });
         }
         grid.appendChild(cell);
@@ -9320,7 +9449,7 @@
       const b = document.createElement('button');
       b.type = 'button';
       b.dataset.k = key;
-      const count = ((data.media && data.media[key]) || []).length;
+      const count = countFor(key);
       b.textContent = label + (count ? ' · ' + count : '');
       b.addEventListener('click', () => { active = key; renderPane(); });
       tabs.appendChild(b);
@@ -13749,80 +13878,285 @@
   /* ------------------------------------------------------------------ */
   /* voice / video note transcription (on-device only)                   */
   /* ------------------------------------------------------------------ */
-  /* SpeechRecognition runs in the browser's own speech service. No audio is uploaded and no
-     server-side model is involved, which is the only kind of transcription this project
-     allows. Where the API is missing (Firefox, some Android WebViews) the button is not
-     offered at all rather than pretending. */
+  /* `SpeechRecognition` runs in the browser's own speech service. No audio is uploaded and no
+     server-side model is involved, which is the only kind of transcription this project allows.
+     Where the API is missing (Firefox, some Android WebViews) the button is not offered at all
+     rather than pretending.
+
+     `start()` has three shapes across engines, and the difference decides whether a finished
+     note can be transcribed at all:
+
+       start()        — live microphone
+       start(track)   — a MediaStreamTrack (the spec, Chrome 138+, Edge)
+       start(url)     — a Blob URL of an audio file (never standardised)
+
+     The previous implementation called `start()` and tried to hear the note through the
+     loudspeaker, with the media element marked `crossOrigin = 'anonymous'`. That flag sends no
+     credentials, `/media/:id` authenticates by cookie, so the GET answered 401, playback
+     errored, recognition heard silence and reported `network`. It also would have played the
+     recording out loud on a phone.
+
+     The fix routes the note's own audio into recognition as a live track:
+
+       <audio src=/media/x> → decodeAudio → AudioBufferSourceNode → MediaStreamTrack
+
+     Nothing is played through the speakers, nothing is uploaded, and the same path works for
+     received notes and for your own. The note being recorded right now is cheaper still: the
+     recorder's stream already carries a live audio track, so it needs no decoding at all. */
   function speechSupported() {
     return !!(window.SpeechRecognition || window.webkitSpeechRecognition);
   }
 
-  function transcribeAudio(url, kind) {
-    return new Promise((resolve, reject) => {
-      const Ctor = window.SpeechRecognition || window.webkitSpeechRecognition;
-      if (!Ctor) return reject(new Error('This browser cannot transcribe on-device'));
-      /* SpeechRecognition listens to the microphone, not to a file, so the honest way to
-         transcribe a received note is to play it while listening. That is what the button
-         does: it starts playback and recognition together and stitches the final results. */
-      const audio = kind === 'video' ? document.createElement('video') : new Audio(url);
-      if (kind === 'video') {
-        audio.src = url;
-        audio.playsInline = true;
-      }
-      audio.crossOrigin = 'anonymous';
+  /* Whether this engine accepts a supplied MediaStreamTrack. Probing with a silent track is the
+     exact call the real path makes, so the answer cannot be wrong in either direction. */
+  let speechTrackSupport = null;
+  function speechTrackSupported() {
+    if (speechTrackSupport !== null) return speechTrackSupport;
+    const Ctor = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!Ctor) return (speechTrackSupport = false);
+    let ctx;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      ctx = new AC();
+      const track = ctx.createMediaStreamDestination().stream.getAudioTracks()[0];
+      const probe = new Ctor();
+      probe.continuous = false;
+      probe.interimResults = false;
+      probe.addEventListener('error', () => {});
+      probe.addEventListener('end', () => {});
+      probe.start(track);
+      try { probe.abort(); } catch (e) { /* already aborted */ }
+      speechTrackSupport = true;
+    } catch (err) {
+      speechTrackSupport = false;
+    } finally {
+      try { if (ctx) ctx.close(); } catch (e) { /* already closed */ }
+    }
+    return speechTrackSupport;
+  }
+
+  /* Decode a compressed upload (opus/webm, AAC/mp4, …) into an AudioBuffer using the browser's
+     own decoder — no bundled codec, no server work. Null means the format is undecodable,
+     which is a real answer the caller can show. */
+  async function decodeAudio(arrayBuffer) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    const ctx = new AC();
+    try {
+      return await new Promise((resolve, reject) => {
+        /* Both signatures exist in the wild: the callback form (older Safari) and the promise
+           form. Supporting both keeps this one code path everywhere. */
+        let settled = false;
+        const ok = (b) => { if (!settled) { settled = true; resolve(b); } };
+        const bad = (e) => { if (!settled) { settled = true; reject(e); } };
+        try {
+          const p = ctx.decodeAudioData(arrayBuffer.slice(0), ok, bad);
+          if (p && typeof p.then === 'function') p.then(ok, bad);
+        } catch (err) { bad(err); }
+      });
+    } catch (err) {
+      return null;
+    } finally {
+      try { ctx.close(); } catch (e) { /* already closed */ }
+    }
+  }
+
+  /* Decoded audio → a MediaStreamTrack, so recognition hears the note itself rather than the
+     loudspeaker. The returned `stop()` releases the source and the context. */
+  function trackFromBuffer(decoded) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    const ctx = new AC();
+    const dest = ctx.createMediaStreamDestination();
+    const src = ctx.createBufferSource();
+    src.buffer = decoded;
+    src.connect(dest);
+    src.start(0);
+    return {
+      track: dest.stream.getAudioTracks()[0],
+      stop() {
+        try { src.stop(); } catch (e) { /* already ended */ }
+        try { ctx.close(); } catch (e) { /* already closed */ }
+      },
+    };
+  }
+
+  /* Live capture while recording. A note recognised as it is spoken needs no decode, no fetch
+     and no playback, and the transcript is ready the moment the note is sent — the only path
+     that works on engines which cannot recognise a finished file. */
+  function startLiveTranscription(stream) {
+    const Ctor = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!Ctor) return null;
+    const track = stream && stream.getAudioTracks ? stream.getAudioTracks()[0] : null;
+    if (!track) return null;
+    const session = { text: '', error: null, rec: null };
+    try {
       const rec = new Ctor();
       rec.continuous = true;
       rec.interimResults = false;
       rec.lang = navigator.language || 'en-US';
-      let text = '';
+      rec.addEventListener('result', (event) => {
+        for (let i = event.resultIndex; i < event.results.length; i += 1) {
+          if (event.results[i].isFinal) session.text += event.results[i][0].transcript + ' ';
+        }
+      });
+      rec.addEventListener('error', (event) => {
+        /* Silence while recording is normal — the user may not have spoken yet. Only a hard
+           failure is remembered, so a sent note can explain why it has no transcript. */
+        const code = event.error || '';
+        if (code && code !== 'no-speech' && code !== 'aborted') session.error = code;
+      });
+      rec.start(track);
+      session.rec = rec;
+      return session;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function stopLiveTranscription(session) {
+    if (!session) return '';
+    try { if (session.rec) session.rec.stop(); } catch (e) { /* already stopped */ }
+    return String(session.text || '').trim();
+  }
+
+  /* Recognise a track, resolving with the transcript. One async function with a single
+     settlor: the previous chain had three, which is how a plain 401 on the media request came
+     out as "network" from the speech service. */
+  function recogniseTrack(makeTrack, seconds) {
+    const Ctor = window.SpeechRecognition || window.webkitSpeechRecognition;
+    return new Promise((resolve, reject) => {
+      let handle = null;
+      try { handle = makeTrack(); } catch (err) { return reject(new Error('Could not prepare the audio')); }
+      const rec = new Ctor();
       let settled = false;
-      const finish = (err) => {
+      let text = '';
+      const done = (err) => {
         if (settled) return;
         settled = true;
-        try { rec.stop(); } catch (e) { /* ignore */ }
-        try { audio.pause(); } catch (e) { /* ignore */ }
+        try { rec.stop(); } catch (e) { /* already stopped */ }
+        try { handle.stop(); } catch (e) { /* already stopped */ }
         if (err) reject(err);
         else resolve(text.trim());
       };
+      rec.continuous = true;
+      rec.interimResults = false;
+      rec.lang = navigator.language || 'en-US';
       rec.addEventListener('result', (event) => {
         for (let i = event.resultIndex; i < event.results.length; i += 1) {
           if (event.results[i].isFinal) text += event.results[i][0].transcript + ' ';
         }
       });
       rec.addEventListener('error', (event) => {
-        /* `no-speech` and `aborted` mean the service heard silence or the user navigated away;
-           surfacing them as a failure over an empty transcript is misleading. */
         const code = event.error || '';
-        if (code === 'no-speech' || code === 'aborted') return finish(null);
-        finish(new Error(code === 'not-allowed' ? 'Microphone access was blocked' : 'Transcription failed: ' + code));
+        /* Silence and a deliberate stop are not failures. */
+        if (code === 'no-speech' || code === 'aborted') return done(null);
+        if (code === 'not-allowed') return done(new Error('Microphone access was blocked'));
+        if (code === 'network') {
+          return done(new Error('The speech service is unreachable. It needs a connection, but your audio never leaves the device.'));
+        }
+        done(new Error('Transcription failed: ' + code));
       });
-      rec.addEventListener('end', () => finish(null));
-      audio.addEventListener('ended', () => finish(null));
-      audio.play().then(() => rec.start()).catch((err) => finish(err));
+      rec.addEventListener('end', () => done(null));
+      try {
+        rec.start(handle.track);
+      } catch (err) {
+        return done(new Error('This browser cannot transcribe a finished recording'));
+      }
+      /* Nothing in the API reports progress, and a note that ends in silence never fires
+         `result`. Bound the wait by the audio's own length so the button cannot hang. */
+      setTimeout(() => done(null), (Math.max(5, Math.ceil(seconds || 5)) + 4) * 1000);
     });
   }
 
-  function addTranscribeButton(playerWrap, url, kind) {
-    if (!speechSupported()) return;
+  /* Transcribe an already-sent note. Voice notes and video messages are treated identically:
+     both carry one audio track and the video track is simply ignored, so there is no `kind`
+     parameter to get wrong. */
+  async function transcribeAudio(url) {
+    const Ctor = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!Ctor) throw new Error('This browser cannot transcribe on-device');
+    if (!speechTrackSupported()) {
+      throw new Error('This browser can only transcribe while you record, not a finished note.');
+    }
+    /* `credentials: 'include'` is the whole point: /media authenticates with an HttpOnly cookie,
+       so an anonymous request is a 401, which the old code reported as "network". */
+    let res;
+    try {
+      res = await fetch(url, { credentials: 'include' });
+    } catch (err) {
+      throw new Error('Could not load the recording — check the connection');
+    }
+    if (!res.ok) {
+      throw new Error(res.status === 401 || res.status === 403
+        ? 'Sign in again to transcribe'
+        : 'Could not load the recording (' + res.status + ')');
+    }
+    if (!(window.AudioContext || window.webkitAudioContext)) {
+      throw new Error('This browser cannot decode audio');
+    }
+    const decoded = await decodeAudio(await res.arrayBuffer());
+    if (!decoded || !decoded.length) throw new Error('This browser cannot decode this recording');
+    return recogniseTrack(() => trackFromBuffer(decoded), decoded.duration);
+  }
+
+  function addTranscribeButton(playerWrap, url, existing) {
     const row = document.createElement('div');
     row.className = 'transcribe-row';
+    const out = document.createElement('div');
+    out.className = 'transcribe-out';
+    out.hidden = true;
+    /* A note recorded on a microphone-capable device already has its transcript stored on the
+       media row, so it appears immediately and identically for every member — including one on
+       Firefox, which has no SpeechRecognition at all. The button then becomes "show" rather
+       than "transcribe", and re-running is offered only where it can work. */
+    if (existing) {
+      out.hidden = false;
+      out.textContent = existing;
+      playerWrap.appendChild(out);
+      /* An empty control row would still cost its padding, so the row is only added when there
+         is something to put in it. On Firefox — no recogniser at all — the stored transcript
+         simply appears and the note has no controls. */
+      if (!speechTrackSupported()) return;
+      const again = document.createElement('button');
+      again.type = 'button';
+      again.className = 'transcribe-btn';
+      again.innerHTML = icon('text') + '<span>Transcribe again</span>';
+      again.title = 'Runs recognition on this device. Nothing is uploaded.';
+      again.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        again.disabled = true;
+        again.querySelector('span').textContent = 'Listening…';
+        try {
+          const text = await transcribeAudio(url);
+          out.textContent = text || existing;
+        } catch (err) {
+          toast(err.message);
+        } finally {
+          again.querySelector('span').textContent = 'Transcribe again';
+          again.disabled = false;
+        }
+      });
+      row.appendChild(again);
+      playerWrap.appendChild(row);
+      return;
+    }
+    /* No stored transcript and no engine that can read a finished file: say so instead of
+       showing a button that is guaranteed to fail. Everything recorded in this browser on this
+       device from now on carries its own transcript, so the state is not permanent. */
+    if (!speechSupported() || !speechTrackSupported()) return;
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'transcribe-btn';
     b.innerHTML = icon('text') + '<span>Transcribe</span>';
     b.title = 'Transcribes with the browser\'s own speech service. Nothing is uploaded.';
-    const out = document.createElement('div');
-    out.className = 'transcribe-out';
-    out.hidden = true;
     b.addEventListener('click', async (e) => {
       e.stopPropagation();
       b.disabled = true;
       b.querySelector('span').textContent = 'Listening…';
       try {
-        /* SpeechRecognition only listens to a microphone, never to a file, so received audio is
-           played aloud while it listens. The element is muted-by-proximity rather than by
-           volume: muting it would also mute the microphone feed on some laptops. */
-        const text = await transcribeAudio(url, kind);
+        /* The note's audio is routed into recognition as a media track, not played aloud:
+           see transcribeAudio. Playback would be audible on a phone and would make the
+           transcript depend on the speaker and the room. */
+        const text = await transcribeAudio(url);
         out.hidden = false;
         out.textContent = text || 'Nothing recognizable was heard.';
         b.querySelector('span').textContent = 'Transcribe again';
@@ -13865,6 +14199,7 @@
         width: extra && extra.width,
         height: extra && extra.height,
         waveform: extra && extra.waveform,
+        transcript: extra && extra.transcript,
       }),
     });
     const id = init.upload.id;
@@ -14117,6 +14452,8 @@
     }
     const grid = document.createElement('div');
     grid.className = 'photo-grid';
+    /* The newest photo is first. A synthesised entry (`isAvatar`) has id 0: it is the current
+       avatar as the server reports it, and deleting it clears the avatar instead of 404ing. */
     for (const p of data.photos) {
       const cell = document.createElement('div');
       cell.className = 'photo-cell';

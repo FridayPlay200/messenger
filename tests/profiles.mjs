@@ -424,6 +424,14 @@ console.log('\n== an extreme avatar fills its circle at every size ==');
   });
   const upBody = await up.json();
   ok('a tall photo is accepted', up.status === 200 && !!upBody.user.avatarUrl, 'status ' + up.status);
+  /* B gets the same extreme photo. A direct chat shows the *other* person's avatar, so opening
+     the DM as A is the only way to reach a profile sheet whose host is `.avatar xl`. */
+  const upB = await fetch(R + '/api/me/avatar', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + B.token, 'Content-Type': 'image/png' },
+    body: png(500, 700),
+  });
+  ok('a 500x700 avatar is accepted for the other side', upB.status === 200, 'status ' + upB.status);
   /* Give the group a photo too, so the chat row and the open-chat header are measured on a
      real image. A DM refuses one by design — it shows the other person's photo instead. */
   const chatAv = await fetch(R + '/api/chats/' + grp.id + '/avatar', {
@@ -482,6 +490,43 @@ console.log('\n== an extreme avatar fills its circle at every size ==');
   ok('the header avatar fills its circle exactly',
     !header.missing && header.box[0] === header.img[0] && header.box[1] === header.img[1] && header.overflow === false,
     JSON.stringify(header));
+
+  /* The profile sheet avatar regressed on its own line: `.avatar.xl` is `display: grid`, so a
+     percentage height on the image resolved against an indefinite grid track, computed to
+     `auto`, and the photo's own aspect ratio won — a 500×700 picture measured 68×95 inside the
+     68 px circle. The severity is that it is the same bug the button fix was supposed to cover,
+     in a host that is not a button, which is why the checked rule is now `.avatar img` rather
+     than `button.avatar img`. */
+  /* The sheet belongs to a person, so the DM has to be the open chat: on a group the header
+     avatar opens the group's info instead. */
+  await page.evaluate((chatId) => {
+    const item = Array.from(document.querySelectorAll('.chat-item')).find((x) => x.dataset.chat === String(chatId));
+    if (item) item.click();
+  }, String(dm.id));
+  await page.waitForTimeout(900);
+  await page.evaluate(() => {
+    const head = document.getElementById('chatAvatar');
+    if (head) head.click();
+  });
+  await page.waitForSelector('#modal .profile-head .avatar', { timeout: 15000 });
+  const sheetAvatar = await page.evaluate(() => {
+    const host = document.querySelector('#modal .profile-head .avatar');
+    if (!host) return { missing: 'host' };
+    const img = host.querySelector('img');
+    if (!img) return { missing: 'img' };
+    const b = host.getBoundingClientRect();
+    const r = img.getBoundingClientRect();
+    return {
+      box: [Math.round(b.width), Math.round(b.height)],
+      img: [Math.round(r.width), Math.round(r.height)],
+      display: getComputedStyle(img).position,
+    };
+  });
+  ok('the profile sheet avatar fills its circle exactly',
+    !sheetAvatar.missing && sheetAvatar.box[0] === sheetAvatar.img[0] && sheetAvatar.box[1] === sheetAvatar.img[1],
+    JSON.stringify(sheetAvatar));
+  ok('the avatar image is positioned, not percentage-sized in a grid host',
+    sheetAvatar.display === 'absolute', JSON.stringify(sheetAvatar));
 }
 
 console.log('\n== errors ==');

@@ -348,7 +348,7 @@ the **server**, `mobile/package.json` and `desktop/package.json` are the **shell
 only needs a rebuild when native code changes — the web app it shows comes from the server —
 so the pair moves independently. `tools/pack-apps.sh` names each artifact after the shell
 that produced it and prints both numbers, which is why a release is `Nest-4.2.0-*.apk`
-against a `6.2.0` server.
+against a `6.3.0` server.
 Android builds need a JDK 17 and the Android SDK, so do this on a computer, not in Termux.
 Set `server.url` in `mobile/capacitor.config.json` to your public address first. Details:
 [`mobile/README.md`](mobile/README.md).
@@ -763,6 +763,17 @@ means a package that is present but cannot be run and is a different problem. In
 while the server is already running is fine — a failed probe is retried every minute, so new
 media gets a thumbnail without a restart. Media uploaded in the meantime is not lost: the
 first `?thumb=1` request after ffmpeg starts working generates it.
+
+**"Transcription failed: network" on a voice note** — transcription runs in the browser's own
+speech service; nothing is uploaded. It needs the browser's speech backend, which is online, and
+the note's audio has to be decodable by the browser (`opus`/`webm`, `m4a`/AAC, `wav` all are).
+A note recorded in this app now carries its transcript from the moment it is spoken: the
+recogniser listens to the same microphone track the recorder writes, so the text is stored on
+the message and appears for everyone, including on a browser that cannot transcribe at all.
+Received notes are transcribed on demand by decoding the file and feeding the track to the
+recogniser — never by playing it out loud. If the button says "This browser can only transcribe
+while you record", that engine (Firefox today) has no support for recognising a supplied track;
+notes recorded there still get a transcript.
 
 **The speaker button is missing in a call** — the browser cannot switch audio outputs
 (`setSinkId` unsupported, common on iOS). Use the phone's own output control.

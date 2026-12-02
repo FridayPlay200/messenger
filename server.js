@@ -695,6 +695,9 @@ CREATE TABLE IF NOT EXISTS upload_sessions (
   width      INTEGER,
   height     INTEGER,
   waveform   TEXT,
+  /* On-device transcript, captured while the note is recorded. Kept on the session so a note
+     that is chunked across a reconnect still carries its text when it finishes. */
+  transcript TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -811,6 +814,12 @@ try { db.exec('ALTER TABLE polls ADD COLUMN close_at INTEGER'); } catch (err) { 
 /* Spoiler media: a photo that stays blurred until tapped, separate from a spoiler text span. */
 try { db.exec('ALTER TABLE media ADD COLUMN spoiler INTEGER NOT NULL DEFAULT 0'); } catch (err) { /* already present */ }
 try { db.exec('ALTER TABLE media ADD COLUMN thumb_path TEXT'); } catch (err) { /* already present */ }
+/* A transcript produced by the recorder's device (SpeechRecognition listens while the note is
+   spoken). Stored on the media row so every member sees it without re-running recognition, and
+   so a note sent from a phone shows its text on a desktop browser that cannot transcribe. */
+try { db.exec('ALTER TABLE media ADD COLUMN transcript TEXT'); } catch (err) { /* already present */ }
+/* A resumable upload records the same transcript so a chunked voice note keeps its text. */
+try { db.exec('ALTER TABLE upload_sessions ADD COLUMN transcript TEXT'); } catch (err) { /* already present */ }
 /* The album a scheduled message belongs to, so a batch keeps its grouping when it fires. */
 try { db.exec('ALTER TABLE scheduled_messages ADD COLUMN album_id TEXT'); } catch (err) { /* already present */ }
 try { db.exec('ALTER TABLE scheduled_messages ADD COLUMN view_once INTEGER NOT NULL DEFAULT 0'); } catch (err) { /* already present */ }
@@ -1712,6 +1721,9 @@ function serializeMessage(row, viewerId) {
           width: media.width,
           height: media.height,
           waveform,
+          /* Recognised on the sending device while the note was recorded. Null means "not
+             transcribed yet", which the client fills in when its own browser can do it. */
+          transcript: media.transcript || null,
           /* A poster exists, so the client can paint the bubble before the full frame loads.
              Absent (null) means "ask the original", which is also what a missing ffmpeg gives. */
           thumbUrl: media.thumb_path ? '/media/' + media.id + '?thumb=1' : null,
@@ -2566,6 +2578,10 @@ app.post(
           .map((v) => Math.max(0, Math.min(100, Math.round(Number(v) || 0))))
         : [];
       const waveformJson = waveform.length ? JSON.stringify(waveform) : null;
+      /* The recorder can transcribe the note on-device while it is being spoken. It is sent
+         with the upload so every member sees the text; an empty or oversized value is dropped
+         rather than stored. */
+      const transcript = cleanText(req.query.transcript, 4000) || null;
 
       if (!mime || mime === 'application/octet-stream') {
         return res.status(415).json({ error: 'Missing content type' });
@@ -2584,8 +2600,8 @@ app.post(
       const id = crypto.randomBytes(16).toString('hex');
       storeMedia(id, kind, buf);
       db.prepare(
-        'INSERT INTO media(id,owner_id,kind,mime,size,name,duration,width,height,waveform,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)'
-      ).run(id, req.user.id, kind, mime, buf.length, name, duration || null, width || null, height || null, waveformJson, now());
+        'INSERT INTO media(id,owner_id,kind,mime,size,name,duration,width,height,waveform,transcript,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)'
+      ).run(id, req.user.id, kind, mime, buf.length, name, duration || null, width || null, height || null, waveformJson, transcript, now());
       const stored = db.prepare('SELECT * FROM media WHERE id = ?').get(id);
       scheduleThumbnail(stored);
 
@@ -2600,6 +2616,7 @@ app.post(
           width: width || null,
           height: height || null,
           waveform: waveform.length ? waveform : null,
+          transcript,
         },
       });
     } catch (err) {
@@ -2966,10 +2983,34 @@ app.post(
       db.prepare(
         'INSERT INTO media(id,owner_id,kind,mime,size,name,created_at) VALUES(?,?,?,?,?,?,?)'
       ).run(id, req.user.id, 'image', mime, buf.length, 'avatar', now());
-      db.prepare('UPDATE users SET avatar_media_id = ? WHERE id = ?').run(id, req.user.id);
+      tx(() => {
+        db.prepare('UPDATE users SET avatar_media_id = ? WHERE id = ?').run(id, req.user.id);
+        /* A new avatar is a new profile photo. Telegram lists it in the gallery, and keeping the
+           two in sync here is what stops a profile from showing a picture the gallery denies.
+           Re-uploading the *same* media (the editor re-submits on retry) must move it to the
+           front rather than add a second copy of one picture. */
+        const existing = db.prepare('SELECT id FROM user_photos WHERE user_id = ? AND media_id = ?')
+          .get(req.user.id, id);
+        if (existing) {
+          db.prepare('UPDATE user_photos SET position = position + 1 WHERE user_id = ?').run(req.user.id);
+          db.prepare('UPDATE user_photos SET position = 0 WHERE id = ?').run(existing.id);
+          return;
+        }
+        const count = db.prepare('SELECT COUNT(*) AS c FROM user_photos WHERE user_id = ?').get(req.user.id).c;
+        if (count >= 12) {
+          /* Drop the oldest rather than refuse: an avatar change must never fail because the
+             gallery is full. */
+          db.prepare(
+            'DELETE FROM user_photos WHERE user_id = ? AND id = (SELECT id FROM user_photos WHERE user_id = ? ORDER BY position DESC, id DESC LIMIT 1)'
+          ).run(req.user.id, req.user.id);
+        }
+        db.prepare('UPDATE user_photos SET position = position + 1 WHERE user_id = ?').run(req.user.id);
+        db.prepare('INSERT INTO user_photos(user_id,media_id,position,created_at) VALUES(?,?,0,?)')
+          .run(req.user.id, id, now());
+      });
       const updated = publicUser(userById(req.user.id));
       io.emit('user:updated', updated);
-      res.json({ user: updated });
+      res.json({ user: updated, photos: userPhotos(req.user.id) });
     } catch (err) {
       console.error('[avatar]', err);
       res.status(500).json({ error: 'Upload failed' });
@@ -3164,10 +3205,18 @@ app.get('/api/users', requireAuth, (req, res) => {
    an ordered list; uploading prepends, and deleting the one that is currently the avatar
    promotes the next. */
 function userPhotos(userId) {
-  return db
+  const rows = db
     .prepare('SELECT * FROM user_photos WHERE user_id = ? ORDER BY position ASC, id ASC')
     .all(userId)
     .map((p) => ({ id: p.id, mediaId: p.media_id, url: '/media/' + p.media_id, createdAt: p.created_at }));
+  /* The current avatar is a profile photo even when it never went through the gallery: an
+     avatar set before this table existed, or set through the avatar route. Without this the
+     gallery looked empty on a profile that clearly had a picture — the exact report. */
+  const me = db.prepare('SELECT avatar_media_id FROM users WHERE id = ?').get(userId);
+  if (me && me.avatar_media_id && !rows.some((p) => p.mediaId === me.avatar_media_id)) {
+    rows.unshift({ id: 0, mediaId: me.avatar_media_id, url: '/media/' + me.avatar_media_id, createdAt: null, isAvatar: true });
+  }
+  return rows;
 }
 
 app.get('/api/users/:id/photos', requireAuth, (req, res) => {
@@ -3185,13 +3234,21 @@ app.post('/api/me/photos', requireAuth, (req, res) => {
   if (!media || media.owner_id !== req.user.id || media.kind !== 'image') {
     return res.status(400).json({ error: 'Photo must be an image you uploaded' });
   }
+  /* Re-linking a picture that is already in the gallery moves it to the front instead of
+     inserting a second row: the same image listed twice is a duplicate the user cannot tell
+     apart, and it would also eat one of the twelve slots. */
+  const existing = db.prepare('SELECT id FROM user_photos WHERE user_id = ? AND media_id = ?')
+    .get(req.user.id, mediaId);
   const count = db.prepare('SELECT COUNT(*) AS c FROM user_photos WHERE user_id = ?').get(req.user.id).c;
-  if (count >= 12) return res.status(400).json({ error: 'A profile keeps up to 12 photos' });
+  if (!existing && count >= 12) return res.status(400).json({ error: 'A profile keeps up to 12 photos' });
   /* Newest first: shift everyone down, put this at 0. */
   tx(() => {
     db.prepare('UPDATE user_photos SET position = position + 1 WHERE user_id = ?').run(req.user.id);
-    db.prepare('INSERT INTO user_photos(user_id,media_id,position,created_at) VALUES(?,?,0,?)')
-      .run(req.user.id, mediaId, now());
+    if (existing) db.prepare('UPDATE user_photos SET position = 0 WHERE id = ?').run(existing.id);
+    else {
+      db.prepare('INSERT INTO user_photos(user_id,media_id,position,created_at) VALUES(?,?,0,?)')
+        .run(req.user.id, mediaId, now());
+    }
     /* The newest photo becomes the avatar automatically, like Telegram. */
     db.prepare('UPDATE users SET avatar_media_id = ? WHERE id = ?').run(mediaId, req.user.id);
   });
@@ -3202,6 +3259,14 @@ app.post('/api/me/photos', requireAuth, (req, res) => {
 
 app.delete('/api/me/photos/:id', requireAuth, (req, res) => {
   const pid = Number(req.params.id);
+  /* `id: 0` is the synthesised entry for an avatar that never went through the gallery. Deleting
+     it means "remove the picture", which is a legitimate action and must not 404. */
+  if (pid === 0) {
+    db.prepare('UPDATE users SET avatar_media_id = NULL WHERE id = ?').run(req.user.id);
+    const updated = publicUser(userById(req.user.id));
+    io.emit('user:updated', updated);
+    return res.json({ user: updated, photos: userPhotos(req.user.id) });
+  }
   const row = db.prepare('SELECT * FROM user_photos WHERE id = ? AND user_id = ?').get(pid, req.user.id);
   if (!row) return res.status(404).json({ error: 'Photo not found' });
   db.prepare('DELETE FROM user_photos WHERE id = ?').run(pid);
@@ -3799,8 +3864,8 @@ app.post('/api/uploads', requireAuth, (req, res) => {
   const id = crypto.randomBytes(16).toString('hex');
   fs.writeFileSync(partialPath(id), Buffer.alloc(0));
   db.prepare(
-    `INSERT INTO upload_sessions(id,user_id,chat_id,kind,mime,name,total,received,duration,width,height,waveform,created_at,updated_at)
-     VALUES(?,?,?,?,?,?,?,0,?,?,?,?,?,?)`
+    `INSERT INTO upload_sessions(id,user_id,chat_id,kind,mime,name,total,received,duration,width,height,waveform,transcript,created_at,updated_at)
+     VALUES(?,?,?,?,?,?,?,0,?,?,?,?,?,?,?)`
   ).run(
     id, req.user.id, req.body.chatId ? Number(req.body.chatId) : null, kind, mime,
     cleanText(req.body.name, 120).replace(/[\/\\]/g, '_') || 'file', total,
@@ -3808,6 +3873,7 @@ app.post('/api/uploads', requireAuth, (req, res) => {
     Math.max(0, Math.min(20000, Number(req.body.width) || 0)) || null,
     Math.max(0, Math.min(20000, Number(req.body.height) || 0)) || null,
     Array.isArray(req.body.waveform) ? JSON.stringify(req.body.waveform.slice(0, 160)) : null,
+    cleanText(req.body.transcript, 4000) || null,
     now(), now()
   );
   res.json({ upload: { id, received: 0, total } });
@@ -3851,11 +3917,11 @@ app.post('/api/uploads/:id/finish', requireAuth, (req, res) => {
   const dir = MEDIA_KINDS.includes(session.kind) ? path.join(MEDIA_DIR, session.kind) : MEDIA_DIR;
   fs.renameSync(file, path.join(dir, id));
   db.prepare(
-    'INSERT INTO media(id,owner_id,kind,mime,size,name,duration,width,height,waveform,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)'
+    'INSERT INTO media(id,owner_id,kind,mime,size,name,duration,width,height,waveform,transcript,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)'
   ).run(
     id, req.user.id, session.kind, session.mime, session.total, session.name,
     session.duration || null, session.width || null, session.height || null,
-    session.waveform || null, now()
+    session.waveform || null, session.transcript || null, now()
   );
   db.prepare('DELETE FROM upload_sessions WHERE id = ?').run(session.id);
   scheduleThumbnail(db.prepare('SELECT * FROM media WHERE id = ?').get(id));
@@ -3870,6 +3936,7 @@ app.post('/api/uploads/:id/finish', requireAuth, (req, res) => {
       width: session.width || null,
       height: session.height || null,
       waveform: session.waveform ? JSON.parse(session.waveform) : null,
+      transcript: session.transcript || null,
     },
   });
 });
@@ -5068,31 +5135,94 @@ app.get('/api/users/:id', requireAuth, (req, res) => {
     .all(req.user.id, id);
   const dm = shared.find((c) => c.type === 'dm') || null;
 
-  /* Shared media across the chats both people belong to, grouped for the profile tabs. */
+  /* Shared media across the chats both people belong to, grouped for the profile tabs.
+     Voice notes and music are separate tabs in Telegram, so `kind` decides between them rather
+     than routing every audio file into Voice. */
   const mediaRows = db
     .prepare(
-      `SELECT m.kind, m.id, m.mime, m.name, m.duration, msg.created_at
+      `SELECT m.kind, m.id, m.mime, m.name, m.duration, m.waveform, msg.created_at
          FROM messages msg
          JOIN media m ON m.id = msg.media_id
          JOIN chat_members cm ON cm.chat_id = msg.chat_id AND cm.user_id = ?
         WHERE msg.sender_id = ? AND msg.deleted_at IS NULL
-        ORDER BY msg.created_at DESC LIMIT 120`
+        ORDER BY msg.created_at DESC LIMIT 400`
     )
     .all(req.user.id, id);
-  const bucket = { photo: [], video: [], voice: [], file: [] };
+  const bucket = { photo: [], video: [], voice: [], music: [], gif: [], file: [] };
+  /* `gif` is a stored kind of its own, and an animated GIF can also arrive as an ordinary image
+     upload, so the mime decides as well as the kind. Order matters: GIF is checked before the
+     plain image branch, or every animation lands in Photos. */
+  const bucketOf = (kind, mime) => {
+    if (kind === 'gif' || mime === 'image/gif') return 'gif';
+    if (kind === 'sticker' || kind === 'image') return 'photo';
+    if (kind === 'video' || kind === 'video_note') return 'video';
+    if (kind === 'voice') return 'voice';
+    if (kind === 'audio') return 'music';
+    return 'file';
+  };
   for (const row of mediaRows) {
-    const key = row.kind === 'image' || row.kind === 'sticker' ? 'photo'
-      : row.kind === 'video' || row.kind === 'video_note' ? 'video'
-        : row.kind === 'voice' || row.kind === 'audio' ? 'voice' : 'file';
+    const key = bucketOf(row.kind, String(row.mime || ''));
     if (bucket[key].length < 48) {
-      bucket[key].push({ id: row.id, url: '/media/' + row.id, kind: row.kind, mime: row.mime, name: row.name, duration: row.duration, createdAt: row.created_at });
+      bucket[key].push({
+        id: row.id, url: '/media/' + row.id, kind: row.kind, mime: row.mime,
+        name: row.name, duration: row.duration, createdAt: row.created_at,
+      });
     }
   }
+
+  /* Links the person posted in a chat the viewer also belongs to. Taken from the stored
+     entities so a formatted `[label](url)` counts too, and de-duplicated by URL so one link
+     reposted five times is one row. */
+  const links = [];
+  const seenLinks = new Set();
+  const linkRows = db
+    .prepare(
+      `SELECT msg.text, msg.entities, msg.created_at
+         FROM messages msg
+         JOIN chat_members cm ON cm.chat_id = msg.chat_id AND cm.user_id = ?
+        WHERE msg.sender_id = ? AND msg.deleted_at IS NULL AND msg.type = 'text'
+        ORDER BY msg.created_at DESC LIMIT 200`
+    )
+    .all(req.user.id, id);
+  for (const row of linkRows) {
+    let ents = null;
+    if (row.entities) { try { ents = JSON.parse(row.entities); } catch (err) { ents = null; } }
+    const found = [];
+    if (Array.isArray(ents)) {
+      for (const e of ents) {
+        if (e && e.type === 'link' && e.url) found.push(String(e.url));
+      }
+    }
+    if (!found.length) {
+      const re = /https?:\/\/[^\s<>"')]+/g;
+      let hit;
+      while ((hit = re.exec(String(row.text || ''))) !== null) found.push(hit[0]);
+    }
+    for (const url of found) {
+      if (seenLinks.has(url) || links.length >= 48) continue;
+      seenLinks.add(url);
+      links.push({ url, createdAt: row.created_at });
+    }
+  }
+
+  /* Highlights (permanent stories) belong on the profile, so they get their own tab. */
+  const stories = db
+    .prepare('SELECT * FROM story_highlights WHERE user_id = ? ORDER BY created_at DESC LIMIT 24')
+    .all(id)
+    .map((h) => ({
+      id: h.id,
+      title: h.title,
+      coverUrl: h.cover_media_id ? '/media/' + h.cover_media_id : null,
+      count: db.prepare('SELECT COUNT(*) AS c FROM story_highlight_items WHERE highlight_id = ?').get(h.id).c,
+    }));
+
   res.json({
     user: publicUserFor(user, req.user.id),
     directChatId: dm ? dm.id : null,
     sharedChats: shared,
     media: bucket,
+    links,
+    stories,
   });
 });
 
