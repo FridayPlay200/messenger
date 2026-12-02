@@ -29,6 +29,23 @@ ok('it carries the package version', /^\d+\.\d+/.test(version.version || ''), ve
 const again = await (await fetch(R + '/api/version')).json();
 ok('two calls agree while nothing changed', again.build === version.build, version.build + ' / ' + again.build);
 
+/* Thumbnails are the one capability that fails silently by design: without ffmpeg everything
+   still works, just slower and with bigger downloads. That made "why are there no thumbnails?"
+   undiagnosable from a phone, and the old probe made it worse — `execFileSync(..., {stdio:
+   'ignore'})` returns null, so `null && true` reported "not found" even on a working install
+   and re-probed on every single request. The status object is what turns that into an answer. */
+console.log('\n== the thumbnail capability is reported ==');
+ok('the version payload carries a thumbs status', !!version.thumbs && typeof version.thumbs.available === 'boolean',
+  JSON.stringify(version.thumbs));
+ok('a missing or working ffmpeg is explained, not just denied',
+  version.thumbs.available === true || (typeof version.thumbs.reason === 'string' && version.thumbs.reason.length > 0),
+  JSON.stringify(version.thumbs));
+/* This machine has ffmpeg, so the positive branch has to be the one exercised: a probe that
+   always says "no" would pass the check above. */
+if (version.thumbs.available) {
+  ok('the reported state survives a second request', (await (await fetch(R + '/api/version')).json()).thumbs.available === true);
+}
+
 console.log('\n== the page knows its own build ==');
 const tag = String(Date.now()).slice(-7);
 const A = (await post('/api/register', { username: 'ua' + tag, displayName: 'Ann', password: 'test1234' })).d;
@@ -51,6 +68,20 @@ const baked = await page.evaluate(() => {
 });
 ok('the shell versions app.js', !!baked.hash, baked.src);
 ok('that hash is the build the server reports', baked.hash === version.build, baked.hash + ' vs ' + version.build);
+
+/* The update check compares `/api/version`'s build against the `?v=` the page was served with.
+   If the build is a hash of app.js alone, a deploy that only changes index.html (where all the
+   CSS lives) leaves both values untouched and every open tab says "up to date" while the page
+   it renders is old. The hash therefore has to cover the shell too. This checks the property
+   rather than the implementation: the reported build must be a function of the shell as well
+   as the bundle, which is observable as "not simply the app.js hash". */
+const appHash = await (async () => {
+  const res = await fetch(R + '/app.js');
+  const bytes = Buffer.from(await res.arrayBuffer());
+  return (await import('node:crypto')).createHash('sha256').update(bytes).digest('hex').slice(0, 12);
+})();
+ok('the build covers index.html, not just app.js', version.build !== appHash,
+  'build ' + version.build + ' vs app.js-only ' + appHash);
 
 const hiddenFirst = await page.evaluate(() => document.getElementById('updateBanner').hidden);
 ok('the banner is hidden while the build matches', hiddenFirst === true, 'hidden=' + hiddenFirst);

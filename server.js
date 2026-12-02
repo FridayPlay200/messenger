@@ -139,19 +139,75 @@ function storeMedia(id, kind, buf) {
    make, the request falls back to the original file. That keeps a minimal install working
    and never blocks an upload on a subprocess. */
 const THUMB_MAX = 480;
+/* How long a failed probe is trusted. ffmpeg is often installed *after* the server was
+   started (`pkg install ffmpeg` next to a running process), and caching the first "no"
+   for the life of the process meant every restart-less install stayed without thumbnails
+   until the user happened to restart. A minute is short enough to notice and long enough
+   that a phone never spawns a process per image. */
+const FFMPEG_RETRY_MS = 60 * 1000;
 let ffmpegReady = null;
+let ffmpegCheckedAt = 0;
+let ffmpegWarned = false;
+/* The last failure, kept so `/api/version` can answer "why are there no thumbnails?" with
+   something more useful than a boolean. Reset on success. */
+let ffmpegError = null;
+
+/* Distinguishes the three real cases. The old probe reported every exception as "not
+   found", which is correct only for ENOENT: on Termux a binary that *is* installed can
+   still fail to spawn (wrong architecture, no exec bit, a wrapper script without an
+   interpreter), and a 4 s timeout can expire on a slow phone's first cold start. Blaming
+   "not installed" for those sent the user off to `pkg install` a package they already had. */
+function probeFFmpeg() {
+  try {
+    require('child_process')
+      .execFileSync('ffmpeg', ['-version'], { stdio: 'ignore', timeout: 15000 });
+    return { ok: true, error: null };
+  } catch (err) {
+    const code = String((err && err.code) || '');
+    let reason;
+    if (code === 'ENOENT') reason = 'not installed';
+    else if (code === 'EACCES') reason = 'not executable';
+    else if (code === 'ETIMEDOUT' || /timed? ?out/i.test(String(err && err.message))) reason = 'timed out';
+    else if (code === 'ENOEXEC') reason = 'cannot execute (wrong architecture?)';
+    else reason = 'failed: ' + String((err && err.message) || code || 'unknown').slice(0, 120);
+    return { ok: false, error: reason };
+  }
+}
 
 function ffmpegAvailable() {
-  if (ffmpegReady !== null) return ffmpegReady;
-  try {
-    ffmpegReady = require('child_process')
-      .execFileSync('ffmpeg', ['-version'], { stdio: 'ignore', timeout: 4000 })
-      && true;
-  } catch (err) {
-    ffmpegReady = false;
+  if (ffmpegReady === true) return true;
+  const at = Date.now();
+  if (ffmpegReady === false && at - ffmpegCheckedAt < FFMPEG_RETRY_MS) return false;
+  ffmpegCheckedAt = at;
+  const probe = probeFFmpeg();
+  ffmpegReady = probe.ok;
+  ffmpegError = probe.error;
+  if (probe.ok) {
+    /* Say it once when it starts working, so a log that said "not found" is not left
+       contradicting the thumbnails the user can now see. */
+    if (ffmpegWarned) {
+      console.log('[thumbs] ffmpeg found; thumbnails enabled');
+      ffmpegWarned = false;
+    }
+  } else if (!ffmpegWarned) {
+    console.warn('[thumbs] ffmpeg ' + probe.error + '; serving originals (retrying every 60 s)');
+    ffmpegWarned = true;
   }
-  if (!ffmpegReady) console.warn('[thumbs] ffmpeg not found; serving originals');
   return ffmpegReady;
+}
+
+/* Status for diagnostics. It does probe lazily on the first ask, because otherwise the answer
+   before the first thumbnail request is "unknown" — and "unknown" is exactly the useless
+   answer someone checking `/api/version` from a phone is trying to resolve. The result is
+   latched by ffmpegAvailable(), so this costs at most one process per server lifetime when
+   ffmpeg works, and one per FFMPEG_RETRY_MS when it does not. */
+function ffmpegStatus() {
+  const available = ffmpegAvailable();
+  return {
+    available,
+    reason: available ? null : ffmpegError,
+    checkedAt: ffmpegCheckedAt || null,
+  };
 }
 
 function thumbPath(media) {
@@ -2156,15 +2212,38 @@ app.get('/healthz', (_req, res) => {
   });
 });
 
-/* What the client compares its own build against. The build id is the app.js content hash,
-   so it changes exactly when the frontend does — a server-only deploy does not nag every
-   phone to reload. Served `no-store` because the whole point is to notice a change. */
+/* What the client compares its own build against, and what the shell puts in `app.js?v=…`.
+   Served `no-store` because the whole point is to notice a change.
+
+   The build id covers the shell as well as the bundle. `index.html` carries the CSS, so a
+   change that only touched styles used to leave `/api/version` reporting the old build: every
+   open tab said "up to date" while the served page was different. Hashing the pair keeps "the
+   build changed" and "the picture changed" the same statement, and because the renderer uses
+   this same function there is only one value to be right about.
+
+   Each file is hashed through `hashFor`, which caches by mtime and size, so the once-a-minute
+   poll from every open tab costs two `stat` calls and no re-read of a half-megabyte bundle. */
+function shellBuildHash() {
+  try {
+    const app = hashFor(path.join(PUBLIC_DIR, 'app.js'));
+    const shell = hashFor(path.join(PUBLIC_DIR, 'index.html'));
+    return crypto.createHash('sha256').update(app + ':' + shell).digest('hex').slice(0, 12);
+  } catch (err) {
+    /* First run before public/ exists, or a half-written deploy: report no build rather than a
+       value that changes on every request. */
+    return '';
+  }
+}
+
 function currentBuild() {
   let version = '0';
   try { version = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version || '0'; } catch (err) { /* ignore */ }
-  let hash = '';
-  try { hash = hashFor(path.join(PUBLIC_DIR, 'app.js')); } catch (err) { /* first run before public/ exists */ }
-  return { build: hash || 'dev', version };
+  const hash = shellBuildHash();
+  /* `thumbs` is the one runtime capability that fails silently by design: without ffmpeg the
+     server still works, so the only symptom is "thumbnails are slow/big", which is impossible
+     to diagnose from a phone without this. It reports the last probe, so calling this does not
+     spawn a process. */
+  return { build: hash || 'dev', version, thumbs: ffmpegStatus() };
 }
 
 app.get('/api/version', (_req, res) => {
@@ -5877,8 +5956,8 @@ function gzipFor(filePath) {
 const shellCache = new Map();
 function shellWithHashes(filePath, stat) {
   /* The key includes app.js, not just the shell: the `?v=` on /app.js must always equal what
-     /api/version reports, or every open tab insists a new version is waiting. app.js changing
-     without index.html changing is the normal case for a deploy. */
+     /api/version reports, or every open tab insists a new version is waiting. `filePath` is the
+     shell itself, so a change to either file invalidates the rendered copy. */
   const appPath = path.join(PUBLIC_DIR, 'app.js');
   let appStat = { mtimeMs: 0, size: 0 };
   try { appStat = fs.statSync(appPath); } catch (err) { /* first run */ }
@@ -5887,7 +5966,9 @@ function shellWithHashes(filePath, stat) {
   if (hit) return hit;
   let html = fs.readFileSync(filePath, 'utf8');
   try {
-    const v = hashFor(appPath);
+    /* The same value /api/version reports, so the bundle URL and the update check cannot
+       disagree about which deploy this is. */
+    const v = shellBuildHash();
     html = html
       .replace(/(<script[^>]+src="\/app\.js)(")/, '$1?v=' + v + '$2')
       .replace(/(<link[^>]+href="\/manifest\.webmanifest)(")/, '$1?v=' + hashFor(path.join(PUBLIC_DIR, 'manifest.webmanifest')) + '$2')

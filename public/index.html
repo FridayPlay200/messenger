@@ -288,6 +288,17 @@
     object-fit: cover; object-position: center;
     border-radius: inherit;
   }
+  /* `#profileBtn` and `#chatAvatar` are <button>s, and Firefox lays button children out in an
+     anonymous box where `width: 100%` does not resolve against the padding box: a 400×1200
+     avatar measured 19×57 inside a 31×31 circle and hung out of it. Absolute positioning is
+     not subject to that quirk, and it is the same measurement in Chrome. */
+  button.avatar { padding: 0; border: 0; background-clip: padding-box; }
+  button.avatar img, .tile-avatar img, .pip-av img {
+    position: absolute; inset: 0;
+    width: 100%; height: 100%;
+    display: block; object-fit: cover; object-position: center;
+    border-radius: inherit;
+  }
   .avatar.sm { width: 31px; height: 31px; font-size: 11px; }
   .avatar.big { width: 96px; height: 96px; font-size: 33px; }
   .search-wrap { padding: 10px 12px; }
@@ -480,7 +491,10 @@
     box-shadow: 0 0 0 2px rgba(79,206,122,.55), 0 0 22px rgba(79,206,122,.28);
   }
   .call-tile video, .call-tile .tile-avatar { width: 100%; height: 100%; object-fit: cover; }
-  .call-tile .tile-avatar { display: grid; place-items: center; font-size: 30px; font-weight: 800; }
+  .call-tile .tile-avatar {
+    display: grid; place-items: center; font-size: 30px; font-weight: 800;
+    position: relative; overflow: hidden;
+  }
   .call-tile .tile-name {
     position: absolute; left: 8px; bottom: 6px; max-width: calc(100% - 46px);
     font-size: 11.5px; font-weight: 600; padding: 2px 7px; border-radius: 8px;
@@ -509,6 +523,7 @@
   .pip-call .pip-av {
     width: 38px; height: 38px; border-radius: 50%; flex: none;
     display: grid; place-items: center; font-size: 14px; font-weight: 800; color: #fff;
+    position: relative; overflow: hidden;
   }
   .pip-call .pip-meta { flex: 1; min-width: 0; }
   .pip-call .pip-name { font-size: 12.5px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

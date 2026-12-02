@@ -749,6 +749,21 @@ with you, and the client falls back to initials when the image fails. If the upl
 but nothing changed, check that `/media/<id>` returns 200 in a private window while signed in.
 A group photo has to be set by an owner or admin.
 
+**Thumbnails are not generated / the log says "ffmpeg not found"** — `ffmpeg` is optional and
+only makes small previews; without it the originals are served and everything else works. Ask
+the server what it thinks instead of guessing:
+
+```bash
+curl -s localhost:3000/api/version          # {"thumbs":{"available":true|false,"reason":…}}
+```
+
+If it says `false`, the reason now distinguishes the cases: `not installed` means `pkg install
+-y ffmpeg` on Termux; `not executable`, `cannot execute (wrong architecture?)` or `timed out`
+means a package that is present but cannot be run and is a different problem. Installing ffmpeg
+while the server is already running is fine — a failed probe is retried every minute, so new
+media gets a thumbnail without a restart. Media uploaded in the meantime is not lost: the
+first `?thumb=1` request after ffmpeg starts working generates it.
+
 **The speaker button is missing in a call** — the browser cannot switch audio outputs
 (`setSinkId` unsupported, common on iOS). Use the phone's own output control.
 

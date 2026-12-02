@@ -1,4 +1,8 @@
 import { firefox } from 'playwright';
+import { createRequire } from 'node:module';
+
+/* The suite builds PNGs by hand, so it needs zlib. `require` is not defined in an ESM file. */
+const require = createRequire(import.meta.url);
 
 /* Wave B1: identity and appearance. Emoji statuses with an expiry, profile cards, per-chat
    wallpapers, global search with a day jump, active sessions, and the AMOLED/typography
@@ -383,6 +387,102 @@ await page.evaluate(() => {
   const b = Array.from(document.querySelectorAll('#modal .actions button')).find((x) => /Close/.test(x.textContent));
   if (b) b.click();
 });
+
+/* An avatar is a square crop of whatever the user uploaded. The upload path guarantees that:
+   the client's editor exports a 512×512 canvas, so the server only ever stores 1:1. A photo
+   that reaches the row as a letterbox or a sliver is therefore either a non-editor client or
+   a rendering bug, and the rendering bug is the one that bit us: a 400×1200 avatar measured
+   19×57 inside a 31×31 <button> in Firefox, because percentage sizing does not resolve in a
+   button's anonymous box. This paints an extreme aspect ratio at every avatar size and
+   checks that the photo fills its circle exactly. */
+console.log('\n== an extreme avatar fills its circle at every size ==');
+{
+  const { DatabaseSync } = await import('node:sqlite');
+  const png = (w, h) => {
+    /* A solid PNG, built by hand so the suite does not depend on a fixture file. */
+    const zlib = require('node:zlib');
+    const raw = Buffer.concat(Array.from({ length: h }, () => Buffer.concat([Buffer.from([0]), Buffer.alloc(w * 3, 0x5a)])));
+    const chunk = (type, data) => {
+      const len = Buffer.alloc(4); len.writeUInt32BE(data.length);
+      const body = Buffer.concat([Buffer.from(type, 'latin1'), data]);
+      const crc = Buffer.alloc(4); crc.writeUInt32BE(zlib.crc32(body));
+      return Buffer.concat([len, body, crc]);
+    };
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4);
+    ihdr[8] = 8; ihdr[9] = 2; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+    return Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0)),
+    ]);
+  };
+  const tall = png(400, 1200);
+  const up = await fetch(R + '/api/me/avatar', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + A.token, 'Content-Type': 'image/png' },
+    body: tall,
+  });
+  const upBody = await up.json();
+  ok('a tall photo is accepted', up.status === 200 && !!upBody.user.avatarUrl, 'status ' + up.status);
+  /* Give the group a photo too, so the chat row and the open-chat header are measured on a
+     real image. A DM refuses one by design — it shows the other person's photo instead. */
+  const chatAv = await fetch(R + '/api/chats/' + grp.id + '/avatar', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + A.token, 'Content-Type': 'image/png' },
+    body: png(1200, 400),
+  });
+  ok('a wide chat photo is accepted', chatAv.status === 200, 'status ' + chatAv.status);
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('.chat-item', { timeout: 20000 });
+  await page.waitForTimeout(600);
+  const geometry = await page.evaluate((chatId) => {
+    const measure = (sel, boxSel) => {
+      const host = document.querySelector(boxSel || sel);
+      if (!host) return { sel, missing: 'host' };
+      const img = host.tagName === 'IMG' ? host : host.querySelector('img');
+      if (!img) return { sel, missing: 'img' };
+      const b = host.getBoundingClientRect();
+      const r = img.getBoundingClientRect();
+      return {
+        sel,
+        box: [Math.round(b.width), Math.round(b.height)],
+        img: [Math.round(r.width), Math.round(r.height)],
+        overflow: r.left < b.left - 1 || r.top < b.top - 1 || r.right > b.right + 1 || r.bottom > b.bottom + 1,
+      };
+    };
+    return {
+      profile: measure('#profileBtn'),
+      row: measure('.chat-item[data-chat="' + chatId + '"] .avatar'),
+    };
+  }, String(grp.id));
+  for (const key of ['profile', 'row']) {
+    const g = geometry[key];
+    const fits = g && !g.missing && g.box[0] === g.img[0] && g.box[1] === g.img[1] && g.overflow === false;
+    ok('the ' + key + ' avatar fills its circle exactly', fits, JSON.stringify(g));
+  }
+  /* The header only exists once a chat is open, so it is measured separately. */
+  await page.evaluate((chatId) => {
+    const item = Array.from(document.querySelectorAll('.chat-item')).find((x) => x.dataset.chat === String(chatId));
+    if (item) item.click();
+  }, String(grp.id));
+  await page.waitForTimeout(800);
+  const header = await page.evaluate(() => {
+    const host = document.getElementById('chatAvatar');
+    if (!host) return { missing: 'host' };
+    const img = host.querySelector('img');
+    if (!img) return { missing: 'img' };
+    const b = host.getBoundingClientRect();
+    const r = img.getBoundingClientRect();
+    return {
+      box: [Math.round(b.width), Math.round(b.height)],
+      img: [Math.round(r.width), Math.round(r.height)],
+      overflow: r.left < b.left - 1 || r.top < b.top - 1 || r.right > b.right + 1 || r.bottom > b.bottom + 1,
+    };
+  });
+  ok('the header avatar fills its circle exactly',
+    !header.missing && header.box[0] === header.img[0] && header.box[1] === header.img[1] && header.overflow === false,
+    JSON.stringify(header));
+}
 
 console.log('\n== errors ==');
 ok('no uncaught page errors', errors.length === 0, errors.slice(0, 3).join(' | '));
