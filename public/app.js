@@ -10079,7 +10079,7 @@
 
     const nameInput = document.createElement('input');
     nameInput.value = S.me.displayName;
-    nameInput.maxLength = 40;
+    nameInput.maxLength = 64;
     nameInput.placeholder = 'Display name';
     card.appendChild(nameInput);
 

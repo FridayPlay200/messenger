@@ -14,6 +14,29 @@ const ha = { Authorization: 'Bearer ' + A.token };
 const hb = { Authorization: 'Bearer ' + B.token };
 const hc = { Authorization: 'Bearer ' + C.token };
 
+/* A display name is a name, not a nickname: Telegram allows 64 characters and the old limit
+   of 40 cut a real three-part name mid-word ("…Петрова-Водкина О"), which looked like a
+   rendering bug on the profile. */
+console.log('\n== a full name fits ==');
+{
+  const long = 'Светлана Александровна Петрова-Водкина Очень Длинная Фамилия';
+  const reg = await j('/api/register', {
+    method: 'POST',
+    body: JSON.stringify({ username: 'gn' + tag, displayName: long, password: 'test1234' }),
+  });
+  ok('a 64-character name is stored whole', reg.d.user && reg.d.user.displayName === long.slice(0, 64),
+    JSON.stringify(reg.d.user && reg.d.user.displayName));
+  ok('it is not cut at 40', reg.d.user && reg.d.user.displayName.length > 40,
+    String(reg.d.user && reg.d.user.displayName.length));
+  const tooLong = 'x'.repeat(120);
+  const reg2 = await j('/api/register', {
+    method: 'POST',
+    body: JSON.stringify({ username: 'go' + tag, displayName: tooLong, password: 'test1234' }),
+  });
+  ok('a longer name is capped at 64', reg2.d.user && reg2.d.user.displayName.length === 64,
+    String(reg2.d.user && reg2.d.user.displayName.length));
+}
+
 console.log('\n== self chat ==');
 const chatsA = (await j('/api/chats', { headers: ha })).d.chats;
 const saved = chatsA.find((c) => c.isSelf);

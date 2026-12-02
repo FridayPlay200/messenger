@@ -2690,7 +2690,7 @@ app.post('/api/register', (req, res) => {
       return res.status(403).json({ error: 'Invite code is required' });
     }
     const username = cleanText(req.body.username, 24).toLowerCase();
-    const displayName = cleanText(req.body.displayName, 40) || username;
+    const displayName = cleanText(req.body.displayName, 64) || username;
     const password = String(req.body.password || '');
     if (!USERNAME_RE.test(username)) {
       return res.status(400).json({ error: 'Username: 3–24 chars, a–z, 0–9, _' });
@@ -2809,7 +2809,7 @@ app.get('/api/turn', requireAuth, (req, res) => {
 });
 
 app.patch('/api/me', requireAuth, (req, res) => {
-  const displayName = cleanText(req.body.displayName, 40);
+  const displayName = cleanText(req.body.displayName, 64);
   if (displayName) {
     db.prepare('UPDATE users SET display_name = ? WHERE id = ?').run(displayName, req.user.id);
   }
