@@ -10034,6 +10034,10 @@
           avatarPick.textContent = 'Change photo';
           avatarPick.disabled = false;
           if (resetAvatar) resetAvatar.hidden = !S.me.avatarUrl;
+          /* The avatar is also a gallery photo now, so the strip below has to show it without
+             closing and reopening the editor. `gallery` is declared later in this function but
+             this handler runs after it exists. */
+          if (gallery) loadPhotoGallery(gallery, S.me.id, true);
           toast('Photo updated');
         } catch (err) {
           toast(err.message);
@@ -10056,6 +10060,7 @@
         paintAvatar(av, S.me);
         renderChatList(true);
         resetAvatar.hidden = true;
+        if (gallery) loadPhotoGallery(gallery, S.me.id, true);
         toast('Photo removed');
       } catch (err) { toast(err.message); }
     });
