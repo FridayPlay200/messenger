@@ -95,10 +95,17 @@
   function absolute(path) {
     var base = normalise(w.NEST_SERVER);
     if (!base || !isServerPath(path)) return path;
-    var url = base + path;
+    /* Electron already forwards /api, /media and /socket.io through app://nest, which keeps
+       the request same-origin and inside the shell's network stack. Staying on that origin
+       avoids treating a LAN http:// server as mixed content in a secure app:// window. The
+       Android WebView has no such proxy, so it gets the absolute server URL. */
+    var desktop = !!(w.nestDesktop && w.nestDesktop.isDesktop);
+    var url = desktop ? path : base + path;
     /* Media elements cannot send the bearer token. The server accepts `?token=` only on
-       /media, which is what lets a bundled UI show an avatar or play a voice note at all. */
-    if (path.indexOf('/media/') === 0 && !/[?&]token=/.test(url)) {
+       the two read-only image endpoints, /media and /api/gifs, which is what lets a bundled
+       UI show an avatar, a sticker or a GIF at all. */
+    if ((path.indexOf('/media/') === 0 || path.indexOf('/api/gifs/') === 0) &&
+        !/[?&]token=/.test(url)) {
       var token = '';
       try {
         token = localStorage.getItem('nest_token') || sessionStorage.getItem('nest_token') || '';
@@ -155,30 +162,47 @@
      internal reconnects and for any library that opens a WebSocket by itself. */
   var NativeWebSocket = w.WebSocket;
   if (typeof NativeWebSocket === 'function') {
-    var WrappedWebSocket = function (url, protocols) {
-      try {
-        var base = normalise(w.NEST_SERVER);
-        if (base) {
-          var target = new URL(String(url), w.location.href);
-          if (target.host === w.location.host) {
-            var server = new URL(base);
-            var scheme = server.protocol === 'https:' ? 'wss:' : 'ws:';
-            target = new URL(target.pathname + target.search, scheme + '//' + server.host);
+    /* One failed optional wrapper used to abort the whole bootstrap: in Electron the global
+       WebSocket is exposed through a getter, so `w.WebSocket = ...` throws in strict mode,
+       and every line after it — the URL rewriter, the media token, the LAN failover — never
+       ran. Images then requested `app://nest/media/...` without a token and the server
+       answered 401. Guard the replacement, and use defineProperty where possible. */
+    try {
+      var WrappedWebSocket = function (url, protocols) {
+        try {
+          var base = normalise(w.NEST_SERVER);
+          if (base) {
+            var target = new URL(String(url), w.location.href);
+            if (target.host === w.location.host) {
+              var server = new URL(base);
+              var scheme = server.protocol === 'https:' ? 'wss:' : 'ws:';
+              target = new URL(target.pathname + target.search, scheme + '//' + server.host);
+            }
+            url = target.toString();
           }
-          url = target.toString();
-        }
-      } catch (e) { /* keep the original URL */ }
-      return protocols === undefined
-        ? new NativeWebSocket(url)
-        : new NativeWebSocket(url, protocols);
-    };
-    WrappedWebSocket.prototype = NativeWebSocket.prototype;
-    try { Object.setPrototypeOf(WrappedWebSocket, NativeWebSocket); } catch (e) { /* older WebView */ }
-    WrappedWebSocket.CONNECTING = NativeWebSocket.CONNECTING;
-    WrappedWebSocket.OPEN = NativeWebSocket.OPEN;
-    WrappedWebSocket.CLOSING = NativeWebSocket.CLOSING;
-    WrappedWebSocket.CLOSED = NativeWebSocket.CLOSED;
-    w.WebSocket = WrappedWebSocket;
+        } catch (e) { /* keep the original URL */ }
+        return protocols === undefined
+          ? new NativeWebSocket(url)
+          : new NativeWebSocket(url, protocols);
+      };
+      WrappedWebSocket.prototype = NativeWebSocket.prototype;
+      try { Object.setPrototypeOf(WrappedWebSocket, NativeWebSocket); } catch (e) { /* older WebView */ }
+      WrappedWebSocket.CONNECTING = NativeWebSocket.CONNECTING;
+      WrappedWebSocket.OPEN = NativeWebSocket.OPEN;
+      WrappedWebSocket.CLOSING = NativeWebSocket.CLOSING;
+      WrappedWebSocket.CLOSED = NativeWebSocket.CLOSED;
+      try {
+        Object.defineProperty(w, 'WebSocket', {
+          configurable: true,
+          enumerable: false,
+          writable: true,
+          value: WrappedWebSocket
+        });
+      } catch (e) {
+        /* A non-configurable global keeps the native constructor. app.js passes NEST_SERVER
+           explicitly, so the socket still reaches the right host. */
+      }
+    } catch (e) { /* never let the socket wrapper stop the rest of the bootstrap */ }
   }
 
   /* Media and downloads are written as `/media/<id>` all over app.js. Rewriting the
@@ -186,19 +210,21 @@
      MutationObserver (which runs a microtask later) would allow. */
   function patchUrlProperty(proto, property) {
     if (!proto) return;
-    var descriptor = Object.getOwnPropertyDescriptor(proto, property);
-    if (!descriptor || typeof descriptor.set !== 'function') return;
-    Object.defineProperty(proto, property, {
-      configurable: true,
-      enumerable: descriptor.enumerable,
-      get: descriptor.get,
-      set: function (value) {
-        try {
-          if (typeof value === 'string') value = absolute(value);
-        } catch (e) { /* ignore */ }
-        return descriptor.set.call(this, value);
-      }
-    });
+    try {
+      var descriptor = Object.getOwnPropertyDescriptor(proto, property);
+      if (!descriptor || typeof descriptor.set !== 'function') return;
+      Object.defineProperty(proto, property, {
+        configurable: true,
+        enumerable: descriptor.enumerable,
+        get: descriptor.get,
+        set: function (value) {
+          try {
+            if (typeof value === 'string') value = absolute(value);
+          } catch (e) { /* ignore */ }
+          return descriptor.set.call(this, value);
+        }
+      });
+    } catch (e) { /* a locked-down prototype must not stop the rest of the bootstrap */ }
   }
 
   patchUrlProperty(w.HTMLImageElement && w.HTMLImageElement.prototype, 'src');
@@ -213,16 +239,23 @@
 
   var nativeSetAttribute = w.Element && w.Element.prototype && w.Element.prototype.setAttribute;
   if (nativeSetAttribute) {
-    w.Element.prototype.setAttribute = function (name, value) {
-      try {
-        var key = String(name || '').toLowerCase();
-        if ((key === 'src' || key === 'poster' || key === 'href') && typeof value === 'string') {
-          /* `href="#i-icon"` is an inline SVG sprite reference and must stay local. */
-          if (value.charAt(0) === '/' && value.charAt(1) !== '/') value = absolute(value);
+    try {
+      Object.defineProperty(w.Element.prototype, 'setAttribute', {
+        configurable: true,
+        enumerable: false,
+        writable: true,
+        value: function (name, value) {
+          try {
+            var key = String(name || '').toLowerCase();
+            if ((key === 'src' || key === 'poster' || key === 'href') && typeof value === 'string') {
+              /* `href="#i-icon"` is an inline SVG sprite reference and must stay local. */
+              if (value.charAt(0) === '/' && value.charAt(1) !== '/') value = absolute(value);
+            }
+          } catch (e) { /* ignore */ }
+          return nativeSetAttribute.call(this, name, value);
         }
-      } catch (e) { /* ignore */ }
-      return nativeSetAttribute.call(this, name, value);
-    };
+      });
+    } catch (e) { /* keep the native implementation */ }
   }
 
   /* ---------------------------------------------------------------- */
@@ -230,12 +263,22 @@
   /* ---------------------------------------------------------------- */
   function ping(url, timeout) {
     return new Promise(function (resolve, reject) {
+      var started = Date.now();
+      /* Electron's renderer is a secure app:// origin, so a direct http:// probe of a home
+         LAN address is rejected as mixed content before it leaves the page. The desktop
+         bridge performs the same check in the main process. */
+      if (w.nestDesktop && typeof w.nestDesktop.ping === 'function') {
+        Promise.resolve(w.nestDesktop.ping(url)).then(function (ok) {
+          if (ok) resolve({ url: url, ms: Date.now() - started });
+          else reject(new Error('unreachable'));
+        }, reject);
+        return;
+      }
       var controller = typeof AbortController === 'function' ? new AbortController() : null;
       var timer = setTimeout(function () {
         if (controller) controller.abort();
         reject(new Error('timeout'));
       }, timeout || 1200);
-      var started = Date.now();
       nativeFetch.call(w, url + '/healthz', {
         method: 'GET',
         cache: 'no-store',

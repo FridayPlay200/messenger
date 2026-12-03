@@ -1,0 +1,57 @@
+name: Linux AppImage
+
+# This workflow exists because AppImage cannot be produced on the Windows build host:
+# app-builder needs to create Unix symlinks for the AppDir icon and then run a Linux
+# mksquashfs, and neither is available there. A Linux runner produces the same artifact
+# electron-builder would make locally and publishes it as a release asset, which is also
+# the download the release page links to.
+#
+# Trigger it by changing this file (the push filter), or run it from the Actions tab.
+
+on:
+  push:
+    paths:
+      - .github/workflows/linux-appimage.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install desktop dependencies
+        working-directory: desktop
+        run: npm ci --no-audit --no-fund
+
+      - name: Build the bundled UI and AppImage
+        working-directory: desktop
+        run: |
+          npm run sync:www
+          npx electron-builder --linux AppImage --publish never
+          ls -lh dist/*.AppImage
+          file dist/*.AppImage
+
+      - name: Publish the AppImage as a release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG=appimage-4.4.0
+          ASSET=desktop/dist/Nest-4.4.0-linux-x86_64.AppImage
+          test -f "$ASSET"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET" --clobber
+          else
+            gh release create "$TAG" "$ASSET" \
+              --title "Nest 4.4.0 — Linux AppImage" \
+              --notes "Portable x86_64 AppImage built from the 4.4.0 shell sources. Make it executable and run it; the UI is bundled inside." \
+              --prerelease
+          fi

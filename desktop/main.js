@@ -685,6 +685,28 @@ ipcMain.handle('nest:server:clear', () => {
 ipcMain.on('nest:server:url', (event) => { event.returnValue = readServer(); });
 ipcMain.handle('nest:platform', () => process.platform);
 
+/* Health probe used by the LAN/tunnel failover. It runs here rather than in the page because
+   an app:// window is a secure context and Chromium blocks a direct http:// request to the
+   home address as mixed content. `net.fetch` also gets the tunnel's browser-warning header. */
+ipcMain.handle('nest:ping', async (_event, url) => {
+  const base = String(url || '').replace(/\/+$/, '');
+  if (!/^https?:\/\//i.test(base)) return false;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2500);
+  try {
+    const res = await net.fetch(base + '/healthz', {
+      method: 'GET',
+      headers: { 'tuna-skip-browser-warning': '1', 'user-agent': APP_USER_AGENT },
+      signal: controller.signal,
+    });
+    return res.ok || res.status === 204;
+  } catch (err) {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
 /* Unread count, pushed by the page whenever the totals change. `send` (not `handle`) because
    the page must never wait on the shell to paint the chat list. */
 ipcMain.on('nest:badge', (_event, count) => setUnread(count));

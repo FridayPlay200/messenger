@@ -21,6 +21,17 @@ for (const file of ['server.js', 'public/app.js', 'public/sw.js', 'desktop/main.
   ok(file + ' parses', !error, error || '');
 }
 
+/* The bootstrap is plain browser code, so it is exercised in a VM with a deliberately hostile
+   global (a getter-only WebSocket) by its own test. Running it here keeps one command covering
+   every shell entry point. */
+console.log('\n== the native bootstrap ==');
+let bootstrapError = null;
+try { execFileSync(process.execPath, [join(root, 'tests/native-boot.mjs')], { stdio: 'pipe' }); }
+catch (err) {
+  bootstrapError = String(err.stdout || err.stderr || err.message).trim().split('\n').slice(-1)[0];
+}
+ok('survives a locked-down WebSocket and still rewrites media URLs', !bootstrapError, bootstrapError || '');
+
 /* Android's SDK is not part of the repository, so look where it actually is: the environment,
    the generated project's local.properties, and the SDK bundled with Unity on this machine. */
 function androidJar() {

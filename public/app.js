@@ -1799,6 +1799,13 @@
         try { last = Number(sessionStorage.getItem('nest_failover_at') || 0); } catch (e) { last = 0; }
         if (Date.now() - last < 30000) return;
         try { sessionStorage.setItem('nest_failover_at', String(Date.now())); } catch (e) { /* ignore */ }
+        /* On desktop the backend requests are proxied through app://nest, so a bare reload
+           would keep asking the old address while the socket moved to the new one. Writing
+           the address updates the proxy target and reloads in one step. */
+        if (window.nestDesktop && typeof window.nestDesktop.setServer === 'function') {
+          window.nestDesktop.setServer(next).catch(() => location.reload());
+          return;
+        }
         location.reload();
       }, 4000);
     };

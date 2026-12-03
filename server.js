@@ -1029,8 +1029,11 @@ function tokenFromRequest(req) {
   /* A native bundle serves the UI from app://nest (desktop) or https://localhost (Android),
      so an <img>/<video> pointed at /media cannot send an Authorization header and does not
      share the server's cookie jar. Those elements append the session token to the media URL
-     instead; the scope is limited to /media so no other endpoint accepts it. */
-  if (typeof req.path === 'string' && req.path.indexOf('/media/') === 0 &&
+     instead; the scope is limited to the two read-only image endpoints (/media and
+     /api/gifs) on GET, so no other endpoint accepts a token from the query string. */
+  if ((req.method === 'GET' || req.method === 'HEAD') &&
+      typeof req.path === 'string' &&
+      (req.path.indexOf('/media/') === 0 || req.path.indexOf('/api/gifs/') === 0) &&
       req.query && typeof req.query.token === 'string') {
     return req.query.token;
   }
@@ -2219,7 +2222,8 @@ app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Access-Control-Allow-Credentials', 'true');
     res.setHeader('Vary', 'Origin');
-    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Requested-With');
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Requested-With, tuna-skip-browser-warning');
+    res.setHeader('Access-Control-Max-Age', '600');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
   }
   if (req.method === 'OPTIONS') return res.status(204).end();

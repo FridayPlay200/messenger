@@ -48,6 +48,8 @@ copy "mobile/android/app/build/outputs/apk/debug/app-debug.apk" \
   "Nest-$SHELL_VERSION-android.apk" || true
 copy "desktop/dist/Nest-$DESKTOP_VERSION-linux-x64.tar.gz" \
   "Nest-$DESKTOP_VERSION-linux-x64.tar.gz" || true
+copy "desktop/dist/Nest-$DESKTOP_VERSION-linux-x86_64.AppImage" \
+  "Nest-$DESKTOP_VERSION-linux-x86_64.AppImage" || true
 copy "desktop/dist/Nest-$DESKTOP_VERSION-win-x64-setup.exe" \
   "Nest-$DESKTOP_VERSION-win-x64-setup.exe" || true
 copy "desktop/dist/Nest-$DESKTOP_VERSION-win-x64-portable.exe" \

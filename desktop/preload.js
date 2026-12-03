@@ -32,6 +32,10 @@ contextBridge.exposeInMainWorld('nestDesktop', {
   getServer: () => ipcRenderer.invoke('nest:server:get'),
   setServer: (url) => ipcRenderer.invoke('nest:server:set', url),
   clearServer: () => ipcRenderer.invoke('nest:server:clear'),
+  /* The page runs on a secure app:// origin, so Chromium refuses a direct http:// probe of
+     the home LAN address as mixed content. The main process has no such restriction and can
+     check both routes for the LAN/tunnel failover. */
+  ping: (url) => ipcRenderer.invoke('nest:ping', url),
 
   /* Unread badge on the dock/taskbar/tray. One-way on purpose. */
   badge: (count) => ipcRenderer.send('nest:badge', Number(count) || 0),
