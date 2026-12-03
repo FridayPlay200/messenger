@@ -3883,6 +3883,12 @@ app.post('/api/stories/:id/view', requireAuth, (req, res) => {
   const id = Number(req.params.id);
   const row = db.prepare('SELECT * FROM stories WHERE id = ?').get(id);
   if (!row || row.expires_at <= now()) return res.status(404).json({ error: 'Story not found' });
+  /* The author's global Stories key closes every interaction too, not just the rail. A
+     viewer who kept a story id from before the key changed must not be able to record a
+     view, which the author would see as activity on a story they hid. */
+  if (!canSee(userById(row.user_id), 'stories', req.user.id)) {
+    return res.status(403).json({ error: 'Not visible to you' });
+  }
   if (!storyVisibleTo(row, req.user.id)) return res.status(403).json({ error: 'Not visible to you' });
   if (row.user_id !== req.user.id) {
     /* Stealth mode is the viewer's, not the author's: a person who turned it on watches every
@@ -3906,6 +3912,9 @@ app.post('/api/stories/:id/react', requireAuth, (req, res) => {
   const id = Number(req.params.id);
   const row = db.prepare('SELECT * FROM stories WHERE id = ?').get(id);
   if (!row || row.expires_at <= now()) return res.status(404).json({ error: 'Story not found' });
+  if (!canSee(userById(row.user_id), 'stories', req.user.id)) {
+    return res.status(403).json({ error: 'Not visible to you' });
+  }
   if (!storyVisibleTo(row, req.user.id)) return res.status(403).json({ error: 'Not visible to you' });
   const emoji = req.body && req.body.emoji ? cleanText(req.body.emoji, 16) : null;
   db.prepare(
@@ -3923,6 +3932,9 @@ app.post('/api/stories/:id/vote', requireAuth, (req, res) => {
   const row = db.prepare('SELECT * FROM stories WHERE id = ?').get(id);
   if (!row || row.expires_at <= now()) return res.status(404).json({ error: 'Story not found' });
   if (!row.poll_question) return res.status(400).json({ error: 'This story has no poll' });
+  if (!canSee(userById(row.user_id), 'stories', req.user.id)) {
+    return res.status(403).json({ error: 'Not visible to you' });
+  }
   if (!storyVisibleTo(row, req.user.id)) return res.status(403).json({ error: 'Not visible to you' });
   const choice = String((req.body && req.body.choice) || '').toLowerCase();
   if (choice !== 'a' && choice !== 'b') return res.status(400).json({ error: 'Pick one of the options' });
