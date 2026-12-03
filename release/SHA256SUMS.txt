@@ -1,5 +1,5 @@
-acf1792828bbb7b6875415aa96db94a651fd700179fe874ff77e8699c898ec3f *Nest-4.4.0-android.apk
-46b9e6b8b0053bc53743c3eab8f3b39e3039b51f7a629ab0d60aec2b190d668f *Nest-4.4.0-linux-x64.tar.gz
-59e7f2cec949bcad7db243c82633adccabda1196623c972afb5402fc0e20d4ef *Nest-4.4.0-linux-x86_64.AppImage
-22573659f52b25acb40c6cd31ad06e043ad4567b4fd3d8141c8a8b6e983434c0 *Nest-4.4.0-win-x64-portable.exe
-2cfa401cfafda3d303b2952d6389bd1a0a911fc44f1ed382f67e13a93d3bc6b2 *Nest-4.4.0-win-x64-setup.exe
+2570ec148cb4700acad1a420a3685d76c5a8f7d0caeca98c23987fa79160e3a6 *Nest-4.4.0-android.apk
+8cdd93d589783fedd63f8dce89cb92247d1c8d53d2e623ecf9230eafa0a22a34 *Nest-4.4.0-linux-x64.tar.gz
+27fe2d6fc5e099c9e0939a37c8c7c874e20d5aaa92bd601a3866fb715fc6e231 *Nest-4.4.0-linux-x86_64.AppImage
+564f192b041b6fdce4a2f47f17b6fe5d603aa5e13a8569093cbd2cc808cad707 *Nest-4.4.0-win-x64-portable.exe
+2b7cecd90bc0b3cb2428345c24452bf0db131ae50de1007c2c0633ba1a547ce1 *Nest-4.4.0-win-x64-setup.exe
