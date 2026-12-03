@@ -1288,6 +1288,32 @@ function publicUserForOthers(row) {
   return out;
 }
 
+/* Profile changes are broadcast so every open chat repaints the new name or photo. The same
+   payload goes to every socket, so it must not contain fields the privacy matrix hides from
+   most viewers (last seen, birthday) or the owner-only stealth preference. The owner gets the
+   full profile in a private room so their second device can follow every field. */
+function broadcastUserUpdate(userId) {
+  const row = userById(userId);
+  if (!row) return null;
+  const full = publicUser(row);
+  const safe = {
+    id: full.id,
+    username: full.username,
+    displayName: full.displayName,
+    color: full.color,
+    bio: full.bio,
+    avatarUrl: full.avatarUrl,
+    pinnedTrack: full.pinnedTrack,
+    status: full.status,
+    badge: full.badge,
+    twofa: full.twofa,
+    passcode: full.passcode,
+  };
+  io.emit('user:updated', safe);
+  io.to('user:' + userId).emit('user:updated', full);
+  return full;
+}
+
 function userById(id) {
   return db.prepare('SELECT * FROM users WHERE id = ?').get(id) || null;
 }
@@ -1519,23 +1545,36 @@ function chatPayload(chatId, viewerId) {
     .get(chatId, viewerId);
   if (!mem) return null;
 
-  const members = chatMembers(chatId);
+  const members = chatMembers(chatId).map((m) => {
+    /* The member list is a profile surface too. "Last seen & online: nobody" must hide the
+       timestamp here as well as on /api/users, or the chat header and group member list were
+       the one place the setting still leaked. */
+    if (!canSee(userById(m.id), 'lastSeen', viewerId)) {
+      return Object.assign({}, m, { lastSeen: null, online: false });
+    }
+    return m;
+  });
   const other = chat.type === 'dm' ? members.find((m) => m.id !== viewerId) || null : null;
   /* A DM with only yourself is Saved Messages: Telegram's personal cloud chat. */
   const self = chat.type === 'dm' && !other;
+  /* "Delete for me" hides a message from the history page only. The chat list preview and the
+     unread badge read the table directly, so without the same filter the row a person just
+     removed stayed visible as the last message and kept the chat counted as unread. */
+  const hiddenForViewer = ' AND id NOT IN (SELECT message_id FROM hidden_messages WHERE user_id = ?)';
   /* The newest topic is what the chat list previews for a forum. A null topic_id is the
      General feed, which is every chat that never enabled topics. */
   const topicId = db
-    .prepare('SELECT topic_id FROM messages WHERE chat_id = ? AND deleted_at IS NULL ORDER BY seq DESC LIMIT 1')
-    .get(chatId);
+    .prepare('SELECT topic_id FROM messages WHERE chat_id = ? AND deleted_at IS NULL' + hiddenForViewer + ' ORDER BY seq DESC LIMIT 1')
+    .get(chatId, viewerId);
   const last = db
-    .prepare('SELECT * FROM messages WHERE chat_id = ? AND deleted_at IS NULL ORDER BY seq DESC LIMIT 1')
-    .get(chatId);
+    .prepare('SELECT * FROM messages WHERE chat_id = ? AND deleted_at IS NULL' + hiddenForViewer + ' ORDER BY seq DESC LIMIT 1')
+    .get(chatId, viewerId);
   const unread = db
     .prepare(
-      'SELECT COUNT(*) AS c FROM messages WHERE chat_id = ? AND seq > ? AND sender_id <> ? AND deleted_at IS NULL'
+      'SELECT COUNT(*) AS c FROM messages WHERE chat_id = ? AND seq > ? AND sender_id <> ? AND deleted_at IS NULL' +
+        hiddenForViewer
     )
-    .get(chatId, mem.last_read_seq, viewerId).c;
+    .get(chatId, mem.last_read_seq, viewerId, viewerId).c;
 
   return {
     id: chat.id,
@@ -1565,7 +1604,11 @@ function chatPayload(chatId, viewerId) {
     live: !!chat.live,
     lastTopicId: topicId ? topicId.topic_id : null,
     lastMessage: last ? serializeMessage(last, viewerId) : null,
-    pinnedCount: db.prepare('SELECT COUNT(*) AS c FROM pins WHERE chat_id = ?').get(chatId).c,
+    pinnedCount: db
+      .prepare(
+        'SELECT COUNT(*) AS c FROM pins WHERE chat_id = ? AND message_id NOT IN (SELECT message_id FROM hidden_messages WHERE user_id = ?)'
+      )
+      .get(chatId, viewerId).c,
     color: self ? '#7f91a3' : other ? other.color : chat.type === 'channel' ? '#6c8ebf' : '#5aa9e6',
   };
 }
@@ -1586,6 +1629,13 @@ function serializeMessage(row, viewerId) {
   }
   let reply = null;
   if (row.reply_to) {
+    /* A message the viewer deleted for themselves is gone from their history page, so its
+       text must not come back through somebody else's reply preview either. The reply still
+       exists as a relationship; it is rendered as "Deleted message", exactly like a real
+       deletion. */
+    const hiddenReply = viewerId
+      ? db.prepare('SELECT 1 FROM hidden_messages WHERE user_id = ? AND message_id = ?').get(viewerId, row.reply_to)
+      : null;
     const r = db
       .prepare(
         `SELECT m.id, m.seq, m.text, m.type, m.deleted_at, u.display_name
@@ -1593,11 +1643,12 @@ function serializeMessage(row, viewerId) {
       )
       .get(row.reply_to);
     if (r) {
+      const gone = !!r.deleted_at || !!hiddenReply;
       reply = {
         id: r.id,
         seq: r.seq,
-        text: r.deleted_at ? 'Deleted message' : r.text,
-        type: r.deleted_at ? 'text' : r.type,
+        text: gone ? 'Deleted message' : r.text,
+        type: gone ? 'text' : r.type,
         sender: r.display_name || 'Deleted',
       };
     }
@@ -1946,8 +1997,26 @@ function createMessage(opts) {
     if (topic) topicId = topic.id;
   }
 
-  if (opts.mediaId && !db.prepare('SELECT 1 FROM media WHERE id = ?').get(opts.mediaId)) {
-    throw httpError(400, 'Unknown media');
+  /* A message may only reference media the sender can actually see. Without this check any
+     known media id (for example one a recipient just viewed in a private chat) could be
+     attached to a new message in another chat, which made /media hand the bytes to people
+     who were never meant to see them. Stickers are shared by design; a message the sender can
+     reach in one of their chats is the normal forwarding case; view-once bytes stay with their
+     owner because reposting the id would hand them to a second audience. */
+  if (opts.mediaId) {
+    const media = db.prepare('SELECT * FROM media WHERE id = ?').get(opts.mediaId);
+    if (!media) throw httpError(400, 'Unknown media');
+    if (media.owner_id !== user.id && media.kind !== 'sticker') {
+      if (media.view_once) throw httpError(403, 'View-once media cannot be forwarded');
+      const visible = db
+        .prepare(
+          `SELECT 1 FROM messages m
+             JOIN chat_members cm ON cm.chat_id = m.chat_id AND cm.user_id = ?
+            WHERE m.media_id = ? AND m.deleted_at IS NULL LIMIT 1`
+        )
+        .get(user.id, media.id);
+      if (!visible) throw httpError(403, 'That media is not yours');
+    }
   }
   /* View-once is a property of the attachment, so it is stamped on the media row at send
      time. Marking it later would let the sender flip a delivered photo to one-time. */
@@ -2142,9 +2211,15 @@ function emitChatUpdated(chatId) {
 
 /* Who voted for what is the one part of a message that differs per reader: an anonymous poll
    marks your own choice but must not name anyone else. Such a message is emitted per member;
-   everything else is identical for the whole room and goes out once. */
+   everything else is identical for the whole room and goes out once. View-once media is also
+   per-reader: a broadcast serialised without a viewer id reported it as still viewable to
+   someone who had already opened it, so reacting to (or editing) a burned photo made it look
+   fresh again. */
 function emitMessage(chatId, event, row) {
-  if (!row || row.type !== 'poll') {
+  const media = row && row.media_id
+    ? db.prepare('SELECT view_once FROM media WHERE id = ?').get(row.media_id)
+    : null;
+  if (!row || (row.type !== 'poll' && !(media && media.view_once))) {
     io.to('chat:' + chatId).emit(event, { chatId, message: serializeMessage(row) });
     return;
   }
@@ -2156,8 +2231,12 @@ function emitMessage(chatId, event, row) {
 function emitPins(chatId) {
   for (const m of chatMembers(chatId)) {
     const pins = db
-      .prepare('SELECT message_id FROM pins WHERE chat_id = ? ORDER BY pinned_at DESC LIMIT 10')
-      .all(chatId)
+      .prepare(
+        `SELECT message_id FROM pins WHERE chat_id = ?
+           AND message_id NOT IN (SELECT message_id FROM hidden_messages WHERE user_id = ?)
+          ORDER BY pinned_at DESC LIMIT 10`
+      )
+      .all(chatId, m.id)
       .map((p) => db.prepare('SELECT * FROM messages WHERE id = ?').get(p.message_id))
       .filter(Boolean)
       .map((row) => serializeMessage(row, m.id));
@@ -2168,6 +2247,30 @@ function emitPins(chatId) {
 function emitChatRemoved(chatId, userId) {
   io.to('user:' + userId).emit('chat:removed', { chatId });
   io.in('user:' + userId).socketsLeave('chat:' + chatId);
+}
+
+/* Presence is profile data, so it obeys the same "Last seen & online" rule as the profile.
+   This used to be a blind broadcast to every shared chat, which leaked both the online flag
+   and an exact last-seen timestamp to people the owner had hidden it from. The audience is
+   the union of every chat the user belongs to, de-duplicated so a person who shares three
+   chats does not receive the same event three times. */
+function broadcastPresence(userId, online, lastSeen) {
+  const owner = userById(userId);
+  if (!owner) return;
+  const audience = new Set();
+  for (const chat of db.prepare('SELECT chat_id FROM chat_members WHERE user_id = ?').all(userId)) {
+    for (const member of db.prepare('SELECT user_id FROM chat_members WHERE chat_id = ?').all(chat.chat_id)) {
+      if (member.user_id !== userId) audience.add(member.user_id);
+    }
+  }
+  for (const memberId of audience) {
+    const allowed = canSee(owner, 'lastSeen', memberId);
+    io.to('user:' + memberId).emit('presence', {
+      userId,
+      online: allowed ? !!online : false,
+      lastSeen: allowed ? lastSeen : null,
+    });
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -2601,6 +2704,9 @@ app.get('/media/:id', (req, res) => {
   let allowed =
     media.owner_id === user.id ||
     media.kind === 'sticker' ||
+    /* A pinned track is public profile content: it is advertised on every profile and in the
+       directory, so refusing its bytes made the "pinned music" row silently unplayable. */
+    !!db.prepare('SELECT 1 FROM users WHERE pinned_track_media_id = ? LIMIT 1').get(media.id) ||
     !!db
       .prepare(
         `SELECT 1 FROM messages m
@@ -3087,7 +3193,7 @@ app.patch('/api/me', requireAuth, (req, res) => {
     db.prepare('UPDATE users SET privacy = ? WHERE id = ?').run(JSON.stringify(privacy), req.user.id);
   }
   const updated = publicUser(userById(req.user.id));
-  io.emit('user:updated', updated);
+  broadcastUserUpdate(req.user.id);
   res.json({ user: updated });
 });
 
@@ -3150,6 +3256,11 @@ app.post('/api/me/passcode', requireAuth, (req, res) => {
    "is this the right code"; a wrong answer is rate-limited by the same auth limiter. */
 app.post('/api/me/passcode/verify', requireAuth, (req, res) => {
   if (!req.user.passcode_hash) return res.json({ ok: true, passcode: false });
+  /* A four-digit local lock is only 10,000 guesses. A stolen session could otherwise grind
+     through it in a couple of minutes; the same limiter used for logins is enough here. */
+  if (limited('passcode|' + req.user.id, 10, 10 * 60 * 1000)) {
+    return res.status(429).json({ ok: false, error: 'Too many attempts, wait 10 minutes' });
+  }
   const ok = verifyPassword(String(req.body.passcode || ''), req.user.passcode_hash);
   res.status(ok ? 200 : 403).json({ ok, passcode: true });
 });
@@ -3201,7 +3312,7 @@ app.post(
           .run(req.user.id, id, now());
       });
       const updated = publicUser(userById(req.user.id));
-      io.emit('user:updated', updated);
+      broadcastUserUpdate(req.user.id);
       res.json({ user: updated, photos: userPhotos(req.user.id) });
     } catch (err) {
       console.error('[avatar]', err);
@@ -3375,18 +3486,21 @@ app.put('/api/me/pinned-track', requireAuth, (req, res) => {
   }
   db.prepare('UPDATE users SET pinned_track_media_id = ? WHERE id = ?').run(mediaId, req.user.id);
   const updated = publicUser(userById(req.user.id));
-  io.emit('user:updated', updated);
+  broadcastUserUpdate(req.user.id);
   res.json({ user: updated });
 });
 
 app.get('/api/users', requireAuth, (req, res) => {
   const q = cleanText(req.query.q, 24).toLowerCase().replace(/^@/, '');
   if (q.length < 2) return res.json({ users: [] });
+  /* A literal % or _ belongs in a name, so they are escaped. Without this typing "%" listed
+     every account on the server instead of searching for the character. */
+  const pattern = '%' + q.replace(/[\\%_]/g, (c) => '\\' + c) + '%';
   const rows = db
     .prepare(
-      'SELECT * FROM users WHERE username LIKE ? OR display_name LIKE ? ORDER BY username LIMIT 10'
+      "SELECT * FROM users WHERE username LIKE ? ESCAPE '\\' OR display_name LIKE ? ESCAPE '\\' ORDER BY username LIMIT 10"
     )
-    .all(q + '%', '%' + q + '%');
+    .all(pattern, pattern);
   res.json({ users: rows.map((row) => publicUserFor(row, req.user.id)) });
 });
 
@@ -3445,7 +3559,7 @@ app.post('/api/me/photos', requireAuth, (req, res) => {
     db.prepare('UPDATE users SET avatar_media_id = ? WHERE id = ?').run(mediaId, req.user.id);
   });
   const updated = publicUser(userById(req.user.id));
-  io.emit('user:updated', updated);
+  broadcastUserUpdate(req.user.id);
   res.json({ user: updated, photos: userPhotos(req.user.id) });
 });
 
@@ -3456,7 +3570,7 @@ app.delete('/api/me/photos/:id', requireAuth, (req, res) => {
   if (pid === 0) {
     db.prepare('UPDATE users SET avatar_media_id = NULL WHERE id = ?').run(req.user.id);
     const updated = publicUser(userById(req.user.id));
-    io.emit('user:updated', updated);
+    broadcastUserUpdate(req.user.id);
     return res.json({ user: updated, photos: userPhotos(req.user.id) });
   }
   const row = db.prepare('SELECT * FROM user_photos WHERE id = ? AND user_id = ?').get(pid, req.user.id);
@@ -3469,7 +3583,7 @@ app.delete('/api/me/photos/:id', requireAuth, (req, res) => {
     db.prepare('UPDATE users SET avatar_media_id = ? WHERE id = ?').run(next ? next.media_id : null, req.user.id);
   }
   const updated = publicUser(userById(req.user.id));
-  io.emit('user:updated', updated);
+  broadcastUserUpdate(req.user.id);
   res.json({ user: updated, photos: userPhotos(req.user.id) });
 });
 
@@ -3519,7 +3633,12 @@ app.post('/api/storage/clear-cache', requireAuth, (req, res) => {
   remember('SELECT avatar_media_id AS media_id FROM users WHERE avatar_media_id IS NOT NULL');
   remember('SELECT avatar_media_id AS media_id FROM chats WHERE avatar_media_id IS NOT NULL');
   remember('SELECT media_id FROM stickers WHERE media_id IS NOT NULL');
-  remember('SELECT cover_url AS media_id FROM sticker_packs WHERE cover_url IS NOT NULL');
+  /* Old packs stored the cover as a `/media/<id>` URL, not a bare id. Adding the URL to the
+     keep set protected nothing, so "clear cache" could delete a pack's cover. */
+  for (const row of db.prepare('SELECT cover_url FROM sticker_packs WHERE cover_url IS NOT NULL').all()) {
+    const id = String(row.cover_url).replace(/^\/media\//, '');
+    if (id) keep.add(id);
+  }
   remember('SELECT media_id FROM user_photos');
   remember('SELECT media_id FROM custom_emoji');
   remember('SELECT media_id FROM stories');
@@ -3630,6 +3749,21 @@ function storyVisibleTo(story, viewerId) {
   return storyAudienceAllows(story, viewerId);
 }
 
+/* A highlight is the permanent copy of a story: once the 24-hour window passes the story is
+   no longer live, but it is still on the profile and the viewer still shows its reaction row
+   and poll. Interactions therefore have to accept an expired row when a highlight references
+   it, under the same audience rule it was published with. */
+function storyArchived(storyId) {
+  return !!db.prepare('SELECT 1 FROM story_highlight_items WHERE story_id = ? LIMIT 1').get(storyId);
+}
+
+function storyInteractive(story, viewerId) {
+  if (!story) return false;
+  if (!canSee(userById(story.user_id), 'stories', viewerId)) return false;
+  if (story.expires_at > now()) return storyAudienceAllows(story, viewerId);
+  return storyArchived(story.id) && storyAudienceAllows(story, viewerId);
+}
+
 function serializeStory(row, viewerId) {
   const media = db.prepare('SELECT * FROM media WHERE id = ?').get(row.media_id);
   if (!media) return null;
@@ -3678,7 +3812,9 @@ function serializeStory(row, viewerId) {
     createdAt: row.created_at,
     expiresAt: row.expires_at,
     views: viewers,
-    mine: !!mine,
+    /* Your own story is not a thing you "view": the author never gets a story_views row, so
+       without this the rail kept drawing the unviewed ring around your own tile forever. */
+    mine: viewerId === row.user_id ? true : !!mine,
     myReaction: (mine && mine.reaction) || null,
     viewers: viewerId === row.user_id
       ? db
@@ -3882,14 +4018,16 @@ app.delete('/api/stories/:id', requireAuth, (req, res) => {
 app.post('/api/stories/:id/view', requireAuth, (req, res) => {
   const id = Number(req.params.id);
   const row = db.prepare('SELECT * FROM stories WHERE id = ?').get(id);
-  if (!row || row.expires_at <= now()) return res.status(404).json({ error: 'Story not found' });
+  if (!row) return res.status(404).json({ error: 'Story not found' });
   /* The author's global Stories key closes every interaction too, not just the rail. A
      viewer who kept a story id from before the key changed must not be able to record a
      view, which the author would see as activity on a story they hid. */
-  if (!canSee(userById(row.user_id), 'stories', req.user.id)) {
+  if (row.expires_at <= now() && !storyArchived(row.id)) {
+    return res.status(404).json({ error: 'Story not found' });
+  }
+  if (!storyInteractive(row, req.user.id)) {
     return res.status(403).json({ error: 'Not visible to you' });
   }
-  if (!storyVisibleTo(row, req.user.id)) return res.status(403).json({ error: 'Not visible to you' });
   if (row.user_id !== req.user.id) {
     /* Stealth mode is the viewer's, not the author's: a person who turned it on watches every
        story without appearing in its list. The story's own `stealth` flag is still honoured
@@ -3911,11 +4049,13 @@ app.post('/api/stories/:id/view', requireAuth, (req, res) => {
 app.post('/api/stories/:id/react', requireAuth, (req, res) => {
   const id = Number(req.params.id);
   const row = db.prepare('SELECT * FROM stories WHERE id = ?').get(id);
-  if (!row || row.expires_at <= now()) return res.status(404).json({ error: 'Story not found' });
-  if (!canSee(userById(row.user_id), 'stories', req.user.id)) {
+  if (!row) return res.status(404).json({ error: 'Story not found' });
+  if (row.expires_at <= now() && !storyArchived(row.id)) {
+    return res.status(404).json({ error: 'Story not found' });
+  }
+  if (!storyInteractive(row, req.user.id)) {
     return res.status(403).json({ error: 'Not visible to you' });
   }
-  if (!storyVisibleTo(row, req.user.id)) return res.status(403).json({ error: 'Not visible to you' });
   const emoji = req.body && req.body.emoji ? cleanText(req.body.emoji, 16) : null;
   db.prepare(
     `INSERT INTO story_views(story_id,user_id,viewed_at,reaction) VALUES(?,?,?,?)
@@ -3930,12 +4070,14 @@ app.post('/api/stories/:id/react', requireAuth, (req, res) => {
 app.post('/api/stories/:id/vote', requireAuth, (req, res) => {
   const id = Number(req.params.id);
   const row = db.prepare('SELECT * FROM stories WHERE id = ?').get(id);
-  if (!row || row.expires_at <= now()) return res.status(404).json({ error: 'Story not found' });
+  if (!row) return res.status(404).json({ error: 'Story not found' });
+  if (row.expires_at <= now() && !storyArchived(row.id)) {
+    return res.status(404).json({ error: 'Story not found' });
+  }
   if (!row.poll_question) return res.status(400).json({ error: 'This story has no poll' });
-  if (!canSee(userById(row.user_id), 'stories', req.user.id)) {
+  if (!storyInteractive(row, req.user.id)) {
     return res.status(403).json({ error: 'Not visible to you' });
   }
-  if (!storyVisibleTo(row, req.user.id)) return res.status(403).json({ error: 'Not visible to you' });
   const choice = String((req.body && req.body.choice) || '').toLowerCase();
   if (choice !== 'a' && choice !== 'b') return res.status(400).json({ error: 'Pick one of the options' });
   db.prepare(
@@ -4126,6 +4268,13 @@ app.post('/api/uploads', requireAuth, (req, res) => {
     : 'file';
   const mime = String((req.body && req.body.mime) || '').split(';')[0].trim().toLowerCase();
   if (!mimeAllowed(kind, mime)) return res.status(415).json({ error: 'Unsupported ' + kind + ' type: ' + mime });
+  /* The chunked route is the one used for large files, so it must honour the same per-kind
+     ceiling as the single-shot route. Without this a client could stream a 2 GB video past the
+     50 MB limit the app advertises and the single-shot path enforces. */
+  const limit = LIMITS[kind] || LIMITS.file;
+  if (total > limit) {
+    return res.status(413).json({ error: 'File too large (max ' + Math.round(limit / 1048576) + ' MB)' });
+  }
   const id = crypto.randomBytes(16).toString('hex');
   fs.writeFileSync(partialPath(id), Buffer.alloc(0));
   db.prepare(
@@ -4264,9 +4413,10 @@ app.get('/api/chats/:id/tags/:tag', requireAuth, (req, res) => {
       `SELECT m.* FROM messages m
          JOIN message_tags mt ON mt.message_id = m.id AND mt.user_id = ?
         WHERE m.chat_id = ? AND mt.tag = ? AND m.deleted_at IS NULL
+          AND m.id NOT IN (SELECT message_id FROM hidden_messages WHERE user_id = ?)
         ORDER BY m.seq DESC LIMIT 100`
     )
-    .all(req.user.id, chatId, tag);
+    .all(req.user.id, chatId, tag, req.user.id);
   res.json({ messages: rows.map((row) => serializeMessage(row, req.user.id)) });
 });
 
@@ -4767,8 +4917,12 @@ app.get('/api/chats/:id', requireAuth, (req, res) => {
   const chat = chatPayload(Number(req.params.id), req.user.id);
   if (!chat) return res.status(404).json({ error: 'Chat not found' });
   const pins = db
-    .prepare('SELECT message_id FROM pins WHERE chat_id = ? ORDER BY pinned_at DESC LIMIT 10')
-    .all(chat.id)
+    .prepare(
+      `SELECT message_id FROM pins WHERE chat_id = ?
+         AND message_id NOT IN (SELECT message_id FROM hidden_messages WHERE user_id = ?)
+        ORDER BY pinned_at DESC LIMIT 10`
+    )
+    .all(chat.id, req.user.id)
     .map((p) => db.prepare('SELECT * FROM messages WHERE id = ?').get(p.message_id))
     .filter(Boolean)
     .map((row) => serializeMessage(row, req.user.id));
@@ -4886,6 +5040,9 @@ app.patch('/api/chats/:id/members/:uid', requireAuth, (req, res) => {
   if (targetId === req.user.id) return res.status(400).json({ error: 'Cannot change own role' });
   const target = membership(chatId, targetId);
   if (!target) return res.status(404).json({ error: 'Not a member' });
+  /* The owner is the one fixed point of the hierarchy. Without this an admin could demote or
+     restrict the person who created the group, and could even strip the owner role entirely. */
+  if (target.role === 'owner') return res.status(400).json({ error: 'The owner cannot be changed' });
   /* An admin title ("Mom", "Dad") and a restriction set. Both are independent of the role:
      a member with a title is still a member, and an admin cannot be restricted. */
   if (req.body.customTitle !== undefined) {
@@ -5232,6 +5389,9 @@ app.patch('/api/messages/:id', requireAuth, (req, res) => {  const id = Number(r
     .run(text || null, now(), entities ? JSON.stringify(entities) : null, id);
   const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
   emitMessage(msg.chat_id, 'message:updated', row);
+  /* An edit to the newest message is also an edit to the chat-list preview. Nothing else
+     refreshed that row, so it kept showing the old text until a reload. */
+  emitChatUpdated(msg.chat_id);
   res.json({ message: serializeMessage(row, req.user.id) });
 });
 
@@ -5245,6 +5405,12 @@ app.delete('/api/messages/:id', requireAuth, (req, res) => {
 
   if (req.query.scope === 'me') {
     db.prepare('INSERT OR IGNORE INTO hidden_messages(user_id,message_id) VALUES(?,?)').run(req.user.id, id);
+    /* The pin drawer and the unread badge are computed from the tables directly, so hiding a
+       message has to refresh both for this device. Nothing is sent to the room: the message
+       stays visible to everybody else. */
+    emitPins(msg.chat_id);
+    const updated = chatPayload(msg.chat_id, req.user.id);
+    if (updated) io.to('user:' + req.user.id).emit('chat:updated', updated);
     return res.json({ ok: true, scope: 'me' });
   }
   if (msg.sender_id !== req.user.id && !canModerate(chat, mem)) {
@@ -5253,7 +5419,12 @@ app.delete('/api/messages/:id', requireAuth, (req, res) => {
   db.prepare('UPDATE messages SET deleted_at = ?, text = NULL, media_id = NULL WHERE id = ?').run(now(), id);
   db.prepare('DELETE FROM reactions WHERE message_id = ?').run(id);
   db.prepare('DELETE FROM pins WHERE message_id = ?').run(id);
+  emitPins(msg.chat_id);
   io.to('chat:' + msg.chat_id).emit('message:deleted', { chatId: msg.chat_id, messageId: id });
+  /* The chat list preview, the unread badge and the pin count all read the tables directly.
+     The client can only fall back to what it has loaded, which may be nothing, so the fresh
+     row for every member is what keeps the row showing the previous message. */
+  emitChatUpdated(msg.chat_id);
   res.json({ ok: true, scope: 'all' });
 });
 
@@ -5320,9 +5491,15 @@ app.post('/api/messages/:id/pin', requireAuth, (req, res) => {
 
   emitPins(msg.chat_id);
   res.json({
+    /* The same per-viewer hide list the drawer and the socket event use, so the answer to a
+       pin tap cannot put a message back that this reader deleted for themselves. */
     pins: db
-      .prepare('SELECT message_id FROM pins WHERE chat_id = ? ORDER BY pinned_at DESC LIMIT 10')
-      .all(msg.chat_id)
+      .prepare(
+        `SELECT message_id FROM pins WHERE chat_id = ?
+           AND message_id NOT IN (SELECT message_id FROM hidden_messages WHERE user_id = ?)
+          ORDER BY pinned_at DESC LIMIT 10`
+      )
+      .all(msg.chat_id, req.user.id)
       .map((p) => db.prepare('SELECT * FROM messages WHERE id = ?').get(p.message_id))
       .filter(Boolean)
       .map((row) => serializeMessage(row, req.user.id)),
@@ -5334,6 +5511,16 @@ app.post('/api/messages/:id/forward', requireAuth, (req, res) => {
   const msg = db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
   if (!msg || msg.deleted_at) return res.status(404).json({ error: 'Message not found' });
   if (!membership(msg.chat_id, req.user.id)) return res.status(403).json({ error: 'Not a member' });
+  /* The "Forwarded messages" privacy row means "who may forward what I send". Without this
+     check the setting was cosmetic and anyone could re-send a message the author had marked
+     contacts-only or nobody. Your own messages are always yours to forward. */
+  if (msg.sender_id !== req.user.id && !canSee(userById(msg.sender_id), 'forwards', req.user.id)) {
+    return res.status(403).json({ error: 'This message cannot be forwarded' });
+  }
+  const originalMedia = msg.media_id ? db.prepare('SELECT * FROM media WHERE id = ?').get(msg.media_id) : null;
+  if (originalMedia && originalMedia.view_once && originalMedia.owner_id !== req.user.id) {
+    return res.status(403).json({ error: 'View-once media cannot be forwarded' });
+  }
   const body = req.body || {};
   const hideSender = !!body.hideSender;
   /* "Strip caption" keeps the photo but drops the words. Media-only forwards keep their
@@ -5372,7 +5559,7 @@ app.get('/api/users/directory', requireAuth, (req, res) => {
   const users = rows
     .filter((u) => u.id !== req.user.id)
     .map((u) => ({
-      ...publicUser(u),
+      ...publicUserFor(u, req.user.id),
       directChatId: db
         .prepare(
           `SELECT c.id FROM chats c
@@ -5402,7 +5589,11 @@ app.get('/api/users/:id', requireAuth, (req, res) => {
 
   /* Shared media across the chats both people belong to, grouped for the profile tabs.
      Voice notes and music are separate tabs in Telegram, so `kind` decides between them rather
-     than routing every audio file into Voice. */
+     than routing every audio file into Voice.
+     View-once attachments are deliberately absent: the profile grid is a second, permanent
+     door to the same bytes, and opening it there never burns the view, so a photo meant to be
+     seen once could be replayed forever. Messages the viewer deleted for themselves are
+     likewise skipped, because the profile should not resurrect them. */
   const mediaRows = db
     .prepare(
       `SELECT m.kind, m.id, m.mime, m.name, m.duration, m.waveform, msg.created_at
@@ -5410,9 +5601,11 @@ app.get('/api/users/:id', requireAuth, (req, res) => {
          JOIN media m ON m.id = msg.media_id
          JOIN chat_members cm ON cm.chat_id = msg.chat_id AND cm.user_id = ?
         WHERE msg.sender_id = ? AND msg.deleted_at IS NULL
+          AND (m.view_once = 0 OR m.view_once IS NULL)
+          AND msg.id NOT IN (SELECT message_id FROM hidden_messages WHERE user_id = ?)
         ORDER BY msg.created_at DESC LIMIT 400`
     )
-    .all(req.user.id, id);
+    .all(req.user.id, id, req.user.id);
   const bucket = { photo: [], video: [], voice: [], music: [], gif: [], file: [] };
   /* `gif` is a stored kind of its own, and an animated GIF can also arrive as an ordinary image
      upload, so the mime decides as well as the kind. Order matters: GIF is checked before the
@@ -5446,9 +5639,10 @@ app.get('/api/users/:id', requireAuth, (req, res) => {
          FROM messages msg
          JOIN chat_members cm ON cm.chat_id = msg.chat_id AND cm.user_id = ?
         WHERE msg.sender_id = ? AND msg.deleted_at IS NULL AND msg.type = 'text'
+          AND msg.id NOT IN (SELECT message_id FROM hidden_messages WHERE user_id = ?)
         ORDER BY msg.created_at DESC LIMIT 200`
     )
-    .all(req.user.id, id);
+    .all(req.user.id, id, req.user.id);
   for (const row of linkRows) {
     let ents = null;
     if (row.entities) { try { ents = JSON.parse(row.entities); } catch (err) { ents = null; } }
@@ -5602,6 +5796,10 @@ app.delete('/api/chats/:id/messages', requireAuth, (req, res) => {
     const stmt = db.prepare('UPDATE messages SET deleted_at = ?, text = NULL WHERE id = ?');
     tx(() => { for (const row of rows) stmt.run(t, row.id); });
   }
+  /* Pins point at messages, so clearing the history has to clear the board too. Otherwise a
+     pinned bubble that no longer exists stayed at the top of the chat forever. */
+  db.prepare('DELETE FROM pins WHERE chat_id = ?').run(chatId);
+  emitPins(chatId);
   /* Clear the per-user hide list too: otherwise a member who had hidden the chat would keep
      an empty list forever, which is fine, but the counts stay consistent this way. */
   db.prepare(
@@ -5624,11 +5822,11 @@ app.get('/api/chats/:id/search', requireAuth, (req, res) => {
   const rows = db
     .prepare(
       `SELECT * FROM messages
-        WHERE chat_id = ? AND deleted_at IS NULL AND text LIKE ?
+        WHERE chat_id = ? AND deleted_at IS NULL AND text LIKE ? ESCAPE '\\'
           AND id NOT IN (SELECT message_id FROM hidden_messages WHERE user_id = ?)
         ORDER BY seq DESC LIMIT 50`
     )
-    .all(chatId, '%' + q.replace(/[%_]/g, (c) => '\\' + c) + '%', req.user.id);
+    .all(chatId, '%' + q.replace(/[\\%_]/g, (c) => '\\' + c) + '%', req.user.id);
   res.json({ messages: rows.map((row) => serializeMessage(row, req.user.id)) });
 });
 
@@ -5862,15 +6060,21 @@ function callParticipants(id) {
     )
     .all(id)
     .map((p) => {
-      const u = publicUser(userById(p.user_id));
+      const u = callUser(userById(p.user_id));
       return {
         id: p.user_id,
         state: p.state,
         joinedAt: p.joined_at,
         leftAt: p.left_at,
+        /* Group call tiles paint a photo, so the projection has to carry the avatar URL.
+           It deliberately does not carry `online`: that field was never read by the call UI
+           and leaked presence to every participant regardless of the last-seen setting. */
+        username: u ? u.username : null,
         displayName: u ? u.displayName : 'Deleted',
         color: u ? u.color : '#555',
-        online: isOnline(p.user_id),
+        avatarUrl: u ? u.avatarUrl : null,
+        status: u ? u.status : null,
+        badge: u ? u.badge : null,
       };
     });
 }
@@ -5884,6 +6088,23 @@ function callAudience(id) {
     .map((r) => r.user_id);
 }
 
+/* A call payload travels to every participant, so it must not carry profile fields that are
+   private to one viewer. The call UI only needs identity and paint data; last seen, online,
+   the birthday card and the owner-only stealth flag stay on the profile endpoint where they
+   can be filtered per viewer. */
+function callUser(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    username: row.username,
+    displayName: row.display_name,
+    color: row.color,
+    avatarUrl: row.avatar_media_id ? '/media/' + row.avatar_media_id : null,
+    status: statusFor(row),
+    badge: BADGE_IDS.has(row.badge) ? row.badge : null,
+  };
+}
+
 function callPayload(id) {
   const call = db.prepare('SELECT * FROM calls WHERE id = ?').get(id);
   if (!call) return null;
@@ -5895,8 +6116,8 @@ function callPayload(id) {
     kind: call.kind,
     status: call.status,
     group: !!call.group_mode,
-    caller: publicUser(userById(call.caller_id)),
-    callee: call.callee_id ? publicUser(userById(call.callee_id)) : null,
+    caller: callUser(userById(call.caller_id)),
+    callee: call.callee_id ? callUser(userById(call.callee_id)) : null,
     participants,
     joinedCount: live.length,
     createdAt: call.created_at,
@@ -5977,9 +6198,7 @@ io.on('connection', (socket) => {
   for (const chatId of chatIds) socket.join('chat:' + chatId);
 
   db.prepare('UPDATE users SET last_seen = ? WHERE id = ?').run(now(), uid);
-  for (const chatId of chatIds) {
-    socket.to('chat:' + chatId).emit('presence', { userId: uid, online: true, lastSeen: now() });
-  }
+  broadcastPresence(uid, true, now());
 
   /* A callee who was offline when the call started never saw `call:incoming`: it was
      emitted once, to no socket. Replaying still-ringing calls here makes tapping the push
@@ -6094,6 +6313,12 @@ io.on('connection', (socket) => {
         .all(chatId, uid)
         .map((r) => r.user_id);
       if (!others.length) return fail('No one to call');
+      /* The privacy matrix has a "Voice & video calls" row. It was stored and shown but never
+         consulted, so "Nobody" still rang. It governs direct calls; a group call is a room
+         people are already in, and its invitations are not a personal call from one person. */
+      if (chat.type === 'dm' && !canSee(userById(others[0]), 'calls', uid)) {
+        return fail('This person does not accept calls from you');
+      }
       if (others.length + 1 > CALL_LIMITS[kind]) {
         return fail(kind === 'video'
           ? 'A group video call is limited to ' + CALL_LIMITS.video + ' people on this server'
@@ -6270,9 +6495,7 @@ io.on('connection', (socket) => {
     if (!isOnline(uid)) {
       const t = now();
       db.prepare('UPDATE users SET last_seen = ? WHERE id = ?').run(t, uid);
-      for (const chatId of chatIds) {
-        io.to('chat:' + chatId).emit('presence', { userId: uid, online: false, lastSeen: t });
-      }
+      broadcastPresence(uid, false, t);
       /* A dropped socket is a hang-up, the same as pressing Leave. In a group the others stay. */
       const active = db
         .prepare(
@@ -6557,10 +6780,18 @@ function destroyMessage(row) {
   db.prepare(
     "UPDATE messages SET deleted_at = ?, text = NULL, media_id = NULL, entities = NULL WHERE id = ?"
   ).run(now(), row.id);
+  /* An expired secret-chat message must stop attracting reactions and must leave the pin
+     board, or the UI kept a dead bubble above live ones until a restart. */
+  db.prepare('DELETE FROM reactions WHERE message_id = ?').run(row.id);
+  const pin = db.prepare('DELETE FROM pins WHERE message_id = ?').run(row.id);
   io.to('chat:' + row.chat_id).emit('message:deleted', {
     chatId: row.chat_id,
     messageId: row.id,
   });
+  if (Number(pin.changes) > 0) emitPins(row.chat_id);
+  /* An expiring secret-chat message can be the newest one, so the list preview has to move on
+     instead of keeping the vanished text. */
+  emitChatUpdated(row.chat_id);
 }
 
 /* Whether any permanent row still points at a media file. The sweep uses it before deleting

@@ -7389,6 +7389,9 @@
     };
     del.addEventListener('click', () => finish(false));
     send.addEventListener('click', () => finish(true));
+    /* Closing by backdrop or Escape must stop the preview and revoke its blob URL; otherwise
+       the deleted recording keeps playing under a modal that is gone. */
+    modalCancel = () => finish(false);
     card.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') finish(false);
       if (e.key === 'Enter') finish(true);
@@ -8069,6 +8072,7 @@
       })));
       card.appendChild(actions);
       openModal(card);
+      modalCancel = () => done(null);
       setTimeout(() => emojiInput.focus(), 50);
     });
   }
@@ -8897,8 +8901,13 @@
   /* ------------------------------------------------------------------ */
   /* modals                                                              */
   /* ------------------------------------------------------------------ */
+  /* Promise-based editors need to hear about a backdrop click or Escape, not only their own
+     Cancel button. Without this the dialog closed while the awaiting caller sat forever with a
+     disabled button, and its object URL was never revoked. */
+  let modalCancel = null;
   function openModal(node, wide) {
     const card = $('modalCard');
+    modalCancel = null;
     card.innerHTML = '';
     card.classList.toggle('wide', !!wide);
     if (typeof node === 'string') card.innerHTML = node;
@@ -8906,9 +8915,16 @@
     $('modal').hidden = false;
   }
   function closeModal() {
+    modalCancel = null;
     $('modal').hidden = true;
     $('modalCard').innerHTML = '';
     $('modalCard').classList.remove('wide');
+  }
+  function dismissModal() {
+    const cancel = modalCancel;
+    modalCancel = null;
+    if (cancel) cancel();
+    closeModal();
   }
 
   function button(text, cls, onClick) {
@@ -8950,6 +8966,8 @@
         if (e.key === 'Escape') { e.preventDefault(); finish(null); }
       });
       openModal(card);
+      /* Backdrop/Escape must settle the promise too, or the caller waits forever. */
+      modalCancel = () => finish(null);
       setTimeout(() => input.focus(), 60);
     });
   }
@@ -10133,14 +10151,20 @@
     return new Promise((resolve) => {
       const url = URL.createObjectURL(file);
       const img = new Image();
-      img.onload = () => buildAvatarEditor(img, url, (result) => {
-        URL.revokeObjectURL(url);
-        resolve(result);
-        if (onDone) onDone(result);
-      }, () => {
-        URL.revokeObjectURL(url);
-        resolve(null);
-      });
+      img.onload = () => {
+        let settled = false;
+        const done = (result) => {
+          if (settled) return;
+          settled = true;
+          URL.revokeObjectURL(url);
+          resolve(result);
+          if (result && onDone) onDone(result);
+        };
+        const cancel = () => done(null);
+        buildAvatarEditor(img, url, done, cancel);
+        /* Set after buildAvatarEditor: its openModal call clears the previous hook. */
+        modalCancel = cancel;
+      };
       img.onerror = () => {
         URL.revokeObjectURL(url);
         toast('That file is not an image');
@@ -13160,7 +13184,7 @@
     rail.appendChild(own);
 
     for (const g of S.storyGroups) {
-      if (g.user.id === S.me.id) continue;
+      if (g.user.id === S.me.id || g.highlight) continue;
       const item = document.createElement('button');
       item.type = 'button';
       item.className = 'story-item';
@@ -13281,6 +13305,9 @@
       if (!f) return toast('Pick a photo first');
       if (!/^image\//.test(f.type)) return toast('Only photos can be edited; videos go as they are');
       const edited = await openStoryEditor(f);
+      /* The editor replaces the composer inside the single modal slot. Put the composer back
+         with its chosen ttl/privacy/caption still in place, whether the edit was saved or not. */
+      openModal(card);
       if (edited) {
         picked = edited;
         toast('Photo edited');
@@ -13332,9 +13359,19 @@
       publish.disabled = true;
       publish.textContent = 'Uploading…';
       try {
-        const prepared = /^image\//.test(f.type) ? await compressImage(f) : f;
+        /* `compressImage` returns { blob, width, height }, not a Blob. Passing the wrapper
+           straight to uploadChunked left `blob.size` undefined, so the server rejected the
+           upload with "Total size must be between 1 byte and 2 GB" before any bytes moved. */
+        const compressible = /^image\/(png|jpeg|webp|avif)$/.test(f.type);
+        const packed = compressible ? await compressImage(f) : null;
+        const prepared = packed ? packed.blob : f;
         const kind = /^image\//.test(f.type) ? 'image' : 'video';
-        const media = await uploadChunked(prepared, kind, f.name || 'story', {}, S.activeId);
+        const extra = packed ? { width: packed.width, height: packed.height } : {};
+        const name = packed ? 'story.jpg' : (f.name || 'story');
+        /* A story is not attached to a chat. Passing the open chat id here made a small
+           photo go through the chat upload route, which is both unnecessary and wrong when
+           the tab is open in the background. */
+        const media = await uploadChunked(prepared, kind, name, extra, null);
         await api('/api/stories', {
           method: 'POST',
           body: JSON.stringify({
@@ -13428,6 +13465,12 @@
     $('storyViewer').hidden = true;
     document.body.classList.remove('story-open');
     S.storyView = null;
+    /* A highlight is a temporary group added to S.storyGroups so the viewer can navigate it.
+       Left behind, it rendered as an extra ring in the live rail after the viewer closed. */
+    if (S.storyGroups.some((g) => g.highlight)) {
+      S.storyGroups = S.storyGroups.filter((g) => !g.highlight);
+      renderStoryRail();
+    }
   }
 
   function markStorySeen(story) {
@@ -13589,6 +13632,12 @@
       views.style.flex = '1';
       views.textContent = story.views + (story.views === 1 ? ' view' : ' views');
       footer.appendChild(views);
+      /* Without this, somebody who already had a live story had no way to publish another
+         one: their rail tile opens the viewer, and the viewer only offered Delete. */
+      footer.appendChild(button('Add', 'ghost small', () => {
+        closeStoryViewer();
+        openStoryComposer();
+      }));
       footer.appendChild(button('Delete', 'danger small', async () => {
         try {
           await api('/api/stories/' + story.id, { method: 'DELETE' });
@@ -13603,9 +13652,13 @@
         b.className = 'sv-react' + (story.myReaction === emoji ? ' active' : '');
         b.textContent = emoji;
         b.addEventListener('click', async () => {
+          /* Tapping the same reaction again removes it. The server stores the reaction on the
+             view row, so "remove" has to be sent as a null emoji; the old code only cleared
+             the local flag, and the reaction came back on the next fetch. */
+          const next = story.myReaction === emoji ? null : emoji;
           try {
-            await api('/api/stories/' + story.id + '/react', { method: 'POST', body: JSON.stringify({ emoji }) });
-            story.myReaction = story.myReaction === emoji ? null : emoji;
+            await api('/api/stories/' + story.id + '/react', { method: 'POST', body: JSON.stringify({ emoji: next }) });
+            story.myReaction = next;
             $('svFooter').querySelectorAll('.sv-react').forEach((x) => x.classList.toggle('active', x.textContent === story.myReaction));
           } catch (err) { toast(err.message); }
         });
@@ -13851,17 +13904,20 @@
           if (shot) ctx.putImageData(shot, 0, 0);
         };
 
+        const finish = (result) => { closeModal(); resolve(result); };
         const actions = document.createElement('div');
         actions.className = 'actions';
         actions.appendChild(button('Use photo', 'primary', () => {
           canvas.toBlob((blob) => {
-            if (!blob) return resolve(null);
-            resolve(new File([blob], (file.name || 'story').replace(/\.[^.]+$/, '') + '.jpg', { type: 'image/jpeg' }));
+            if (!blob) return finish(null);
+            finish(new File([blob], (file.name || 'story').replace(/\.[^.]+$/, '') + '.jpg', { type: 'image/jpeg' }));
           }, 'image/jpeg', 0.9);
         }));
-        actions.appendChild(button('Cancel', '', () => resolve(null)));
+        actions.appendChild(button('Cancel', '', () => finish(null)));
         card.appendChild(actions);
         openModal(card, true);
+        /* Backdrop and Escape must settle the promise and return to the composer. */
+        modalCancel = () => finish(null);
       };
       img.onerror = () => { URL.revokeObjectURL(url); resolve(null); };
       img.src = url;
@@ -14646,16 +14702,15 @@
       input.type = 'password';
       input.autocomplete = 'current-password';
       card.appendChild(input);
+      const finish = (value) => { closeModal(); resolve(value); };
       const actions = document.createElement('div');
       actions.className = 'actions';
-      actions.appendChild(button('Confirm', 'primary', () => {
-        const value = input.value;
-        closeModal();
-        resolve(value);
-      }));
-      actions.appendChild(button('Cancel', '', () => { closeModal(); resolve(''); }));
+      actions.appendChild(button('Confirm', 'primary', () => finish(input.value)));
+      actions.appendChild(button('Cancel', '', () => finish('')));
       card.appendChild(actions);
       openModal(card);
+      /* Backdrop and Escape must settle the promise, or the passcode setup awaits forever. */
+      modalCancel = () => finish('');
       input.focus();
     });
   }
@@ -15220,8 +15275,9 @@
        lives under a chat, though; a story or profile photo can be uploaded with no chat open,
        and /api/uploads accepts a null chatId. Falling through in that case keeps a small
        photo from failing while a large video already worked. */
-    if (total <= CHUNK_SIZE && (chatId || S.activeId)) {
-      return uploadMedia(blob, kind, name, extra, chatId);
+    const targetChat = chatId === undefined ? S.activeId : chatId;
+    if (total <= CHUNK_SIZE && targetChat) {
+      return uploadMedia(blob, kind, name, extra, targetChat);
     }
     const mime = blob.type || 'application/octet-stream';
     const init = await api('/api/uploads', {
@@ -15902,7 +15958,7 @@
         /* A locked app is not dismissible: the passcode screen is the only way in. */
         if (S.locked) return;
         if (S.pending.length) cancelPending();
-        closeModal();
+        dismissModal();
       }
     });
 
@@ -15921,7 +15977,7 @@
       if ($('modal').hidden) return;
       if ($('modalCard').querySelector('.vn-review')) return;
       if (S.pending.length) cancelPending();
-      closeModal();
+      dismissModal();
       const back = $('chatMenuBtn');
       if (back) back.focus({ preventScroll: true });
     });
