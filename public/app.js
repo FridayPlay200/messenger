@@ -97,6 +97,9 @@
     storyGroups: [],
     storyView: null,
     storyTimer: null,
+    storyPaused: false,
+    storyDeadline: 0,
+    storyPausedRemaining: 0,
     /* deep links processed once */
     deepDone: false,
     /* chunked upload cursor */
@@ -178,16 +181,17 @@
       img.src = url + (url.indexOf('/media/') === 0 ? '?thumb=1' : '');
       img.alt = '';
       img.draggable = false;
-      /* A photo that fails to load must fall back to initials, not leave a blank circle. */
+      /* A photo that fails to load must fall back to initials, not leave a blank circle.
+         The listener must stay attached: `{ once: true }` removed it after the first failure,
+         so the retry could fail silently and the circle stayed empty forever. */
       img.addEventListener('error', () => {
         if (img.dataset.fellBack) {
-          el._avatarUrl = null;
           el.textContent = initials(name);
           return;
         }
         img.dataset.fellBack = '1';
         img.src = url;
-      }, { once: true });
+      });
       el.appendChild(img);
       return;
     }
@@ -9615,6 +9619,13 @@
       if (chat) toggleChatMute(chat);
       closeModal();
     }));
+    /* Highlights are per-profile and have their own sheet. Without this button the manager
+       was only reachable from inside its own "Create highlight" callback, so nobody could
+       open it at all. */
+    actions.appendChild(act('image', 'Highlights', () => {
+      closeModal();
+      openHighlightManager(user.id);
+    }));
     card.appendChild(actions);
 
     /* The photo gallery sits above the shared-media tabs, the way Telegram's profile shows the
@@ -9710,7 +9721,13 @@
           const cap = document.createElement('span');
           cap.textContent = h.title + (h.count ? ' · ' + h.count : '');
           cell.appendChild(cap);
-          cell.addEventListener('click', () => { if (h.coverUrl) openLightbox(h.coverUrl); });
+          /* A highlight is a collection, not a single picture: tapping it used to open only
+             the cover in the lightbox. Open the whole set in the story viewer instead. */
+          cell.addEventListener('click', async () => {
+            closeModal();
+            try { await openHighlightViewer(h.id, h.title, h.coverUrl); }
+            catch (err) { toast(err.message); }
+          });
           wrap.appendChild(cell);
         }
         panes.appendChild(wrap);
@@ -13302,23 +13319,22 @@
     const publish = button('Publish', 'primary', async () => {
       const f = picked || (file.files && file.files[0]);
       if (!f) return toast('Pick a photo or video first');
+      /* A poll needs all three fields; filling only one is a mistake worth naming rather
+         than a poll silently left off the story. Validate before uploading, or a rejected
+         poll leaves an orphaned media row behind. */
+      const pollQuestion = pollQ.value.trim();
+      const pollAValue = pollA.value.trim();
+      const pollBValue = pollB.value.trim();
+      const pollFilled = pollQuestion || pollAValue || pollBValue;
+      if (pollFilled && !(pollQuestion && pollAValue && pollBValue)) {
+        return toast('A story poll needs a question and two options');
+      }
       publish.disabled = true;
       publish.textContent = 'Uploading…';
       try {
         const prepared = /^image\//.test(f.type) ? await compressImage(f) : f;
         const kind = /^image\//.test(f.type) ? 'image' : 'video';
         const media = await uploadChunked(prepared, kind, f.name || 'story', {}, S.activeId);
-        /* A poll needs all three fields; filling only one is a mistake worth naming rather
-           than a poll silently left off the story. */
-        const pollQuestion = pollQ.value.trim();
-        const pollAValue = pollA.value.trim();
-        const pollBValue = pollB.value.trim();
-        const pollFilled = pollQuestion || pollAValue || pollBValue;
-        if (pollFilled && !(pollQuestion && pollAValue && pollBValue)) {
-          publish.disabled = false;
-          publish.textContent = 'Publish';
-          return toast('A story poll needs a question and two options');
-        }
         await api('/api/stories', {
           method: 'POST',
           body: JSON.stringify({
@@ -13383,17 +13399,26 @@
   async function openStoryViewer(userId) {
     const group = S.storyGroups.find((g) => g.user.id === userId);
     if (!group || !group.stories.length) return;
-    S.storyView = { userId, index: 0, group };
+    /* Start where the new content is. Tapping a ring used to replay every already-seen
+       story before reaching the one that made the ring look unviewed. */
+    const firstUnviewed = group.stories.findIndex((s) => !s.mine);
+    S.storyView = { userId, index: firstUnviewed >= 0 ? firstUnviewed : 0, group };
     S.storyPaused = false;
+    S.storyPausedRemaining = 0;
+    S.storyDeadline = 0;
     $('storyViewer').hidden = false;
     document.body.classList.add('story-open');
+    /* paintStory marks the current story seen; doing it here as well sent two view POSTs
+       for the same story on every open. */
     paintStory();
-    markStorySeen(group.stories[0]);
   }
 
   function closeStoryViewer() {
     clearTimeout(S.storyTimer);
     S.storyTimer = null;
+    S.storyPaused = false;
+    S.storyPausedRemaining = 0;
+    S.storyDeadline = 0;
     const media = $('svMedia');
     media.innerHTML = '';
     /* The poll belongs to the story, so it is cleared with it; leaving it behind would show
@@ -13414,6 +13439,10 @@
     api('/api/stories/' + story.id + '/view', { method: 'POST', body: '{}' }).catch(() => {});
     const group = S.storyGroups.find((g) => g.user.id === story.userId);
     if (group) {
+      /* The same story may also be open from a highlight; mark that copy too so the live
+         rail does not keep showing it as unviewed until the next fetch. */
+      const same = group.stories.find((s) => s.id === story.id);
+      if (same) same.mine = true;
       group.hasUnviewed = group.stories.some((s) => !s.mine);
       renderStoryRail();
     }
@@ -13480,13 +13509,14 @@
       if (i === view.index) {
         const fill = document.createElement('b');
         bar.appendChild(fill);
-        /* Animate the current bar over the story's natural lifetime. CSS transition keeps
-           the fill in sync with the JS timer without a render loop. */
-        const ms = story.kind === 'video' ? 15000 : 5000;
-        requestAnimationFrame(() => {
-          fill.style.transition = 'width ' + ms + 'ms linear';
-          fill.style.width = '100%';
-        });
+        /* A photo has a known lifetime. A video's duration is only known after metadata, so
+           its bar waits for that instead of guessing 15 seconds and then restarting. */
+        if (story.kind !== 'video') {
+          requestAnimationFrame(() => {
+            fill.style.transition = 'width 5000ms linear';
+            fill.style.width = '100%';
+          });
+        }
       }
       bars.appendChild(bar);
     }
@@ -13495,6 +13525,8 @@
     $('svName').textContent = view.group.user.displayName;
     $('svTime').textContent = timeAgo(story.createdAt) + ' · ' + story.ttlHours + ' h';
 
+    S.storyPaused = false;
+    S.storyPausedRemaining = 0;
     const media = $('svMedia');
     media.innerHTML = '';
     if (story.kind === 'video') {
@@ -13503,24 +13535,42 @@
       v.autoplay = true;
       v.playsInline = true;
       v.loop = false;
-      v.addEventListener('ended', nextStory);
+      /* A detached video can still deliver a late event; only the story on screen may react
+         to it, or an old clip would advance the new one. */
+      const stillCurrent = () => S.storyView === view && view.group.stories[view.index] === story;
+      v.addEventListener('ended', () => { if (stillCurrent()) nextStory(); });
+      /* A broken video must not trap the viewer on a frozen frame. */
+      v.addEventListener('error', () => { if (stillCurrent()) nextStory(); });
       v.addEventListener('loadedmetadata', () => {
+        if (!stillCurrent()) return;
         const bar = $('svBars').children[view.index];
         const fill = bar && bar.querySelector('b');
-        if (fill && Number.isFinite(v.duration) && v.duration > 0) {
-          fill.style.transition = 'width ' + Math.round(v.duration * 1000) + 'ms linear';
+        const ms = Number.isFinite(v.duration) && v.duration > 0
+          ? Math.max(1000, Math.round((v.duration - v.currentTime) * 1000))
+          : 60000;
+        if (S.storyPaused) return;
+        if (fill) {
+          fill.style.transition = 'width ' + ms + 'ms linear';
           fill.style.width = '100%';
         }
+        /* `ended` advances the story; this timer is only a safety net for a stalled video.
+           It uses the real duration, so a clip longer than a minute is not cut off. */
+        clearTimeout(S.storyTimer);
+        S.storyDeadline = Date.now() + ms;
+        S.storyTimer = setTimeout(nextStory, ms + 1500);
       });
       media.appendChild(v);
       clearTimeout(S.storyTimer);
-      S.storyTimer = setTimeout(nextStory, 60000);
+      /* Metadata has not arrived yet; give the download a generous window, then advance. */
+      S.storyDeadline = Date.now() + 120000;
+      S.storyTimer = setTimeout(nextStory, 120000);
     } else {
       const img = document.createElement('img');
       img.src = '/media/' + story.mediaId;
       img.alt = 'Story';
       media.appendChild(img);
       clearTimeout(S.storyTimer);
+      S.storyDeadline = Date.now() + 5000;
       S.storyTimer = setTimeout(nextStory, 5000);
     }
 
@@ -13565,19 +13615,24 @@
     markStorySeen(story);
   }
 
-  /* Holding a story pauses it: the timer is cleared and the progress bar freezes. Resuming
-     simply restarts the remaining time, which is close enough and never drifts. */
+  /* Holding a story pauses it: the timer is cleared, a video is actually paused and the
+     progress bar freezes at its current percentage. Resuming continues from the real
+     remaining time instead of restarting a fixed 5/15 seconds. */
   function pauseStory() {
-    if (!S.storyView) return;
+    if (!S.storyView || S.storyPaused) return;
     S.storyPaused = true;
+    S.storyPausedRemaining = Math.max(0, S.storyDeadline - Date.now());
     clearTimeout(S.storyTimer);
     S.storyTimer = null;
-    const fill = $('svBars').children[S.storyView.index];
-    const bar = fill && fill.querySelector('b');
-    if (bar) {
-      const width = bar.getBoundingClientRect().width;
-      bar.style.transition = 'none';
-      bar.style.width = width + 'px';
+    const video = $('svMedia').querySelector('video');
+    if (video && !video.paused) video.pause();
+    const bar = $('svBars').children[S.storyView.index];
+    const fill = bar && bar.querySelector('b');
+    if (fill) {
+      const parent = fill.parentElement.getBoundingClientRect().width;
+      const width = fill.getBoundingClientRect().width;
+      fill.style.transition = 'none';
+      fill.style.width = (parent > 0 ? (width / parent) * 100 : 0) + '%';
     }
     $('svPause').hidden = false;
   }
@@ -13587,9 +13642,26 @@
     S.storyPaused = false;
     $('svPause').hidden = true;
     const story = S.storyView.group.stories[S.storyView.index];
-    const ms = story && story.kind === 'video' ? 15000 : 5000;
+    const video = $('svMedia').querySelector('video');
+    let ms = S.storyPausedRemaining;
+    if (video) {
+      /* The media clock is the truth for a video: the element may have stopped a moment
+         before the pointer handler ran. */
+      ms = Number.isFinite(video.duration) && video.duration > 0
+        ? Math.max(0, Math.round((video.duration - video.currentTime) * 1000))
+        : ms;
+      video.play().catch(() => {});
+    }
+    if (!Number.isFinite(ms) || ms <= 0) ms = story && story.kind === 'video' ? 15000 : 5000;
+    const bar = $('svBars').children[S.storyView.index];
+    const fill = bar && bar.querySelector('b');
+    if (fill) {
+      fill.style.transition = 'width ' + ms + 'ms linear';
+      fill.style.width = '100%';
+    }
     clearTimeout(S.storyTimer);
-    S.storyTimer = setTimeout(nextStory, ms);
+    S.storyDeadline = Date.now() + ms;
+    S.storyTimer = setTimeout(nextStory, ms + (video ? 1500 : 0));
   }
 
   function nextStory() {
@@ -13601,9 +13673,12 @@
       paintStory();
       return;
     }
+    /* A highlight is a closed collection, not a feed: finish it instead of flowing into
+       somebody else's live stories. */
+    if (view.group.highlight) return closeStoryViewer();
     /* End of this author: move to the next author in the rail that has something unseen,
        then wrap to the first. Closing is the fallback when there is nobody else. */
-    const ordered = S.storyGroups.filter((g) => g.user.id !== S.me.id);
+    const ordered = S.storyGroups.filter((g) => g.user.id !== S.me.id && !g.highlight);
     const pos = ordered.findIndex((g) => g.user.id === view.userId);
     const after = ordered.slice(pos + 1).concat(ordered.slice(0, Math.max(0, pos)));
     const target = after.find((g) => g.hasUnviewed) || after[0];
@@ -13624,7 +13699,8 @@
       paintStory();
       return;
     }
-    const ordered = S.storyGroups.filter((g) => g.user.id !== S.me.id);
+    if (view.group.highlight) return closeStoryViewer();
+    const ordered = S.storyGroups.filter((g) => g.user.id !== S.me.id && !g.highlight);
     const pos = ordered.findIndex((g) => g.user.id === view.userId);
     const before = ordered[pos - 1];
     if (before) {
@@ -13795,6 +13871,24 @@
   /* ------------------------------------------------------------------ */
   /* story highlights                                                    */
   /* ------------------------------------------------------------------ */
+  /* Open a saved highlight in the same full-screen viewer as a live story. The group gets a
+     string key so it cannot collide with a numeric user id, and opening the same highlight
+     twice replaces its group instead of piling up duplicates. */
+  async function openHighlightViewer(highlightId, title, coverUrl) {
+    const res = await api('/api/highlights/' + highlightId);
+    if (!res.highlight.stories.length) return toast('That highlight is empty');
+    const key = 'hl:' + highlightId;
+    S.storyGroups = S.storyGroups.filter((g) => g.user.id !== key);
+    S.storyGroups.push({
+      user: { id: key, displayName: title || res.highlight.title || 'Highlight', avatarUrl: coverUrl || null },
+      stories: res.highlight.stories,
+      hasUnviewed: false,
+      allViewed: true,
+      highlight: true,
+    });
+    openStoryViewer(key);
+  }
+
   async function openHighlightManager(userId) {
     let data;
     try { data = await api('/api/users/' + userId + '/stories'); }
@@ -13822,17 +13916,8 @@
       item.appendChild(label);
       item.addEventListener('click', async () => {
         closeModal();
-        try {
-          const res = await api('/api/highlights/' + h.id);
-          if (!res.highlight.stories.length) return toast('That highlight is empty');
-          S.storyGroups.push({
-            user: { id: userId, displayName: h.title, avatarUrl: h.coverUrl },
-            stories: res.highlight.stories,
-            hasUnviewed: false,
-            allViewed: true,
-          });
-          openStoryViewer(userId + ':hl:' + h.id);
-        } catch (err) { toast(err.message); }
+        try { await openHighlightViewer(h.id, h.title, h.coverUrl); }
+        catch (err) { toast(err.message); }
       });
       row.appendChild(item);
     }
@@ -15131,8 +15216,13 @@
   async function uploadChunked(blob, kind, name, extra, chatId) {
     const total = blob.size;
     /* Small files are cheaper in one request: a session create + N puts is more round trips
-       than one POST, and the whole point of chunking is the large case. */
-    if (total <= CHUNK_SIZE) return uploadMedia(blob, kind, name, extra, chatId);
+       than one POST, and the whole point of chunking is the large case. The single-shot route
+       lives under a chat, though; a story or profile photo can be uploaded with no chat open,
+       and /api/uploads accepts a null chatId. Falling through in that case keeps a small
+       photo from failing while a large video already worked. */
+    if (total <= CHUNK_SIZE && (chatId || S.activeId)) {
+      return uploadMedia(blob, kind, name, extra, chatId);
+    }
     const mime = blob.type || 'application/octet-stream';
     const init = await api('/api/uploads', {
       method: 'POST',

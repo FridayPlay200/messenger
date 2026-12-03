@@ -745,7 +745,9 @@ ipcMain.handle('nest:update', async (_event, payload) => {
     if (!res.ok) return { started: false, error: 'HTTP ' + res.status };
     const bytes = Buffer.from(await res.arrayBuffer());
     const digest = crypto.createHash('sha256').update(bytes).digest('hex');
-    if (data.sha256 && String(data.sha256).toLowerCase() !== digest) {
+    /* A package without a published hash is not a verifiable update. Refusing it is the
+       whole point of the check: an empty string used to skip verification entirely. */
+    if (!data.sha256 || String(data.sha256).toLowerCase() !== digest) {
       return { started: false, error: 'checksum' };
     }
     fs.writeFileSync(file, bytes);

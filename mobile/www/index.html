@@ -1784,7 +1784,10 @@
   .dir-search { position: sticky; top: -19px; z-index: 2; background: var(--panel); padding: 2px 0 8px; margin: -2px 0 0; }
   .dir-search input { width: 100%; }
   .dir-letter {
-    position: sticky; top: 34px; z-index: 1;
+    /* Sticky is relative to the scrolling `.dir-list`, not the viewport. The old 34px offset
+       pinned each heading below the top and left a strip where the previous row's avatar
+       stayed visible above it. */
+    position: sticky; top: 0; z-index: 1;
     padding: 5px 4px 3px; font-size: 11.5px; font-weight: 700; letter-spacing: .06em;
     color: var(--accent); background: var(--panel);
   }
@@ -1813,6 +1816,17 @@
     transition: background .14s;
   }
   .list-item:hover { background: var(--panel-2); }
+  /* Directory rows: the name and username share a flexible column. Without this a long
+     unbroken display name widened the row past the list and clipped the username. */
+  .li-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+  .li-title {
+    font-size: 13.5px; line-height: 1.3;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .li-sub {
+    font-size: 11.5px; line-height: 1.3; color: var(--muted);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
   .seg { display: flex; gap: 4px; margin-bottom: 12px; padding: 4px; background: rgba(11,17,24,.7); border: 1px solid var(--line); border-radius: 11px; }
   .seg button { flex: 1; padding: 7px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); font-size: 12.5px; }
   .seg button.active { background: var(--panel-2); color: var(--text); }
@@ -2342,9 +2356,13 @@
   /* The A–Z rail: always the same width whatever letters a filter leaves, so the list does not
      reflow when a letter disappears. */
   .dir-rail {
-    display: flex; flex-direction: column; justify-content: center; gap: 1px;
+    display: flex; flex-direction: column; justify-content: flex-start; gap: 1px;
     width: 20px; flex: none; margin-top: 8px; max-height: 46vh;
+    /* 33 letters do not fit in 46vh on a short screen. Centering overflowed both ends and
+       made the first letters unreachable; scrolling keeps all of them available. */
+    overflow-y: auto; scrollbar-width: none;
   }
+  .dir-rail::-webkit-scrollbar { display: none; }
   .dir-jump {
     border: 0; background: none; color: var(--accent); font: inherit; font-size: 10.5px;
     font-weight: 700; line-height: 1.15; padding: 0; cursor: pointer; border-radius: 4px;

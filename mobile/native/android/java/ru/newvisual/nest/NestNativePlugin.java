@@ -634,6 +634,14 @@ public class NestNativePlugin extends Plugin {
             call.resolve(out);
             return;
         }
+        /* An APK without a published hash cannot be verified, and an empty hash used to skip
+           the check entirely. Refuse before downloading anything. */
+        if (sha256 == null || sha256.trim().isEmpty()) {
+            out.put("started", false);
+            out.put("error", "missing checksum");
+            call.resolve(out);
+            return;
+        }
         /* Never let a server-supplied name escape the downloads folder or keep a path. */
         name = new File(name == null ? "" : name).getName();
         if (name.isEmpty()) name = "Nest-update.apk";
@@ -740,7 +748,7 @@ public class NestNativePlugin extends Plugin {
             updateToast("Update file not found");
             return;
         }
-        if (!pendingUpdateSha256.isEmpty() &&
+        if (pendingUpdateSha256.isEmpty() ||
             !pendingUpdateSha256.equals(fileSha256(file))) {
             //noinspection ResultOfMethodCallIgnored
             file.delete();

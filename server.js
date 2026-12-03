@@ -2410,6 +2410,14 @@ app.get('/api/update', (req, res) => {
     return res.json({ available: false, reason: 'missing-artifact', shell, name });
   }
 
+  /* An artifact without a published hash cannot be verified by the client, so it is not an
+     update offer. Advertising it used to make the native shells download and run an
+     unchecked executable. */
+  const sha256 = releaseChecksums()[name] || '';
+  if (!sha256) {
+    return res.json({ available: false, reason: 'missing-checksum', shell, name });
+  }
+
   res.json({
     available: true,
     shell,
@@ -2418,7 +2426,7 @@ app.get('/api/update', (req, res) => {
     arch,
     name,
     url: '/apps/' + encodeURIComponent(name),
-    sha256: releaseChecksums()[name] || '',
+    sha256,
     size,
     install,
   });
@@ -2590,7 +2598,7 @@ app.get('/media/:id', (req, res) => {
      you may see a photo if it belongs to a chat you are in, or to a person you share a chat
      with. Without this every avatar except your own answered 403 and the app fell back to
      initials — which is exactly how "my photo does not show up" looked. */
-  const allowed =
+  let allowed =
     media.owner_id === user.id ||
     media.kind === 'sticker' ||
     !!db
@@ -2615,6 +2623,29 @@ app.get('/media/:id', (req, res) => {
           LIMIT 1`
       )
       .get(media.id, user.id, user.id);
+  if (!allowed) {
+    /* A story is addressed to an audience, not to a chat. A live story uses the same rule as
+       the rail. An expired story survives only while a highlight references it, and then the
+       highlight plus the item's own audience is the permission. Without this every story
+       image and video answered 403 for everyone but its author. */
+    for (const story of db.prepare('SELECT * FROM stories WHERE media_id = ?').all(media.id)) {
+      if (!canSee(userById(story.user_id), 'stories', user.id)) continue;
+      if (storyVisibleTo(story, user.id)) { allowed = true; break; }
+      if (story.expires_at > now()) continue;
+      const archived = db
+        .prepare('SELECT 1 FROM story_highlight_items WHERE story_id = ? LIMIT 1')
+        .get(story.id);
+      if (!archived) continue;
+      if (storyAudienceAllows(story, user.id)) { allowed = true; break; }
+    }
+  }
+  if (!allowed) {
+    /* Profile photos are a gallery with its own privacy key, separate from the avatar rule
+       above: the avatar is visible to people you share a chat with, the older gallery photos
+       are not. Without this only the current avatar loaded and every other photo was 403. */
+    const photo = db.prepare('SELECT user_id FROM user_photos WHERE media_id = ? LIMIT 1').get(media.id);
+    if (photo) allowed = canSee(userById(photo.user_id), 'photos', user.id);
+  }
   if (!allowed) return res.status(403).send('Forbidden');
   /* View-once is enforced here too, not just in the bubble: the URL is stable, so a reader who
      opened it once and kept the address would otherwise be able to fetch it forever. The
@@ -3578,9 +3609,10 @@ function storyAudience(raw) {
     .slice(0, 500);
 }
 
-function storyVisibleTo(story, viewerId) {
+/* The audience part of a story's privacy, without the expiry check. An archived highlight
+   item is still governed by the list it was published to, even though it is no longer live. */
+function storyAudienceAllows(story, viewerId) {
   if (!story) return false;
-  if (story.expires_at <= now()) return false;
   if (story.user_id === viewerId) return true;
   /* Stealth mode hides the fact that this viewer saw the story, but not the story itself. */
   const audience = (() => {
@@ -3590,6 +3622,12 @@ function storyVisibleTo(story, viewerId) {
   if (story.privacy === 'except') return !audience.includes(Number(viewerId));
   if (story.privacy === 'contacts') return sharesChatWith(story.user_id, viewerId);
   return true;
+}
+
+function storyVisibleTo(story, viewerId) {
+  if (!story) return false;
+  if (story.expires_at <= now()) return false;
+  return storyAudienceAllows(story, viewerId);
 }
 
 function serializeStory(row, viewerId) {
@@ -3668,8 +3706,18 @@ app.get('/api/stories', requireAuth, (req, res) => {
   const rows = db
     .prepare('SELECT * FROM stories WHERE expires_at > ? ORDER BY created_at ASC')
     .all(now());
+  /* The global "Stories" privacy key gates the whole author, and the story's own audience
+     filters further. Both are checked before a row reaches the rail. */
+  const ownerAllowed = new Map();
+  const canSeeOwner = (userId) => {
+    if (!ownerAllowed.has(userId)) {
+      ownerAllowed.set(userId, canSee(userById(userId), 'stories', req.user.id));
+    }
+    return ownerAllowed.get(userId);
+  };
   const byUser = new Map();
   for (const row of rows) {
+    if (!canSeeOwner(row.user_id)) continue;
     if (!storyVisibleTo(row, req.user.id)) continue;
     if (!byUser.has(row.user_id)) byUser.set(row.user_id, []);
     const item = serializeStory(row, req.user.id);
@@ -3696,23 +3744,64 @@ app.get('/api/stories', requireAuth, (req, res) => {
   res.json({ groups });
 });
 
+/* The stories inside a highlight, filtered by the audience each one was published to. The
+   stored cover is just the first item at creation time; a viewer who may not see that item
+   must not receive its picture either, so previews are built from this list. */
+function highlightItemsFor(highlightId, viewerId) {
+  return db
+    .prepare(
+      `SELECT s.* FROM story_highlight_items hi JOIN stories s ON s.id = hi.story_id
+        WHERE hi.highlight_id = ? ORDER BY hi.position ASC`
+    )
+    .all(highlightId)
+    .filter((s) => storyAudienceAllows(s, viewerId));
+}
+
+/* A highlight's cover is its first item. Deleting that story used to leave a dead URL, so
+   the cover follows the new first item; a highlight with no items left is removed. */
+function syncHighlightCover(highlightId) {
+  const first = db
+    .prepare(
+      `SELECT s.media_id FROM story_highlight_items hi JOIN stories s ON s.id = hi.story_id
+        WHERE hi.highlight_id = ? ORDER BY hi.position ASC LIMIT 1`
+    )
+    .get(highlightId);
+  if (!first) {
+    db.prepare('DELETE FROM story_highlights WHERE id = ?').run(highlightId);
+    return;
+  }
+  db.prepare('UPDATE story_highlights SET cover_media_id = ? WHERE id = ?')
+    .run(first.media_id, highlightId);
+}
+
 app.get('/api/users/:id/stories', requireAuth, (req, res) => {
   const target = userById(Number(req.params.id));
   if (!target) return res.status(404).json({ error: 'User not found' });
-  const rows = db
-    .prepare('SELECT * FROM stories WHERE user_id = ? AND expires_at > ? ORDER BY created_at ASC')
-    .all(target.id, now())
-    .filter((row) => storyVisibleTo(row, req.user.id));
+  const allowed = canSee(target, 'stories', req.user.id);
+  const rows = allowed
+    ? db
+        .prepare('SELECT * FROM stories WHERE user_id = ? AND expires_at > ? ORDER BY created_at ASC')
+        .all(target.id, now())
+        .filter((row) => storyVisibleTo(row, req.user.id))
+    : [];
   const stories = rows.map((row) => serializeStory(row, req.user.id)).filter(Boolean);
-  const highlights = db
-    .prepare('SELECT * FROM story_highlights WHERE user_id = ? ORDER BY created_at DESC')
-    .all(target.id)
-    .map((h) => ({
-      id: h.id,
-      title: h.title,
-      coverUrl: h.cover_media_id ? '/media/' + h.cover_media_id : null,
-      count: db.prepare('SELECT COUNT(*) AS c FROM story_highlight_items WHERE highlight_id = ?').get(h.id).c,
-    }));
+  const highlights = allowed
+    ? db
+        .prepare('SELECT * FROM story_highlights WHERE user_id = ? ORDER BY created_at DESC')
+        .all(target.id)
+        .map((h) => {
+          const items = highlightItemsFor(h.id, req.user.id);
+          if (!items.length) return null;
+          const cover = items[0];
+          return {
+            id: h.id,
+            title: h.title,
+            coverUrl: cover.media_id ? '/media/' + cover.media_id : null,
+            count: items.length,
+          };
+        })
+        .filter(Boolean)
+    : [];
   res.json({ user: publicUserFor(target, req.user.id), stories, highlights });
 });
 
@@ -3777,7 +3866,12 @@ app.delete('/api/stories/:id', requireAuth, (req, res) => {
   const row = db.prepare('SELECT * FROM stories WHERE id = ?').get(id);
   if (!row) return res.status(404).json({ error: 'Story not found' });
   if (row.user_id !== req.user.id) return res.status(403).json({ error: 'Not your story' });
+  const affected = db
+    .prepare('SELECT DISTINCT highlight_id FROM story_highlight_items WHERE story_id = ?')
+    .all(id)
+    .map((r) => r.highlight_id);
   db.prepare('DELETE FROM stories WHERE id = ?').run(id);
+  for (const highlightId of affected) syncHighlightCover(highlightId);
   io.emit('stories:updated', { userId: req.user.id });
   res.json({ ok: true });
 });
@@ -3896,12 +3990,10 @@ app.get('/api/highlights/:id', requireAuth, (req, res) => {
   if (!canSee(userById(row.user_id), 'stories', req.user.id)) {
     return res.status(403).json({ error: 'Not visible to you' });
   }
-  const items = db
-    .prepare(
-      `SELECT s.* FROM story_highlight_items hi JOIN stories s ON s.id = hi.story_id
-        WHERE hi.highlight_id = ? ORDER BY hi.position ASC`
-    )
-    .all(id)
+  /* The global permission only says the author's stories may be seen; each item still has
+     its own audience, so a close-friends or except-list story never leaks through a
+     highlight. */
+  const items = highlightItemsFor(id, req.user.id)
     .map((s) => serializeStory(s, req.user.id))
     .filter(Boolean);
   res.json({ highlight: { id: row.id, title: row.title, stories: items } });
@@ -5366,16 +5458,25 @@ app.get('/api/users/:id', requireAuth, (req, res) => {
     }
   }
 
-  /* Highlights (permanent stories) belong on the profile, so they get their own tab. */
-  const stories = db
-    .prepare('SELECT * FROM story_highlights WHERE user_id = ? ORDER BY created_at DESC LIMIT 24')
-    .all(id)
-    .map((h) => ({
-      id: h.id,
-      title: h.title,
-      coverUrl: h.cover_media_id ? '/media/' + h.cover_media_id : null,
-      count: db.prepare('SELECT COUNT(*) AS c FROM story_highlight_items WHERE highlight_id = ?').get(h.id).c,
-    }));
+  /* Highlights (permanent stories) belong on the profile, so they get their own tab. They
+     follow the same global and per-story privacy rules as the stories endpoint: a preview
+     must not show a cover or a count from a story this viewer cannot see. */
+  const stories = canSee(user, 'stories', req.user.id)
+    ? db
+        .prepare('SELECT * FROM story_highlights WHERE user_id = ? ORDER BY created_at DESC LIMIT 24')
+        .all(id)
+        .map((h) => {
+          const items = highlightItemsFor(h.id, req.user.id);
+          if (!items.length) return null;
+          return {
+            id: h.id,
+            title: h.title,
+            coverUrl: items[0].media_id ? '/media/' + items[0].media_id : null,
+            count: items.length,
+          };
+        })
+        .filter(Boolean)
+    : [];
 
   res.json({
     user: publicUserFor(user, req.user.id),
@@ -6450,6 +6551,28 @@ function destroyMessage(row) {
   });
 }
 
+/* Whether any permanent row still points at a media file. The sweep uses it before deleting
+   the media of an expired story; the storage clear-cache keeps the same references. */
+function mediaReferenced(mediaId) {
+  const checks = [
+    'SELECT 1 FROM messages WHERE media_id = ? AND deleted_at IS NULL LIMIT 1',
+    'SELECT 1 FROM scheduled_messages WHERE media_id = ? LIMIT 1',
+    'SELECT 1 FROM users WHERE avatar_media_id = ? LIMIT 1',
+    'SELECT 1 FROM chats WHERE avatar_media_id = ? LIMIT 1',
+    'SELECT 1 FROM stickers WHERE media_id = ? LIMIT 1',
+    'SELECT 1 FROM user_photos WHERE media_id = ? LIMIT 1',
+    'SELECT 1 FROM custom_emoji WHERE media_id = ? LIMIT 1',
+    'SELECT 1 FROM stories WHERE media_id = ? LIMIT 1',
+    'SELECT 1 FROM story_highlights WHERE cover_media_id = ? LIMIT 1',
+    'SELECT 1 FROM users WHERE pinned_track_media_id = ? LIMIT 1',
+  ];
+  if (checks.some((sql) => !!db.prepare(sql).get(mediaId))) return true;
+  /* A legacy sticker-pack cover was stored as a /media/ URL rather than a bare id. */
+  return !!db
+    .prepare('SELECT 1 FROM sticker_packs WHERE cover_url = ? OR cover_url = ? LIMIT 1')
+    .get(mediaId, '/media/' + mediaId);
+}
+
 function sweepExpired() {
   try {
     const due = db
@@ -6458,10 +6581,28 @@ function sweepExpired() {
     for (const row of due) destroyMessage(row);
   } catch (err) { console.warn('[sweep] messages', err.message); }
   try {
-    /* Stories are deleted for real: there is no reply target and no sequence to preserve. */
-    const gone = db.prepare('SELECT id, user_id FROM stories WHERE expires_at <= ?').all(now());
+    /* A story that a highlight references is kept after expiry: the highlight is the
+       permanent copy. Every rail query filters on expires_at, so a kept row never appears as
+       a live story. Unreferenced stories are deleted for real, and their media goes with them
+       when no other row uses it. */
+    const gone = db
+      .prepare(
+        `SELECT id, media_id FROM stories s
+          WHERE s.expires_at <= ?
+            AND NOT EXISTS (SELECT 1 FROM story_highlight_items hi WHERE hi.story_id = s.id)`
+      )
+      .all(now());
     for (const row of gone) {
       db.prepare('DELETE FROM stories WHERE id = ?').run(row.id);
+      if (!row.media_id || mediaReferenced(row.media_id)) continue;
+      const media = db.prepare('SELECT * FROM media WHERE id = ?').get(row.media_id);
+      if (!media) continue;
+      try {
+        const file = mediaPath(media);
+        if (file) fs.unlinkSync(file);
+      } catch (err) { /* already gone */ }
+      try { fs.unlinkSync(thumbPath(media)); } catch (err) { /* no thumbnail */ }
+      db.prepare('DELETE FROM media WHERE id = ?').run(media.id);
     }
   } catch (err) { console.warn('[sweep] stories', err.message); }
   try {

@@ -12,6 +12,7 @@ name: Linux AppImage
 # `desktop/www/build.json`, and `/api/update` only offers this AppImage when that hash is
 # the server's `/api/version.shell`. The 2026-12-03 revision adds the in-app updater;
 # the follow-up rebuild drops the build-clock comparison that could hide the bar.
+# 2026-12-03b: rebuild after the story viewer, media-permission and directory fixes.
 
 on:
   push:
