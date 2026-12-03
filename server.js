@@ -2302,22 +2302,11 @@ function currentBuild() {
   try { version = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version || '0'; } catch (err) { /* ignore */ }
   const hash = shellBuildHash();
   const shell = nativeBuildHash();
-  /* When the packages beside the server were stamped, so a device that already carries a
-     newer package than this server does not get offered an old one. Empty on a deployment
-     without `release/`; the client then treats the server as possibly newer and the tap
-     falls back to the download page. */
-  const stamp = releaseStamp();
   /* `thumbs` is the one runtime capability that fails silently by design: without ffmpeg the
      server still works, so the only symptom is "thumbnails are slow/big", which is impossible
      to diagnose from a phone without this. It reports the last probe, so calling this does not
      spawn a process. */
-  return {
-    build: hash || 'dev',
-    shell: shell || 'dev',
-    shellBuilt: stamp ? stamp.built || '' : '',
-    version,
-    thumbs: ffmpegStatus(),
-  };
+  return { build: hash || 'dev', shell: shell || 'dev', version, thumbs: ffmpegStatus() };
 }
 
 app.get('/api/version', (_req, res) => {

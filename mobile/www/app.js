@@ -457,17 +457,13 @@
 
   /* A bundled page asks for `/app.js` with no query, so the browser's build id is not there.
      The package carries `build.json` next to the files instead, written by sync:www from the
-     same hash the server reports as `/api/version.shell`. It is local, so this works offline.
-     Its `builtAt` is kept too: a phone that already has a package newer than the server must
-     not be offered the server's older one as an "update". */
+     same hash the server reports as `/api/version.shell`. It is local, so this works offline. */
   function nativeBuild() {
     if (!window.NEST_NATIVE) return Promise.resolve(null);
     if (nativeBuildPromise) return nativeBuildPromise;
     nativeBuildPromise = fetch('build.json', { cache: 'no-store' })
       .then((res) => (res.ok ? res.json() : null))
-      .then((data) => (data && typeof data.build === 'string'
-        ? { build: data.build, builtAt: data.builtAt || '' }
-        : null))
+      .then((data) => (data && typeof data.build === 'string' ? data.build : null))
       .catch(() => null);
     return nativeBuildPromise;
   }
@@ -488,13 +484,7 @@
 
   async function checkForUpdate() {
     if (!S.me || document.visibilityState !== 'visible') return;
-    let mine = ownBuild();
-    let mineBuilt = '';
-    if (!mine) {
-      const local = await nativeBuild();
-      mine = local && local.build;
-      mineBuilt = (local && local.builtAt) || '';
-    }
+    const mine = ownBuild() || (await nativeBuild());
     if (!mine) return;
     try {
       const res = await fetch('/api/version', { cache: 'no-store' });
@@ -503,13 +493,6 @@
       const latest = window.NEST_NATIVE ? data.shell : data.build;
       if (!latest) return;
       if (latest !== mine) {
-        /* The package can be newer than the server — for example when a new APK was installed
-           before the deploy caught up. Replacing it with the server's older build would be a
-           downgrade, so in that case stay quiet. The dates come from the package itself and
-           from the `BUILD` stamp beside the server's downloads, both written at build time. */
-        const serverBuilt = Date.parse(data.shellBuilt || '');
-        const localBuilt = Date.parse(mineBuilt || '');
-        if (serverBuilt && localBuilt && serverBuilt <= localBuilt) return;
         updateBuild = data;
         showUpdateBar(data.version && data.version !== '0' ? data.version : '');
       }
@@ -639,8 +622,9 @@
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') checkForUpdate();
     });
-    /* A first check shortly after load catches a tab that was left open across a deploy. */
-    setTimeout(checkForUpdate, 8000);
+    /* A first check shortly after load catches an app that was already stale when it started;
+       the sixty-second interval above covers a deploy that lands while it stays open. */
+    setTimeout(checkForUpdate, 2000);
   }
 
   function updateNotifyBanner() {
