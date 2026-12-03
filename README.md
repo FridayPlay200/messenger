@@ -365,7 +365,7 @@ tray icon:
 ```bash
 cd desktop && npm install
 NEST_URL=https://your-address npm start     # run once against any server
-npm run dist:linux                          # AppImage + .deb
+npm run dist:linux                          # Linux tar.gz bundle
 npm run dist:win                            # NSIS installer + portable .exe
 ```
 
@@ -383,7 +383,7 @@ The three installers are also committed nowhere but collected by one script, bec
 build folders are wiped on every rebuild:
 
 ```bash
-./tools/pack-apps.sh     # -> release/Nest-<shell-version>-{android.apk,linux-x86_64.AppImage,linux-amd64.deb}
+./tools/pack-apps.sh     # -> release/Nest-<shell-version>-{android.apk,linux-x64.tar.gz,win-x64-setup.exe,win-x64-portable.exe}
 ```
 
 It copies what is already built, writes `release/SHA256SUMS.txt` and prints the sums; it does
@@ -552,8 +552,8 @@ Four defences are in place:
 - **The apps never see it.** The APK (`overrideUserAgent`) and the desktop window send a
   non-browser User-Agent *and* the `tuna-skip-browser-warning` header on every request to the
   app's origin (`webRequest.onBeforeSendHeaders` in `desktop/main.js`). Verified on the
-  packaged AppImage: `https://merry-squid-2022.a.tuna.free` opens straight to the login screen
-  with zero external requests and no interstitial.
+  packaged desktop build: `https://merry-squid-2022.a.tuna.free` opens straight to the login
+  screen with zero external requests and no interstitial.
 - **A browser pays for it once, at most.** The first visit has no service worker yet, so it
   gets Tuna's page — one press of «Посетить». From then on the worker forwards every
   navigation with the skip header, so the page does not come back even after Tuna's own

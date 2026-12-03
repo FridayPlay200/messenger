@@ -106,7 +106,12 @@ function registerAppProtocol() {
     }
 
     const filePath = path.normalize(path.join(BUNDLE_DIR, pathname));
-    if (!filePath.startsWith(BUNDLE_DIR)) return new Response('Forbidden', { status: 403 });
+    /* `startsWith(BUNDLE_DIR)` would also accept a sibling such as `www-backup`. Compare the
+       relative path instead, and reject anything that climbs out of the bundle. */
+    const relative = path.relative(BUNDLE_DIR, filePath);
+    if (relative.startsWith('..') || path.isAbsolute(relative)) {
+      return new Response('Forbidden', { status: 403 });
+    }
     try {
       const data = await fs.promises.readFile(filePath);
       return new Response(data, {

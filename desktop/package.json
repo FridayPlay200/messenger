@@ -60,8 +60,7 @@
     },
     "linux": {
       "target": [
-        "AppImage",
-        "deb"
+        "tar.gz"
       ],
       "category": "Network;Chat",
       "icon": "build/icons",

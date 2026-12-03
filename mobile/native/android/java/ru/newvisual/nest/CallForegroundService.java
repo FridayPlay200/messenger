@@ -53,13 +53,20 @@ public class CallForegroundService extends Service {
     }
 
     public static void stop(Context context) {
-        Intent intent = new Intent(context, CallForegroundService.class);
-        intent.setAction(ACTION_STOP);
+        /* stopService is allowed from the background; startService(ACTION_STOP) is not, so a
+           call that ended while the app was in another app used to leave the ongoing
+           notification and the microphone service running. onDestroy() does the cleanup. */
         try {
-            context.startService(intent);
+            context.stopService(new Intent(context, CallForegroundService.class));
         } catch (Exception ignored) {
             /* Already gone. */
         }
+    }
+
+    @Override
+    public void onDestroy() {
+        stopForeground(true);
+        super.onDestroy();
     }
 
     @Override
@@ -73,8 +80,8 @@ public class CallForegroundService extends Service {
         createChannel();
 
         Intent open = new Intent(this, MainActivity.class);
-        open.setAction(Intent.ACTION_VIEW);
-        open.setData(Uri.parse("nest://call/active"));
+        open.setAction(Intent.ACTION_MAIN);
+        open.addCategory(Intent.CATEGORY_LAUNCHER);
         open.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
 
         int pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT;

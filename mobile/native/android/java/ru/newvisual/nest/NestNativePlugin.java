@@ -237,8 +237,14 @@ public class NestNativePlugin extends Plugin {
             builder.addAction(action);
         }
 
-        NotificationManagerCompat.from(getContext())
-            .notify(("chat:" + chatId).hashCode(), builder.build());
+        NotificationManagerCompat manager = NotificationManagerCompat.from(getContext());
+        try {
+            manager.notify(("chat:" + chatId).hashCode(), builder.build());
+        } catch (SecurityException err) {
+            /* POST_NOTIFICATIONS was denied between the permission prompt and this message;
+               the chat itself must still receive the text, so failing to draw the shade is
+               not allowed to reject the plugin call. */
+        }
         call.resolve();
     }
 
@@ -310,8 +316,12 @@ public class NestNativePlugin extends Plugin {
                 "Decline", declinePending).build());
         }
 
-        NotificationManagerCompat.from(getContext())
-            .notify(("call:" + callId).hashCode(), builder.build());
+        NotificationManagerCompat manager = NotificationManagerCompat.from(getContext());
+        try {
+            manager.notify(("call:" + callId).hashCode(), builder.build());
+        } catch (SecurityException err) {
+            /* The in-app ring still runs; only the system notification is unavailable. */
+        }
         call.resolve();
     }
 

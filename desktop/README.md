@@ -4,7 +4,7 @@ A window around the same web app. The point of the native build is:
 
 - microphone and camera permission granted by the shell instead of silently denied;
 - tray icon so closing the window does not kill an upload or a call;
-- native installers: `.exe` (NSIS + portable) and `.AppImage` / `.deb`.
+- native installers: `.exe` (NSIS + portable) and a Linux `.tar.gz` bundle.
 
 ## Run
 
@@ -40,7 +40,7 @@ npm install
 # Windows installer + portable .exe (run on Linux with Wine, or on Windows)
 npm run dist:win
 
-# Linux AppImage + .deb
+# Linux x64 tar.gz bundle
 npm run dist:linux
 
 # Everything the host can build
@@ -52,8 +52,7 @@ Output lands in `desktop/dist/`:
 ```
 Nest-4.4.0-win-x64-setup.exe
 Nest-4.4.0-win-x64-portable.exe
-Nest-4.4.0-linux-x86_64.AppImage
-Nest-4.4.0-linux-amd64.deb
+Nest-4.4.0-linux-x64.tar.gz
 ```
 
 ### Icons
@@ -65,7 +64,7 @@ Both the desktop build and the Android APK use one master drawing:
 | `assets/icon-1024.png` | source for every raster icon (rendered from `public/icon.svg`) |
 | `assets/icon-foreground-512.png` | Android adaptive-icon foreground, no rounded square |
 | `desktop/build/icon.ico` | Windows installer + window icon |
-| `desktop/build/icons/*.png` | Linux `.deb` / AppImage icons |
+| `desktop/build/icons/*.png` | Linux tar.gz icon set |
 | `desktop/tray.png` | tray icon, 32×32 |
 
 Regenerate all of them after changing the artwork:

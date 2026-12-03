@@ -2195,22 +2195,27 @@ function isNativeOrigin(origin) {
 }
 
 function originAllowed(req) {
-  if (!EXTRA_ORIGINS.length) return true;
-  const origin = requestOrigin(req);
+  const requestOriginValue = requestOrigin(req);
   const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
   const browserOrigin = String(req.headers.origin || '');
-  return (
-    EXTRA_ORIGINS.includes(origin) ||
-    EXTRA_ORIGINS.includes(host) ||
-    EXTRA_ORIGINS.includes(browserOrigin) ||
-    isNativeOrigin(browserOrigin) ||
-    EXTRA_ORIGINS.includes('*')
-  );
+  if (!browserOrigin) return false;
+  if (isNativeOrigin(browserOrigin)) return true;
+  if (EXTRA_ORIGINS.includes('*') || EXTRA_ORIGINS.includes(browserOrigin)) return true;
+  if (EXTRA_ORIGINS.includes(requestOriginValue) || EXTRA_ORIGINS.includes(host)) return true;
+  /* With no explicit allow-list the browser UI is served from the same host, so the only
+     origin that needs CORS is that host. Reflecting every Origin (the old behaviour when
+     ALLOWED_ORIGINS was unset) let any website read authenticated responses and made the
+     "credentials: true" header meaningless. Compare hosts rather than the derived origin so
+     a tunnel that rewrites x-forwarded-proto still matches. */
+  try {
+    if (new URL(browserOrigin).host === host) return true;
+  } catch (err) { /* opaque or malformed origin */ }
+  return browserOrigin === requestOriginValue;
 }
 
 app.use((req, res, next) => {
   const origin = req.headers.origin;
-  if (origin && (originAllowed(req) || isNativeOrigin(origin) || EXTRA_ORIGINS.includes('*'))) {
+  if (origin && originAllowed(req)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Access-Control-Allow-Credentials', 'true');
     res.setHeader('Vary', 'Origin');
@@ -5572,17 +5577,19 @@ const io = new Server(server, {
   pingInterval: 20000,
   pingTimeout: 30000,
   /* A tunnel forwards its own public host, so the default host check would reject the
-     upgrade. Origins stay restricted to the same public origin when ALLOWED_ORIGINS is
-     set, which keeps the socket inaccessible to other sites. */
+     upgrade. Only the server's own host and the native app origins may open a socket:
+     an arbitrary website can no longer subscribe to a family's events just by connecting. */
   allowRequest: (req, callback) => {
-    if (!EXTRA_ORIGINS.length) return callback(null, true);
     const origin = req.headers.origin;
     if (!origin) return callback(null, true);
     const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    let sameHost = false;
+    try { sameHost = new URL(origin).host === host; } catch (err) { sameHost = false; }
     const allowed = EXTRA_ORIGINS.includes('*') ||
       EXTRA_ORIGINS.includes(origin) ||
       EXTRA_ORIGINS.includes(host) ||
-      isNativeOrigin(origin);
+      isNativeOrigin(origin) ||
+      sameHost;
     callback(null, allowed);
   },
 });

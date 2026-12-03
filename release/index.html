@@ -59,7 +59,7 @@
     <h2>Android</h2>
     <p>APK для телефона. Интерфейс внутри, поэтому запуск не ждёт сеть; адрес сервера
        задаётся один раз или сканируется с QR-кода.</p>
-    <a class="dl" href="Nest-4.4.0-android.apk">Скачать APK · 4.8 МБ</a>
+    <a class="dl" href="Nest-4.4.0-android.apk">Скачать APK · 5.2 МБ</a>
     <div class="meta"><span>ru.newvisual.nest · 4.4.0 (40400) · minSdk 22 · targetSdk 34</span><span>debug-подпись</span></div>
   </div>
 
@@ -67,31 +67,25 @@
     <h2>Windows — установщик</h2>
     <p>Ставится в меню «Пуск», работает в трее, поддерживает уведомления и звонки.
        Интерфейс внутри — сеть нужна только для данных.</p>
-    <a class="dl" href="Nest-4.4.0-win-x64-setup.exe">Скачать установщик · x64</a>
+    <a class="dl" href="Nest-4.4.0-win-x64-setup.exe">Скачать установщик · 75 МБ</a>
     <div class="meta"><span>Windows 10/11 · Electron 31.7.7</span><span>выбор папки при установке</span></div>
   </div>
 
   <div class="card">
     <h2>Windows — portable</h2>
     <p>Один .exe без установки: удобно с флешки или если нет прав администратора.</p>
-    <a class="dl" href="Nest-4.4.0-win-x64-portable.exe">Скачать portable · x64</a>
+    <a class="dl" href="Nest-4.4.0-win-x64-portable.exe">Скачать portable · 75 МБ</a>
     <div class="meta"><span>Windows 10/11 · Electron 31.7.7</span><span>ничего не пишет в систему</span></div>
   </div>
 
   <div class="card">
-    <h2>Linux — AppImage</h2>
-    <p>Один файл, ничего ставить не нужно. Интерфейс уже внутри.</p>
-    <a class="dl" href="Nest-4.4.0-linux-x86_64.AppImage">Скачать AppImage · 104 МБ</a>
+    <h2>Linux — tar.gz</h2>
+    <p>Готовая сборка для x86_64: распакуйте и запустите, ничего устанавливать не нужно.
+       Интерфейс уже внутри.</p>
+    <a class="dl" href="Nest-4.4.0-linux-x64.tar.gz">Скачать tar.gz · 98 МБ</a>
     <div class="meta"><span>x86_64 · Electron 31.7.7</span><span>микрофон и камера разрешены</span></div>
-    <pre>chmod +x Nest-4.4.0-linux-x86_64.AppImage
-./Nest-4.4.0-linux-x86_64.AppImage</pre>
-  </div>
-
-  <div class="card">
-    <h2>Linux — .deb</h2>
-    <p>Для Debian / Ubuntu / Mint, ставится в меню приложений и в трей.</p>
-    <a class="dl" href="Nest-4.4.0-linux-amd64.deb">Скачать .deb · 72 МБ</a>
-    <pre>sudo apt install ./Nest-4.4.0-linux-amd64.deb</pre>
+    <pre>tar -xzf Nest-4.4.0-linux-x64.tar.gz
+./Nest-4.4.0-linux-x64/Nest</pre>
   </div>
 
   <div class="card">
@@ -113,7 +107,7 @@
        пройдёт, она больше не появится.</p>
     <p class="note">Кнопка «Посетить» пять секунд неактивна, а шрифт страница грузит с
        внешнего сайта — на медленной связи это выглядит как «висит навсегда». В приложениях
-       (APK, установщик Windows, AppImage, .deb) этой страницы нет: интерфейс уже внутри,
+       (APK, установщик Windows, Linux tar.gz) этой страницы нет: интерфейс уже внутри,
        к серверу идут только запросы данных и сокет.</p>
   </div>
 

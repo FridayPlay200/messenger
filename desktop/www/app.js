@@ -730,6 +730,10 @@
           /* A validation error will never succeed on retry; a network error will. 4xx is
              dropped (after marking) so one bad message cannot block the queue forever. */
           await window.NestDB.markAttempt(row.clientId, err.message);
+          /* Authentication and throttling are temporary from the queue's point of view: a
+             refreshed token or a minute's wait will let the same row through. Dropping it on
+             401 is how a queued message disappeared when the token expired overnight. */
+          if (err.status === 401 || err.status === 403 || err.status === 429) break;
           if (err.status && err.status >= 400 && err.status < 500) {
             await window.NestDB.dropSend(row.clientId);
             toast('A queued message could not be sent: ' + err.message);
@@ -1463,6 +1467,15 @@
     const link = parseDeepLink(url);
     if (link) handleDeepLink(link);
   };
+
+  /* The desktop shell sends a link that arrived while the window was already open. It uses
+     the same parser and router as Android and a cold browser launch, so `nest://chat/12`
+     behaves identically however it reached the app. */
+  if (window.nestDesktop && typeof window.nestDesktop.onRoute === 'function') {
+    window.nestDesktop.onRoute((payload) => {
+      if (payload) window.NestDeepLink(payload);
+    });
+  }
 
 
   /* The origin every share link, download and QR code should point at. On the web it is the

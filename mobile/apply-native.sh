@@ -52,8 +52,11 @@ fi
 if [ -z "${ANDROID_HOME:-}" ]; then
   echo "warning: ANDROID_HOME is not set; gradle will ask for an SDK location." >&2
 else
-  echo "sdk.dir=$ANDROID_HOME" > android/local.properties
-  echo "sdk       -> android/local.properties ($ANDROID_HOME)"
+  # Gradle's properties parser treats backslashes as escapes, so a Windows path must use
+  # forward slashes here; `D:\Android\sdk` otherwise resolves to an invalid location.
+  sdk_path="$(printf '%s' "$ANDROID_HOME" | tr '\\' '/')"
+  echo "sdk.dir=$sdk_path" > android/local.properties
+  echo "sdk       -> android/local.properties ($sdk_path)"
 fi
 
 # The generated build.gradle always says versionName "1.0", versionCode 1. Keep the APK in
