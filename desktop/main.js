@@ -12,6 +12,8 @@
 const { app, BrowserWindow, Menu, Tray, shell, ipcMain, nativeImage, session, globalShortcut, Notification, protocol, net } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
+const { spawn } = require('child_process');
 
 /* The UI is bundled with the app, exactly like the Android build. `app://nest/` serves the
    files from `www/`; only Nest's own server paths are proxied to the configured address.
@@ -705,6 +707,101 @@ ipcMain.handle('nest:ping', async (_event, url) => {
   } finally {
     clearTimeout(timer);
   }
+});
+
+/* The in-app updater.
+ *
+ * The page can only notice that the server has a newer UI; replacing a desktop package is a
+ * main-process job: download the installer over the same connection, check the hash the
+ * server published, then hand it to the OS and quit so Windows can replace the running files.
+ *
+ * Only paths under `/apps/` on the configured server are accepted. That keeps a compromised
+ * page (or a typo) from turning this channel into "download and run anything from anywhere";
+ * the package itself is still executed, which is what an update is, so the hash check and the
+ * origin check are the two invariants worth keeping. */
+ipcMain.handle('nest:update', async (_event, payload) => {
+  const data = payload || {};
+  /* A portable build runs from a temporary extraction directory; replacing it while it runs
+     would fight the extractor. Point the user at the portable file instead. */
+  if (process.env.PORTABLE_EXECUTABLE_DIR) return { started: false, reason: 'portable' };
+
+  const server = readServer();
+  let target;
+  try { target = new URL(String(data.url || ''), server + '/'); } catch (err) { return { started: false, error: 'bad url' }; }
+  let base;
+  try { base = new URL(server); } catch (err) { return { started: false, error: 'bad server' }; }
+  if (target.origin !== base.origin) return { started: false, error: 'wrong origin' };
+  if (!target.pathname.startsWith('/apps/')) return { started: false, error: 'wrong path' };
+
+  const name = path.basename(String(data.name || decodeURIComponent(target.pathname.split('/').pop() || 'Nest-update')));
+  if (!/\.(exe|AppImage|tar\.gz)$/i.test(name)) return { started: false, error: 'bad package' };
+  const file = path.join(app.getPath('temp'), name);
+
+  try {
+    const res = await net.fetch(target.href, {
+      headers: { 'tuna-skip-browser-warning': '1', 'user-agent': APP_USER_AGENT },
+      redirect: 'follow',
+    });
+    if (!res.ok) return { started: false, error: 'HTTP ' + res.status };
+    const bytes = Buffer.from(await res.arrayBuffer());
+    const digest = crypto.createHash('sha256').update(bytes).digest('hex');
+    if (data.sha256 && String(data.sha256).toLowerCase() !== digest) {
+      return { started: false, error: 'checksum' };
+    }
+    fs.writeFileSync(file, bytes);
+
+    if (process.platform === 'win32') {
+      if (!/\.exe$/i.test(file)) return { started: false, error: 'not an installer' };
+      const failure = await shell.openPath(file);
+      if (failure) return { started: false, error: failure };
+      /* NSIS replaces the program files; it cannot while this process holds them open. */
+      setTimeout(() => app.quit(), 1500);
+      return { started: true, path: file };
+    }
+
+    if (process.platform === 'linux') {
+      if (!/\.AppImage$/i.test(file)) {
+        shell.showItemInFolder(file);
+        return { started: false, reason: 'archive' };
+      }
+      fs.chmodSync(file, 0o755);
+      const current = process.env.APPIMAGE;
+      if (!current) {
+        shell.showItemInFolder(file);
+        return { started: false, reason: 'not-appimage' };
+      }
+      /* An AppImage is a single file the running process is executing. Wait for this process
+         to exit, move the new file into place, then start it again. The script is quoted so a
+         path with spaces or an apostrophe keeps working. */
+      const quote = (value) => "'" + String(value).replace(/'/g, "'\\''") + "'";
+      const script = path.join(app.getPath('temp'), 'nest-update.sh');
+      fs.writeFileSync(script, [
+        '#!/bin/sh',
+        'while kill -0 ' + process.pid + ' 2>/dev/null; do sleep 1; done',
+        'mv -f ' + quote(file) + ' ' + quote(current),
+        'chmod +x ' + quote(current),
+        quote(current) + ' >/dev/null 2>&1 &',
+      ].join('\n') + '\n', { mode: 0o755 });
+      spawn('/bin/sh', [script], { detached: true, stdio: 'ignore' }).unref();
+      setTimeout(() => app.quit(), 400);
+      return { started: true, path: file };
+    }
+
+    shell.showItemInFolder(file);
+    return { started: false, reason: 'unsupported' };
+  } catch (err) {
+    return { started: false, error: String(err && err.message ? err.message : err) };
+  }
+});
+
+/* The release page has cards and relative links, so it belongs in the user's browser rather
+   than in an app:// window. Only ordinary web URLs are allowed through. */
+ipcMain.handle('nest:open-external', async (_event, raw) => {
+  let url;
+  try { url = new URL(String(raw || '')); } catch (err) { return false; }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return false;
+  await shell.openExternal(url.href);
+  return true;
 });
 
 /* Unread count, pushed by the page whenever the totals change. `send` (not `handle`) because

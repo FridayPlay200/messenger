@@ -25,6 +25,7 @@ function on(channel) {
 contextBridge.exposeInMainWorld('nestDesktop', {
   isDesktop: true,
   platform: process.platform,
+  arch: process.arch,
   /* Read before the page's scripts run. native-boot.js uses it to point /api, /media and
      /socket.io at the phone server while the UI itself is served from app://nest. */
   serverUrl: ipcRenderer.sendSync('nest:server:url'),
@@ -36,6 +37,12 @@ contextBridge.exposeInMainWorld('nestDesktop', {
      the home LAN address as mixed content. The main process has no such restriction and can
      check both routes for the LAN/tunnel failover. */
   ping: (url) => ipcRenderer.invoke('nest:ping', url),
+
+  /* A native package update: the page asks the main process to download and launch the
+     installer that matches the server's build. Resolves to `{ started, reason?, error? }`. */
+  installUpdate: (payload) => ipcRenderer.invoke('nest:update', payload),
+  /* The release page is a normal web page; open it in the user's browser. */
+  openExternal: (url) => ipcRenderer.invoke('nest:open-external', url),
 
   /* Unread badge on the dock/taskbar/tray. One-way on purpose. */
   badge: (count) => ipcRenderer.send('nest:badge', Number(count) || 0),

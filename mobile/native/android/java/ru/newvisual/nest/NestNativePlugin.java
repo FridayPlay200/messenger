@@ -3,20 +3,30 @@ package ru.newvisual.nest;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.app.DownloadManager;
 import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
+import android.provider.Settings;
 import android.webkit.WebView;
+import android.widget.Toast;
 
 import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
+import androidx.core.content.FileProvider;
 
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
@@ -31,9 +41,11 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -77,6 +89,14 @@ public class NestNativePlugin extends Plugin {
     /** The live plugin, so MainActivity can report a PiP mode change without a bridge call. */
     private static NestNativePlugin instance = null;
 
+    /** The APK download currently in flight, if any. DownloadManager reports completion by
+     *  id, so keeping the id is how the receiver knows this is our update and not a media
+     *  download the user started from the chat. */
+    private long pendingUpdateId = -1;
+    private String pendingUpdateName = "";
+    private String pendingUpdateSha256 = "";
+    private BroadcastReceiver updateReceiver = null;
+
     static void rememberLink(String url) {
         if (url != null && !url.isEmpty()) pendingLink = url;
     }
@@ -85,6 +105,17 @@ public class NestNativePlugin extends Plugin {
     public void load() {
         instance = this;
         createChannels();
+        watchUpdates();
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        if (updateReceiver != null) {
+            try { getContext().unregisterReceiver(updateReceiver); }
+            catch (Exception ignored) { /* already gone with the activity */ }
+            updateReceiver = null;
+        }
+        super.handleOnDestroy();
     }
 
     /** Called from MainActivity when the system enters or leaves PiP. */
@@ -577,6 +608,190 @@ public class NestNativePlugin extends Plugin {
             out.put("error", err.getMessage());
         }
         call.resolve(out);
+    }
+
+    /**
+     * Downloads the APK that matches the running server and hands it to Android's installer.
+     *
+     * <p>A sideloaded app cannot replace itself silently: Android always shows the installer
+     * screen, and on Android 8+ the user must have allowed "install unknown apps" for Nest.
+     * When that permission is missing this opens the system setting instead of failing with
+     * a generic error, and the page tells the user to tap Update again afterwards.
+     *
+     * <p>The file goes to the app's own external files directory, which needs no storage
+     * permission on any supported version. FileProvider turns it into a content:// URI, which
+     * is the only form an installer intent may carry since Android 7.
+     */
+    @PluginMethod
+    public void installUpdate(PluginCall call) {
+        JSObject out = new JSObject();
+        Context context = getContext();
+        String url = call.getString("url");
+        String name = call.getString("name", "Nest-update.apk");
+        String sha256 = call.getString("sha256", "");
+        if (url == null || url.isEmpty()) {
+            out.put("started", false);
+            call.resolve(out);
+            return;
+        }
+        /* Never let a server-supplied name escape the downloads folder or keep a path. */
+        name = new File(name == null ? "" : name).getName();
+        if (name.isEmpty()) name = "Nest-update.apk";
+        if (!name.toLowerCase().endsWith(".apk")) name = name + ".apk";
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !context.getPackageManager().canRequestPackageInstalls()) {
+            try {
+                Intent settings = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:" + context.getPackageName()));
+                settings.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                context.startActivity(settings);
+            } catch (Exception ignored) { /* the page's message still explains the step */ }
+            out.put("started", false);
+            out.put("needsPermission", true);
+            call.resolve(out);
+            return;
+        }
+
+        try {
+            DownloadManager manager = (DownloadManager) context.getSystemService(Context.DOWNLOAD_SERVICE);
+            if (manager == null) {
+                out.put("started", false);
+                call.resolve(out);
+                return;
+            }
+            DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
+            request.setTitle("Nest update");
+            request.setDescription("Downloading the new version");
+            request.setMimeType("application/vnd.android.package-archive");
+            request.setNotificationVisibility(
+                DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            request.setDestinationInExternalFilesDir(
+                context, Environment.DIRECTORY_DOWNLOADS, name);
+            /* The tunnel's interstitial is HTML; without this header the "APK" would be a
+               browser-warning page and the installer would reject it as corrupt. */
+            request.addRequestHeader("tuna-skip-browser-warning", "1");
+            pendingUpdateId = manager.enqueue(request);
+            pendingUpdateName = name;
+            pendingUpdateSha256 = sha256 == null ? "" : sha256.trim().toLowerCase();
+            out.put("started", true);
+        } catch (Exception err) {
+            out.put("started", false);
+            out.put("error", err.getMessage());
+        }
+        call.resolve(out);
+    }
+
+    /** Listen once for DownloadManager's completion broadcast, for the lifetime of the app. */
+    private void watchUpdates() {
+        if (updateReceiver != null) return;
+        updateReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                long id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1);
+                if (id < 0 || id != pendingUpdateId) return;
+                pendingUpdateId = -1;
+                finishUpdate(context, id);
+            }
+        };
+        IntentFilter filter = new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE);
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                getContext().registerReceiver(updateReceiver, filter, Context.RECEIVER_EXPORTED);
+            } else {
+                getContext().registerReceiver(updateReceiver, filter);
+            }
+        } catch (Exception ignored) {
+            /* registration is best effort; the download still lands in Downloads */
+            updateReceiver = null;
+        }
+    }
+
+    /** Verify the finished download, then open the package installer. */
+    private void finishUpdate(Context context, long id) {
+        DownloadManager manager = (DownloadManager) context.getSystemService(Context.DOWNLOAD_SERVICE);
+        if (manager == null) {
+            updateToast("Update download is unavailable");
+            return;
+        }
+        File file = null;
+        int status = DownloadManager.STATUS_FAILED;
+        try (Cursor cursor = manager.query(new DownloadManager.Query().setFilterById(id))) {
+            if (cursor != null && cursor.moveToFirst()) {
+                status = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
+                int uriColumn = cursor.getColumnIndex(DownloadManager.COLUMN_LOCAL_URI);
+                if (uriColumn >= 0) {
+                    String local = cursor.getString(uriColumn);
+                    if (local != null && local.startsWith("file://")) {
+                        file = new File(Uri.parse(local).getPath());
+                    }
+                }
+            }
+        } catch (Exception ignored) { /* fall back to the known destination below */ }
+        if (status != DownloadManager.STATUS_SUCCESSFUL) {
+            updateToast("Update download failed");
+            return;
+        }
+        if (file == null || !file.exists()) {
+            File dir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+            if (dir != null) file = new File(dir, pendingUpdateName);
+        }
+        if (file == null || !file.exists()) {
+            updateToast("Update file not found");
+            return;
+        }
+        if (!pendingUpdateSha256.isEmpty() &&
+            !pendingUpdateSha256.equals(fileSha256(file))) {
+            //noinspection ResultOfMethodCallIgnored
+            file.delete();
+            updateToast("Update failed its checksum");
+            return;
+        }
+        try {
+            Uri apk = FileProvider.getUriForFile(
+                context, context.getPackageName() + ".fileprovider", file);
+            Intent install = new Intent(Intent.ACTION_VIEW);
+            install.setDataAndType(apk, "application/vnd.android.package-archive");
+            install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            context.startActivity(install);
+        } catch (Exception err) {
+            updateToast("Could not open the update installer");
+        }
+    }
+
+    private static String fileSha256(File file) {
+        try (InputStream in = new FileInputStream(file)) {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] buffer = new byte[8192];
+            int read;
+            while ((read = in.read(buffer)) > 0) digest.update(buffer, 0, read);
+            StringBuilder out = new StringBuilder();
+            for (byte b : digest.digest()) out.append(String.format("%02x", b));
+            return out.toString();
+        } catch (Exception err) {
+            return "";
+        }
+    }
+
+    private void updateToast(String text) {
+        try {
+            new Handler(Looper.getMainLooper())
+                .post(() -> Toast.makeText(getContext(), text, Toast.LENGTH_LONG).show());
+        } catch (Exception ignored) { /* no window to show it on */ }
+    }
+
+    /** Open a link in the system browser. Used when the server has no matching package. */
+    @PluginMethod
+    public void openUrl(PluginCall call) {
+        String url = call.getString("url");
+        if (url != null && !url.isEmpty()) {
+            try {
+                Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                getContext().startActivity(intent);
+            } catch (Exception ignored) { /* no browser, or an invalid URL */ }
+        }
+        call.resolve();
     }
 
     @PluginMethod

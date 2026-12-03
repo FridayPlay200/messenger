@@ -24,6 +24,18 @@ for (const file of ['server.js', 'public/app.js', 'public/sw.js', 'desktop/main.
 /* The bootstrap is plain browser code, so it is exercised in a VM with a deliberately hostile
    global (a getter-only WebSocket) by its own test. Running it here keeps one command covering
    every shell entry point. */
+console.log('\n== bundle identity ==');
+const publicBuild = execFileSync(process.execPath, [join(root, 'tools/build-hash.js'), join(root, 'public')])
+  .toString().trim();
+for (const dir of ['desktop/www', 'mobile/www']) {
+  const file = join(root, dir, 'build.json');
+  let build = null;
+  try { build = JSON.parse(readFileSync(file, 'utf8')).build; } catch (err) { /* missing or corrupt */ }
+  ok(dir + ' carries a build stamp', !!build, build || 'missing build.json');
+  ok(dir + ' matches public/ (run sync:www after editing public/)', build === publicBuild,
+    'bundle=' + build + ' public=' + publicBuild);
+}
+
 console.log('\n== the native bootstrap ==');
 let bootstrapError = null;
 try { execFileSync(process.execPath, [join(root, 'tests/native-boot.mjs')], { stdio: 'pipe' }); }
@@ -93,6 +105,15 @@ if (!jar) {
     const manifest = readFileSync(join(root, 'mobile/AndroidManifest.template.xml'), 'utf8');
     ok('the manifest declares Picture-in-Picture', /android:supportsPictureInPicture="true"/.test(manifest));
     ok('the activity is resizable for the small window', /android:resizeableActivity="true"/.test(manifest));
+    /* The updater is three declarations deep: the permission that makes the "unknown apps"
+       switch appear, the provider that turns the downloaded file into a content:// URI, and
+       the paths entry that lets the provider serve it. A missing one fails only on a phone. */
+    ok('the manifest allows installing the downloaded update',
+      /android\.permission\.REQUEST_INSTALL_PACKAGES/.test(manifest) &&
+      /androidx\.core\.content\.FileProvider/.test(manifest));
+    const paths = readFileSync(join(root, 'mobile/native/android/res/xml/file_paths.xml'), 'utf8');
+    ok('FileProvider can read the updater download directory',
+      /external-files-path[^>]*path="Download\/"/.test(paths));
   } finally {
     rmSync(out, { recursive: true, force: true });
   }

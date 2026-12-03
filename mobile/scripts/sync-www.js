@@ -9,9 +9,11 @@
 
 const fs = require('fs');
 const path = require('path');
+const { compute } = require('../../tools/build-hash');
 
 const source = path.resolve(__dirname, '..', '..', 'public');
 const target = path.resolve(__dirname, '..', 'www');
+const pkg = require('../package.json');
 
 function copyDir(from, to) {
   fs.mkdirSync(to, { recursive: true });
@@ -33,4 +35,14 @@ if (!fs.existsSync(source)) {
 
 fs.rmSync(target, { recursive: true, force: true });
 copyDir(source, target);
-console.log('sync-www: copied ' + source + ' -> ' + target);
+
+/* The APK's own identity, next to the files it describes. A native page has no `app.js?v=`
+ * query, so this is what the update check compares with the server's `/api/version.shell`.
+ * See desktop/scripts/sync-www.js and tools/build-hash.js. */
+const build = compute(target);
+fs.writeFileSync(path.join(target, 'build.json'), JSON.stringify({
+  version: pkg.version,
+  build,
+  builtAt: new Date().toISOString(),
+}, null, 2) + '\n');
+console.log('sync-www: copied ' + source + ' -> ' + target + ' (build ' + build + ')');

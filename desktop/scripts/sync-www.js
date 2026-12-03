@@ -8,9 +8,11 @@
 
 const fs = require('fs');
 const path = require('path');
+const { compute } = require('../../tools/build-hash');
 
 const source = path.resolve(__dirname, '..', '..', 'public');
 const target = path.resolve(__dirname, '..', 'www');
+const pkg = require('../package.json');
 
 function copyDir(from, to) {
   fs.mkdirSync(to, { recursive: true });
@@ -32,4 +34,16 @@ if (!fs.existsSync(source)) {
 
 fs.rmSync(target, { recursive: true, force: true });
 copyDir(source, target);
-console.log('sync-www: copied ' + source + ' -> ' + target);
+
+/* The shell's own identity, baked next to the files it describes. The packaged app reads
+ * this instead of the `app.js?v=` query a browser sees: a native page has no query at all,
+ * and even if it did, the bytes came from the package rather than the server. Comparing
+ * this value with `/api/version.shell` is what lets the app notice that the server has a
+ * newer UI and offer the matching package. */
+const build = compute(target);
+fs.writeFileSync(path.join(target, 'build.json'), JSON.stringify({
+  version: pkg.version,
+  build,
+  builtAt: new Date().toISOString(),
+}, null, 2) + '\n');
+console.log('sync-www: copied ' + source + ' -> ' + target + ' (build ' + build + ')');

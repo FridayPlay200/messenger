@@ -8,4 +8,5 @@ public class Plugin {
   public PermissionState getPermissionState(String a){return PermissionState.PROMPT;}
   protected void requestPermissionForAlias(String alias, PluginCall call, String cb){}
   public void load(){}
+  protected void handleOnDestroy(){}
 }

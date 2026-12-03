@@ -387,10 +387,13 @@ build folders are wiped on every rebuild:
 ```
 
 It copies what is already built, writes `release/SHA256SUMS.txt` and prints the sums; it does
-not build anything. The server also serves that folder at **`/apps`**, so a phone on the same
-network (or anyone with the tunnel URL) can download the APK straight from the app's own
-address instead of transferring it over adb. `release/` is gitignored except for the landing
-page and the checksums; on a machine without it, `/apps` answers 404 and nothing else changes.
+not build anything. It also writes `release/BUILD`, which records the UI hash that the copies
+actually contain; `/api/update` refuses to offer a package whose stamp does not match the
+running server code, so a half-updated release folder cannot hand out the wrong build. The
+server also serves that folder at **`/apps`**, so a phone on the same network (or anyone with
+the tunnel URL) can download the APK straight from the app's own address instead of
+transferring it over adb. `release/` is gitignored except for the landing page and the
+checksums; on a machine without it, `/apps` answers 404 and nothing else changes.
 
 Details: [`desktop/README.md`](desktop/README.md).
 
@@ -755,9 +758,15 @@ chats, and an older cached `app.js` hid them in groups. Reload once, or wait for
 "New version — reload" bar.
 
 **A new deploy does not reach the phone** — the browser build polls `/api/version` once a
-minute and shows a green "New version — reload" bar. The Android and desktop apps ship the UI
-inside the package, so a web change reaches them on the next `npm run sync:www` + rebuild; the
-server-side API changes do not need a new APK.
+minute and shows a green "New version — reload" bar. The Android and desktop apps bundle the
+UI, so they cannot reload into new code: they poll the same endpoint, compare it with the
+`build.json` inside the package, and show "New version — update". Tapping it asks the server
+for the package that matches the running code (`/api/update`), downloads it and starts the
+system installer (the APK installer on Android, the setup on Windows; AppImage replaces
+itself). The server must have `release/` beside `server.js` and the folder must have been
+written by `tools/pack-apps.sh`; otherwise the bar opens the `/apps` download page instead.
+Server-side API changes do not need a new APK. A build from before the updater existed cannot
+update itself — install the current package once; every build after that can.
 
 **My new avatar still shows initials** — the photo is only readable by people who share a chat
 with you, and the client falls back to initials when the image fails. If the upload succeeded

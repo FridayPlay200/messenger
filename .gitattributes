@@ -1,0 +1,30 @@
+# The update check compares a SHA-256 over the exact bytes of the UI files. A checkout that
+# rewrote line endings would therefore make a package built on Windows look different from
+# the same commit served by Linux, and every launch would offer an update it already has.
+# Text is LF everywhere; the few Windows-only scripts keep the CRLF that cmd.exe expects.
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.mp3 binary
+*.mp4 binary
+*.webm binary
+*.jar binary
+*.apk binary
+*.aab binary
+*.exe binary
+*.AppImage binary
+*.gz binary
+*.zip binary
+*.keystore binary

@@ -7,6 +7,10 @@ name: Linux AppImage
 # the download the release page links to.
 #
 # Trigger it by changing this file (the push filter), or run it from the Actions tab.
+#
+# Builds the same bundle as the Windows/Linux packages: `npm run sync:www` writes
+# `desktop/www/build.json`, and `/api/update` only offers this AppImage when that hash is
+# the server's `/api/version.shell`. The 2026-12-03 revision adds the in-app updater.
 
 on:
   push:

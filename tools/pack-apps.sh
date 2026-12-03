@@ -33,7 +33,7 @@ mkdir -p "$OUT"
 # Every artifact this script owns is removed first; the landing page, the screenshots and
 # anything else a human put there are left alone.
 rm -f "$OUT"/Nest-*-android.apk "$OUT"/Nest-*-linux-*.AppImage "$OUT"/Nest-*-linux-*.deb \
-  "$OUT"/Nest-*-linux-*.tar.gz "$OUT"/Nest-*-win-*.exe
+  "$OUT"/Nest-*-linux-*.tar.gz "$OUT"/Nest-*-win-*.exe "$OUT"/BUILD
 
 copy() { # copy <source> <dest-name>
   if [ ! -f "$1" ]; then
@@ -60,5 +60,27 @@ cd "$OUT"
 ls -lh
 echo
 sha256sum Nest-* > SHA256SUMS.txt 2>/dev/null && cat SHA256SUMS.txt
+echo
+
+# `/api/update` only offers a package when it was built from the UI the server is running.
+# The hash is baked into each native bundle by its sync:www script; using those files (rather
+# than hashing public again) records what is actually inside the packages that were copied.
+if [ -f ../desktop/www/build.json ]; then
+  DESKTOP_BUILD="$(node -p "JSON.parse(require('fs').readFileSync('../desktop/www/build.json','utf8')).build")"
+  if [ -f ../mobile/www/build.json ]; then
+    MOBILE_BUILD="$(node -p "JSON.parse(require('fs').readFileSync('../mobile/www/build.json','utf8')).build")"
+    if [ "$MOBILE_BUILD" != "$DESKTOP_BUILD" ]; then
+      echo "error: mobile bundle is $MOBILE_BUILD but desktop bundle is $DESKTOP_BUILD" >&2
+      echo "       rebuild both from the same public/ before packing." >&2
+      exit 1
+    fi
+  fi
+  printf 'version=%s\nmobile=%s\ndesktop=%s\nshell=%s\nbuilt=%s\n' \
+    "$SHELL_VERSION" "$SHELL_VERSION" "$DESKTOP_VERSION" "$DESKTOP_BUILD" \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > BUILD
+  echo "update stamp: shell $DESKTOP_BUILD"
+else
+  echo "warning: desktop/www/build.json is missing; /api/update will stay disabled" >&2
+fi
 echo
 echo "server $SERVER_VERSION · shells $SHELL_VERSION"

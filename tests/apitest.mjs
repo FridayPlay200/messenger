@@ -98,4 +98,23 @@ if (upJson.media) {
   ok('track can be cleared', cls.s === 200 && cls.d.user.pinnedTrack === null);
 }
 
+console.log('\n== update metadata ==');
+{
+  const ver = await j('/api/version');
+  ok('version reports the native bundle build', typeof ver.d.shell === 'string' && ver.d.shell.length > 0,
+    'shell=' + ver.d.shell);
+  const upd = await j('/api/update?platform=android&arch=x64');
+  ok('update endpoint answers for Android', upd.s === 200 && typeof upd.d.available === 'boolean',
+    JSON.stringify(upd.d).slice(0, 140));
+  if (upd.d.available) {
+    ok('an offered APK has a name, a size and a checksum',
+      /^Nest-.*\.apk$/.test(upd.d.name) && upd.d.size > 0 && /^[a-f0-9]{64}$/.test(upd.d.sha256),
+      upd.d.name);
+  } else {
+    ok('a missing release is named as such', typeof upd.d.reason === 'string' && upd.d.reason.length > 0, upd.d.reason);
+  }
+  const badPlatform = await j('/api/update?platform=amiga');
+  ok('an unknown platform is refused without a package', badPlatform.d.available === false, badPlatform.d.reason);
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);

@@ -8,6 +8,7 @@ const zlib = require('zlib');
 const os = require('os');
 const express = require('express');
 const { Server } = require('socket.io');
+const { compute: computeAssetBuild } = require('./tools/build-hash');
 
 process.on('uncaughtException', (err) => console.error('[uncaughtException]', err));
 process.on('unhandledRejection', (err) => console.error('[unhandledRejection]', err));
@@ -2284,20 +2285,154 @@ function shellBuildHash() {
   }
 }
 
+/* The native bundles contain the same UI but no service worker, so the browser's build id
+ * would never match the APK or the Electron package. This is the hash those shells bake in
+ * as `www/build.json`; `/api/update` uses it to decide whether the package on this server
+ * really is the one that goes with the running code. */
+function nativeBuildHash() {
+  try {
+    return computeAssetBuild(PUBLIC_DIR);
+  } catch (err) {
+    return '';
+  }
+}
+
 function currentBuild() {
   let version = '0';
   try { version = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version || '0'; } catch (err) { /* ignore */ }
   const hash = shellBuildHash();
+  const shell = nativeBuildHash();
+  /* When the packages beside the server were stamped, so a device that already carries a
+     newer package than this server does not get offered an old one. Empty on a deployment
+     without `release/`; the client then treats the server as possibly newer and the tap
+     falls back to the download page. */
+  const stamp = releaseStamp();
   /* `thumbs` is the one runtime capability that fails silently by design: without ffmpeg the
      server still works, so the only symptom is "thumbnails are slow/big", which is impossible
      to diagnose from a phone without this. It reports the last probe, so calling this does not
      spawn a process. */
-  return { build: hash || 'dev', version, thumbs: ffmpegStatus() };
+  return {
+    build: hash || 'dev',
+    shell: shell || 'dev',
+    shellBuilt: stamp ? stamp.built || '' : '',
+    version,
+    thumbs: ffmpegStatus(),
+  };
 }
 
 app.get('/api/version', (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   res.json(currentBuild());
+});
+
+/* Which package on this server goes with the running code.
+ *
+ * A native shell bundles the UI, so updating it means installing another package, not
+ * reloading a page. The release folder is the one place the built packages live; `BUILD`,
+ * written by tools/pack-apps.sh, records the UI hash those packages were built from. Only
+ * answer with a download when that hash is the server's own: mixing a new API with an old
+ * shell is how an update leaves the app worse than before, and an old package must never be
+ * offered as newer.
+ *
+ * The answer is deliberately a relative `/apps/...` path. The caller already knows which
+ * server it is talking to; behind a tunnel `req.host` is not necessarily what the device
+ * should use, and the APK/EXE download must go through the same origin the rest of the app
+ * uses. */
+function releaseStamp() {
+  try {
+    const text = fs.readFileSync(path.join(RELEASE_DIR, 'BUILD'), 'utf8');
+    const out = {};
+    for (const line of text.split(/\r?\n/)) {
+      const at = line.indexOf('=');
+      if (at > 0) out[line.slice(0, at).trim()] = line.slice(at + 1).trim();
+    }
+    return out;
+  } catch (err) {
+    return null;
+  }
+}
+
+function releaseChecksums() {
+  try {
+    const text = fs.readFileSync(path.join(RELEASE_DIR, 'SHA256SUMS.txt'), 'utf8');
+    const out = {};
+    for (const line of text.split(/\r?\n/)) {
+      const match = /^([a-f0-9]{64})\s+\*?(.+)$/i.exec(line.trim());
+      if (match) out[match[2].trim()] = match[1].toLowerCase();
+    }
+    return out;
+  } catch (err) {
+    return {};
+  }
+}
+
+app.get('/api/update', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const shell = nativeBuildHash();
+  const stamp = releaseStamp();
+  /* No release folder on this machine (the binaries are gitignored), or the packages were
+   * built before the last UI change: do not guess. The client falls back to the release page,
+   * where a human can see what is actually available. */
+  if (!shell || !stamp || stamp.shell !== shell) {
+    return res.json({
+      available: false,
+      reason: !stamp ? 'no-release' : 'out-of-date',
+      shell: shell || null,
+      version: stamp ? stamp.version || null : null,
+    });
+  }
+
+  const platform = String(req.query.platform || '').toLowerCase();
+  const arch = String(req.query.arch || 'x64').toLowerCase();
+  const kind = String(req.query.kind || '').toLowerCase();
+  const mobileVersion = stamp.mobile || stamp.version || currentBuild().version;
+  const desktopVersion = stamp.desktop || stamp.version || mobileVersion;
+  let name = '';
+  let install = '';
+  if (platform === 'android') {
+    name = 'Nest-' + mobileVersion + '-android.apk';
+    install = 'apk';
+  } else if (platform === 'win32' || platform === 'windows') {
+    if (!/^[a-z0-9_]+$/i.test(arch)) return res.json({ available: false, reason: 'bad-arch', shell });
+    name = 'Nest-' + desktopVersion + '-win-' + arch + '-setup.exe';
+    install = 'exe';
+  } else if (platform === 'linux') {
+    if (kind === 'tar' || kind === 'tarball') {
+      name = 'Nest-' + desktopVersion + '-linux-' + arch + '.tar.gz';
+      install = 'archive';
+    } else {
+      const imageArch = arch === 'x64' ? 'x86_64' : arch;
+      name = 'Nest-' + desktopVersion + '-linux-' + imageArch + '.AppImage';
+      install = 'appimage';
+    }
+  } else {
+    return res.json({ available: false, reason: 'unsupported-platform', shell });
+  }
+
+  /* `path.basename` is the only thing needed here because every name was constructed above,
+   * but it also makes the guarantee explicit: this route can never read outside release/. */
+  const file = path.join(RELEASE_DIR, path.basename(name));
+  let size = 0;
+  try {
+    const stat = fs.statSync(file);
+    if (!stat.isFile()) throw new Error('not a file');
+    size = stat.size;
+  } catch (err) {
+    return res.json({ available: false, reason: 'missing-artifact', shell, name });
+  }
+
+  res.json({
+    available: true,
+    shell,
+    version: platform === 'android' ? mobileVersion : desktopVersion,
+    platform,
+    arch,
+    name,
+    url: '/apps/' + encodeURIComponent(name),
+    sha256: releaseChecksums()[name] || '',
+    size,
+    install,
+  });
 });
 
 /* Android App Links verification. `nest://` links always open the app; an https link only

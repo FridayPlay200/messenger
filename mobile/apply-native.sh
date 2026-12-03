@@ -48,6 +48,14 @@ if [ -d android-res ]; then
   echo "icons     -> android/app/src/main/res/{mipmap-*,drawable*,values}"
 fi
 
+# FileProvider needs the updater's Download/ directory in its allow-list. Capacitor writes
+# its own copy of this file, so it has to be replaced on every sync, like the manifest.
+if [ -f native/android/res/xml/file_paths.xml ]; then
+  mkdir -p android/app/src/main/res/xml
+  cp -f native/android/res/xml/file_paths.xml android/app/src/main/res/xml/file_paths.xml
+  echo "xml       -> android/app/src/main/res/xml/file_paths.xml"
+fi
+
 # Gradle needs the SDK path for command-line builds.
 if [ -z "${ANDROID_HOME:-}" ]; then
   echo "warning: ANDROID_HOME is not set; gradle will ask for an SDK location." >&2

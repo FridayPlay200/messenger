@@ -446,6 +446,7 @@
      is one small request a minute, only while the tab is visible. */
   let updateBuild = null;
   let updateTimer = 0;
+  let nativeBuildPromise = null;
 
   function ownBuild() {
     const script = document.querySelector('script[src*="/app.js"]');
@@ -454,24 +455,61 @@
     return m ? m[1] : null;
   }
 
+  /* A bundled page asks for `/app.js` with no query, so the browser's build id is not there.
+     The package carries `build.json` next to the files instead, written by sync:www from the
+     same hash the server reports as `/api/version.shell`. It is local, so this works offline.
+     Its `builtAt` is kept too: a phone that already has a package newer than the server must
+     not be offered the server's older one as an "update". */
+  function nativeBuild() {
+    if (!window.NEST_NATIVE) return Promise.resolve(null);
+    if (nativeBuildPromise) return nativeBuildPromise;
+    nativeBuildPromise = fetch('build.json', { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => (data && typeof data.build === 'string'
+        ? { build: data.build, builtAt: data.builtAt || '' }
+        : null))
+      .catch(() => null);
+    return nativeBuildPromise;
+  }
+
   function showUpdateBar(version) {
     const el = $('updateBanner');
     if (!el) return;
     el.hidden = false;
     const span = el.querySelector('span');
-    if (span) span.textContent = version ? 'New version ' + version + ' — reload' : 'New version — reload';
+    /* A native shell cannot reload into new code: the bytes are inside the package. The bar
+       therefore opens the update flow instead of promising a reload. */
+    if (span) {
+      span.textContent = window.NEST_NATIVE
+        ? 'New version — update'
+        : (version ? 'New version ' + version + ' — reload' : 'New version — reload');
+    }
   }
 
   async function checkForUpdate() {
     if (!S.me || document.visibilityState !== 'visible') return;
-    const mine = ownBuild();
+    let mine = ownBuild();
+    let mineBuilt = '';
+    if (!mine) {
+      const local = await nativeBuild();
+      mine = local && local.build;
+      mineBuilt = (local && local.builtAt) || '';
+    }
     if (!mine) return;
     try {
       const res = await fetch('/api/version', { cache: 'no-store' });
       if (!res.ok) return;
       const data = await res.json();
-      if (!data || !data.build) return;
-      if (data.build !== mine) {
+      const latest = window.NEST_NATIVE ? data.shell : data.build;
+      if (!latest) return;
+      if (latest !== mine) {
+        /* The package can be newer than the server — for example when a new APK was installed
+           before the deploy caught up. Replacing it with the server's older build would be a
+           downgrade, so in that case stay quiet. The dates come from the package itself and
+           from the `BUILD` stamp beside the server's downloads, both written at build time. */
+        const serverBuilt = Date.parse(data.shellBuilt || '');
+        const localBuilt = Date.parse(mineBuilt || '');
+        if (serverBuilt && localBuilt && serverBuilt <= localBuilt) return;
         updateBuild = data;
         showUpdateBar(data.version && data.version !== '0' ? data.version : '');
       }
@@ -481,6 +519,7 @@
   /* Reloading is not enough on its own: the service worker would serve the shell it cached
      a moment ago. Ask it to skip waiting, then reload once it has handed over. */
   async function applyUpdate() {
+    if (window.NEST_NATIVE) return applyNativeUpdate();
     const bar = $('updateBanner');
     if (bar) {
       bar.disabled = true;
@@ -494,6 +533,104 @@
       await Promise.all(keys.map((k) => caches.delete(k)));
     } catch (err) { /* private mode, or no SW support */ }
     location.reload();
+  }
+
+  /* A native update is a package download, not a reload. The server decides which artifact
+     goes with the code it is running (`/api/update`), so an APK built from an older UI is
+     never offered; when it has no matching artifact the release page is the honest fallback. */
+  function updateBannerText(text) {
+    const bar = $('updateBanner');
+    if (!bar) return;
+    const span = bar.querySelector('span');
+    if (span) span.textContent = text;
+  }
+
+  function releaseBase() {
+    const server = String(window.NEST_SERVER || '').replace(/\/+$/, '');
+    return (server || location.origin) + '/';
+  }
+
+  function openReleaseDownloads() {
+    const url = new URL('/apps/', releaseBase()).href;
+    if (window.nestDesktop && typeof window.nestDesktop.openExternal === 'function') {
+      window.nestDesktop.openExternal(url).catch(() => { location.href = url; });
+      return;
+    }
+    if (nativeIsAndroid()) {
+      nativeCall('openUrl', { url }, null);
+      return;
+    }
+    location.href = url;
+  }
+
+  async function applyNativeUpdate() {
+    const bar = $('updateBanner');
+    if (bar) bar.disabled = true;
+    updateBannerText('Checking for the update…');
+    try {
+      const platform = nativeIsAndroid() ? 'android'
+        : (window.nestDesktop && window.nestDesktop.platform) || '';
+      const arch = (window.nestDesktop && window.nestDesktop.arch) || 'x64';
+      const query = 'platform=' + encodeURIComponent(platform) + '&arch=' + encodeURIComponent(arch);
+      const res = await fetch('/api/update?' + query, { cache: 'no-store' });
+      const info = res.ok ? await res.json() : null;
+      if (!info || !info.available) {
+        if (bar) bar.disabled = false;
+        updateBannerText('New version — update');
+        toast('The server has no matching package — opening the downloads page');
+        openReleaseDownloads();
+        return;
+      }
+      const url = new URL(info.url, releaseBase()).href;
+      if (nativeIsAndroid()) {
+        const out = await nativeCall('installUpdate', {
+          url,
+          sha256: info.sha256 || '',
+          name: info.name || '',
+        }, { started: false });
+        if (out && out.started) {
+          updateBannerText('Downloading update…');
+          return;
+        }
+        /* Not started: either the user must allow installs first, or the plugin is absent.
+           The bar stays tappable so the second tap after granting the permission works. */
+        if (bar) bar.disabled = false;
+        updateBannerText('New version — update');
+        if (out && out.needsPermission) {
+          toast('Allow this app to install updates, then tap Update again');
+          return;
+        }
+        toast('Could not start the update — opening the downloads page');
+        openReleaseDownloads();
+        return;
+      }
+      if (window.nestDesktop && typeof window.nestDesktop.installUpdate === 'function') {
+        const out = await window.nestDesktop.installUpdate({
+          url,
+          sha256: info.sha256 || '',
+          name: info.name || '',
+        });
+        if (out && out.started) {
+          updateBannerText('Downloading update…');
+          return;
+        }
+        if (bar) bar.disabled = false;
+        updateBannerText('New version — update');
+        toast(out && out.reason === 'portable'
+          ? 'Portable builds update from the downloads page'
+          : 'Could not start the update — opening the downloads page');
+        openReleaseDownloads();
+        return;
+      }
+      if (bar) bar.disabled = false;
+      updateBannerText('New version — update');
+      openReleaseDownloads();
+    } catch (err) {
+      if (bar) bar.disabled = false;
+      updateBannerText('New version — update');
+      toast('Could not check for the update — opening the downloads page');
+      openReleaseDownloads();
+    }
   }
 
   function startUpdateWatch() {
