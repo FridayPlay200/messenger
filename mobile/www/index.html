@@ -9,7 +9,9 @@
 <meta name="mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="Nest" />
 <meta name="format-detection" content="telephone=no" />
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
 <link rel="manifest" href="/manifest.webmanifest" />
 <link rel="icon" href="/icon.svg" />
 <title>Nest</title>
@@ -2513,6 +2515,34 @@
     position: absolute; inset: auto 8px 8px; text-align: center; font-size: 12px;
     color: #fff; text-shadow: 0 1px 3px #000;
   }
+
+  /* ---------------- iPhone home-screen app ---------------- */
+  /* `black-translucent` makes the status bar draw over the page, so every top edge starts
+     below the notch. The inset is zero everywhere else, which keeps the desktop layout
+     byte-for-byte the same. */
+  .side-head { padding-top: calc(13px + env(safe-area-inset-top)); }
+  .chat-head { padding-top: calc(9px + env(safe-area-inset-top)); }
+  .sv-head { padding-top: calc(10px + env(safe-area-inset-top)); }
+  .sv-bars { padding-top: calc(10px + env(safe-area-inset-top)); }
+  .call-top { padding-top: calc(30px + env(safe-area-inset-top)); }
+  /* iOS treats a scrollable body like a rubber band: dragging the chat list can move the whole
+     app and leave a white strip under the status bar. Only inner panes scroll. */
+  html, body { overscroll-behavior: none; }
+  html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+  body { -webkit-tap-highlight-color: transparent; }
+  button, a, .chat-item, .story-tile { touch-action: manipulation; }
+  /* Safari zooms the page when a focused field is smaller than 16px. The composer already is;
+     these are the remaining text fields (search, auth, settings) that were not. */
+  @supports (-webkit-touch-callout: none) {
+    input, textarea, select { font-size: 16px; }
+  }
+  .ios-steps { margin: 2px 0 12px; padding-left: 22px; color: var(--text); }
+  .ios-steps li { margin: 8px 0; line-height: 1.45; }
+  .ios-steps .ios-share {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 22px; height: 22px; margin: 0 2px; vertical-align: -5px;
+    border: 1px solid var(--line-2); border-radius: 6px; background: var(--panel-2);
+  }
 </style>
 </head>
 <body>
@@ -2636,6 +2666,12 @@
     </div>
     <button class="notify-banner" id="notifyBanner" type="button" hidden>
       <svg class="ic sm"><use href="#i-bell"></use></svg><span>Enable message notifications</span>
+    </button>
+    <!-- iOS can only deliver Web Push from an installed Home Screen app. Safari itself has no
+         Notification API, so the bell banner above stays hidden there and this one explains
+         the one step that makes notifications possible. -->
+    <button class="notify-banner install-banner" id="installBanner" type="button" hidden>
+      <svg class="ic sm"><use href="#i-download"></use></svg><span>Add Nest to Home Screen</span>
     </button>
     <button class="notify-banner update-banner" id="updateBanner" type="button" hidden>
       <svg class="ic sm"><use href="#i-refresh"></use></svg><span>New version — reload</span>
@@ -2884,6 +2920,9 @@
 <!-- Offline QR generator (MIT, Kazuhiko Arase). Used by Server Connection to show the host's
      LAN + tunnel addresses as a code a family member can scan without any network call. -->
 <script src="/qrcode.js"></script>
+<!-- Russian interface. English stays the source on disk; this translates rendered chrome and
+     leaves messages, names and captions untouched. It does nothing for every other locale. -->
+<script src="/i18n.js"></script>
 <script src="/app.js" defer></script>
 </body>
 </html>

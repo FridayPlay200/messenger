@@ -1,5 +1,6 @@
 [
   "app.js",
+  "i18n.js",
   "index.html",
   "native-boot.js",
   "local-db.js",

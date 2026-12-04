@@ -8,7 +8,7 @@ const zlib = require('zlib');
 const os = require('os');
 const express = require('express');
 const { Server } = require('socket.io');
-const { compute: computeAssetBuild } = require('./tools/build-hash');
+const { compute: computeAssetBuild, FILES: ASSET_FILES } = require('./tools/build-hash');
 
 process.on('uncaughtException', (err) => console.error('[uncaughtException]', err));
 process.on('unhandledRejection', (err) => console.error('[unhandledRejection]', err));
@@ -787,6 +787,7 @@ try { db.exec('ALTER TABLE stories ADD COLUMN poll_b TEXT'); } catch (err) { /* 
 try { db.exec('ALTER TABLE users ADD COLUMN story_stealth INTEGER NOT NULL DEFAULT 0'); } catch (err) { /* already present */ }
 /* A family badge shown after the name: 'star', 'crown', 'heart', 'shield' or null. */
 try { db.exec('ALTER TABLE users ADD COLUMN badge TEXT'); } catch (err) { /* already present */ }
+try { db.exec('ALTER TABLE users ADD COLUMN language TEXT'); } catch (err) { /* already present */ }
 /* Secret chats: a TTL in seconds (1 second … 1 week) and a flag. The TTL is per chat, so
    both sides see the same timer; messages store their own expires_at so a sweep is cheap. */
 try { db.exec('ALTER TABLE chats ADD COLUMN ttl_seconds INTEGER'); } catch (err) { /* already present */ }
@@ -1278,13 +1279,17 @@ function publicUser(row) {
     passcode: !!row.passcode_hash,
     /* A viewer preference, so it is published only to its owner. */
     storyStealth: !!row.story_stealth,
+    language: row.language === 'ru' ? 'ru' : 'en',
   };
 }
 
 /* Everybody but the owner gets the profile without the private preferences on it. */
 function publicUserForOthers(row) {
   const out = publicUser(row);
-  if (out) delete out.storyStealth;
+  if (out) {
+    delete out.storyStealth;
+    delete out.language;
+  }
   return out;
 }
 
@@ -1410,23 +1415,37 @@ function previewText(value, max) {
   return src.slice(0, max);
 }
 
-function pushBodyFor(message, chat) {
+function pushBodyFor(message, chat, lang) {
+  const ru = lang === 'ru';
   const type = message.type;
   let preview = '';
-  if (type === 'image') preview = '\u{1F4F7} Photo';
-  else if (type === 'video') preview = '\u{1F3AC} Video';
-  else if (type === 'video_note') preview = '\u{1F4F9} Video message';
-  else if (type === 'voice') preview = '\u{1F3A4} Voice message';
-  else if (type === 'audio') preview = '\u{1F3B5} Audio';
-  else if (type === 'file') preview = '\u{1F4C4} ' + ((message.media && message.media.name) || 'File');
-  else if (type === 'sticker') preview = '\u{1F642} Sticker';
+  if (type === 'image') preview = ru ? '\u{1F4F7} Фото' : '\u{1F4F7} Photo';
+  else if (type === 'video') preview = ru ? '\u{1F3AC} Видео' : '\u{1F3AC} Video';
+  else if (type === 'video_note') preview = ru ? '\u{1F4F9} Видеосообщение' : '\u{1F4F9} Video message';
+  else if (type === 'voice') preview = ru ? '\u{1F3A4} Голосовое сообщение' : '\u{1F3A4} Voice message';
+  else if (type === 'audio') preview = ru ? '\u{1F3B5} Аудио' : '\u{1F3B5} Audio';
+  else if (type === 'file') {
+    preview = '\u{1F4C4} ' + ((message.media && message.media.name) || (ru ? 'Файл' : 'File'));
+  } else if (type === 'sticker') preview = ru ? '\u{1F642} Стикер' : '\u{1F642} Sticker';
   else preview = previewText(message.text, 140);
   const isGroup = chat && chat.type !== 'dm';
   const senderName = message.sender ? message.sender.displayName : 'Nest';
   return {
     title: isGroup ? (chat.title || 'Nest') : senderName,
-    body: isGroup ? senderName + ': ' + preview : preview || 'New message',
+    body: isGroup ? senderName + ': ' + preview : preview || (ru ? 'Новое сообщение' : 'New message'),
   };
+}
+
+/* The language a person chose for the interface. Push is rendered on the server, so it
+   cannot be translated by the page after the fact; a closed phone still gets the right
+   words. Unknown or unset falls back to English, the source language. */
+function userLanguage(userId) {
+  try {
+    const row = db.prepare('SELECT language FROM users WHERE id = ?').get(userId);
+    return row && row.language === 'ru' ? 'ru' : 'en';
+  } catch (err) {
+    return 'en';
+  }
 }
 
 async function sendPushToUser(userId, payload) {
@@ -1466,17 +1485,6 @@ function pushNewMessage(chatId, message) {
   if (message.silent) return;
   const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
   if (!chat) return;
-  const { title, body } = pushBodyFor(message, chat);
-  const payload = {
-    title,
-    body,
-    tag: 'nest-chat-' + chatId,
-    chatId,
-    messageId: message.id,
-    icon: '/icon-192.png',
-    badge: '/icon-192.png',
-    renotify: true,
-  };
   for (const member of chatMembers(chatId)) {
     if (message.sender && member.id === message.sender.id) continue;
     if (isOnline(member.id)) continue;
@@ -1485,6 +1493,17 @@ function pushNewMessage(chatId, message) {
     /* Mute silences the push but nothing else: the unread counter still grows, so the chat
        badge stays truthful when the user comes back. */
     if (mem && mem.muted_until && mem.muted_until > now()) continue;
+    const { title, body } = pushBodyFor(message, chat, userLanguage(member.id));
+    const payload = {
+      title,
+      body,
+      tag: 'nest-chat-' + chatId,
+      chatId,
+      messageId: message.id,
+      icon: '/icon-192.png',
+      badge: '/icon-192.png',
+      renotify: true,
+    };
     sendPushToUser(member.id, payload).catch((err) => console.warn('[push]', err.message));
   }
 }
@@ -2375,10 +2394,9 @@ app.get('/healthz', (_req, res) => {
 function shellBuildHash() {
   try {
     /* Every file the shell loads before the first paint, not just app.js and index.html.
-       A change to native-boot.js or local-db.js used to leave `/api/version` reporting the
-       old build, so open tabs never showed "new version" even though the page they would
-       get on reload was different. */
-    const parts = ['app.js', 'index.html', 'native-boot.js', 'local-db.js', 'qrcode.js', 'sw.js']
+       The list comes from build-files.json so a new script cannot be forgotten here; the
+       service worker is the one extra file the web shell has and the native bundles do not. */
+    const parts = ASSET_FILES.concat(['sw.js'])
       .map((name) => hashFor(path.join(PUBLIC_DIR, name)));
     return crypto.createHash('sha256').update(parts.join(':')).digest('hex').slice(0, 12);
   } catch (err) {
@@ -2458,6 +2476,42 @@ function releaseChecksums() {
   }
 }
 
+/* Binaries are gitignored: a deployment that only has the source tree (the usual case for a
+   server that pulls from git) has the checksums but not the 100 MB packages. The build stamp
+   carries an optional `base` URL pointing at a release host, so the same download can be
+   offered from there. RELEASE_BASE_URL overrides the stamp for a private mirror. */
+function releaseBase() {
+  const env = String(process.env.RELEASE_BASE_URL || '').trim().replace(/\/+$/, '');
+  if (/^https?:\/\//i.test(env)) return env;
+  const stamp = releaseStamp();
+  const base = stamp && String(stamp.base || '').trim().replace(/\/+$/, '');
+  return /^https?:\/\//i.test(base) ? base : '';
+}
+
+/* Sizes are not needed to install, but a progress bar that starts at "0 B" looks broken.
+   The packer writes them next to the hashes; an absent file simply means unknown. */
+function releaseSizes() {
+  try {
+    const text = fs.readFileSync(path.join(RELEASE_DIR, 'SIZES.txt'), 'utf8');
+    const out = {};
+    for (const line of text.split(/\r?\n/)) {
+      const at = line.indexOf('=');
+      if (at > 0) {
+        const size = Number(line.slice(at + 1).trim());
+        if (Number.isFinite(size) && size > 0) out[line.slice(0, at).trim()] = size;
+      }
+    }
+    return out;
+  } catch (err) {
+    return {};
+  }
+}
+
+function releaseDownloadUrl(name) {
+  const base = releaseBase();
+  return base ? base + '/' + encodeURIComponent(name) : null;
+}
+
 app.get('/api/update', (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const shell = nativeBuildHash();
@@ -2503,23 +2557,32 @@ app.get('/api/update', (req, res) => {
 
   /* `path.basename` is the only thing needed here because every name was constructed above,
    * but it also makes the guarantee explicit: this route can never read outside release/. */
-  const file = path.join(RELEASE_DIR, path.basename(name));
+  const safeName = path.basename(name);
+  const file = path.join(RELEASE_DIR, safeName);
   let size = 0;
+  let local = false;
   try {
     const stat = fs.statSync(file);
     if (!stat.isFile()) throw new Error('not a file');
     size = stat.size;
+    local = true;
   } catch (err) {
-    return res.json({ available: false, reason: 'missing-artifact', shell, name });
+    /* Not on this disk. A git-only deployment is normal; the external release host below is
+       the second place the exact same bytes live. */
   }
 
   /* An artifact without a published hash cannot be verified by the client, so it is not an
      update offer. Advertising it used to make the native shells download and run an
      unchecked executable. */
-  const sha256 = releaseChecksums()[name] || '';
+  const sha256 = releaseChecksums()[safeName] || '';
   if (!sha256) {
-    return res.json({ available: false, reason: 'missing-checksum', shell, name });
+    return res.json({ available: false, reason: 'missing-checksum', shell, name: safeName });
   }
+  const url = local ? '/apps/' + encodeURIComponent(safeName) : releaseDownloadUrl(safeName);
+  if (!url) {
+    return res.json({ available: false, reason: 'missing-artifact', shell, name: safeName });
+  }
+  if (!local) size = releaseSizes()[safeName] || 0;
 
   res.json({
     available: true,
@@ -2527,8 +2590,8 @@ app.get('/api/update', (req, res) => {
     version: platform === 'android' ? mobileVersion : desktopVersion,
     platform,
     arch,
-    name,
-    url: '/apps/' + encodeURIComponent(name),
+    name: safeName,
+    url,
     sha256,
     size,
     install,
@@ -3081,7 +3144,9 @@ app.post('/api/push/test', requireAuth, (req, res) => {
   if (!webpush) return res.status(503).json({ error: 'Push is not configured' });
   sendPushToUser(req.user.id, {
     title: 'Nest',
-    body: 'Push notifications are working on this device.',
+    body: userLanguage(req.user.id) === 'ru'
+      ? 'Push-уведомления работают на этом устройстве.'
+      : 'Push notifications are working on this device.',
     tag: 'nest-test',
     icon: '/icon-192.png',
     chatId: 0,
@@ -3191,6 +3256,13 @@ app.patch('/api/me', requireAuth, (req, res) => {
     }
     const privacy = normalisePrivacy(incoming);
     db.prepare('UPDATE users SET privacy = ? WHERE id = ?').run(JSON.stringify(privacy), req.user.id);
+  }
+  /* Interface language. Only the two shipped locales are accepted; an unknown value must
+     not silently switch the server-rendered push text to something nobody translated. */
+  if (req.body.language !== undefined) {
+    const language = String(req.body.language || '').toLowerCase();
+    if (language !== 'en' && language !== 'ru') return res.status(400).json({ error: 'Unknown language' });
+    db.prepare('UPDATE users SET language = ? WHERE id = ?').run(language, req.user.id);
   }
   const updated = publicUser(userById(req.user.id));
   broadcastUserUpdate(req.user.id);
@@ -6364,10 +6436,13 @@ io.on('connection', (socket) => {
       io.to('user:' + uid).emit('call:ringing', { call });
       for (const other of others) {
         io.to('user:' + other).emit('call:incoming', { call });
+        const ru = userLanguage(other) === 'ru';
         sendPushToUser(other, {
-          title: kind === 'video' ? 'Incoming video call' : 'Incoming call',
-          body: (user.display_name || 'Nest') + ' is calling' +
-            (chat.type === 'group' ? ' · ' + (chat.title || 'Group') : ''),
+          title: kind === 'video'
+            ? (ru ? 'Входящий видеозвонок' : 'Incoming video call')
+            : (ru ? 'Входящий звонок' : 'Incoming call'),
+          body: (user.display_name || 'Nest') + (ru ? ' звонит' : ' is calling') +
+            (chat.type === 'group' ? ' · ' + (chat.title || (ru ? 'Группа' : 'Group')) : ''),
           tag: 'nest-call-' + id,
           chatId,
           callId: id,
@@ -6704,6 +6779,21 @@ app.get('/apps/', (_req, res) => res.sendFile(path.join(RELEASE_DIR, 'index.html
   /* On the phone the folder does not exist; that is a plain "not here", not a server fault. */
   if (err && !res.headersSent) res.status(404).send('No builds here');
 }));
+/* A deployment that pulls from git has the release page and the checksums but not the
+   gitignored binaries. Rather than answering "Cannot GET /apps/Nest-….exe", hand the exact
+   package to the release host named in BUILD. The hash check on the client still decides
+   whether the bytes are the right ones. */
+app.get('/apps/:name', (req, res, next) => {
+  const name = path.basename(String(req.params.name || ''));
+  if (!name || name !== req.params.name) return res.status(400).send('Bad artifact name');
+  const file = path.join(RELEASE_DIR, name);
+  if (fs.existsSync(file)) return next();
+  if (!releaseChecksums()[name]) return res.status(404).send('No such build');
+  const url = releaseDownloadUrl(name);
+  if (!url) return res.status(404).send('No builds here');
+  res.setHeader('Cache-Control', 'no-store');
+  return res.redirect(302, url);
+});
 app.use('/apps', express.static(RELEASE_DIR, { index: 'index.html', maxAge: 0, dotfiles: 'deny' }));
 
 app.use((err, _req, res, _next) => {

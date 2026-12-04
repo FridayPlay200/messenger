@@ -55,6 +55,27 @@ Nest-4.4.0-win-x64-portable.exe
 Nest-4.4.0-linux-x64.tar.gz
 ```
 
+The AppImage cannot be produced on Windows. `.github/workflows/linux-appimage.yml` builds it
+on a Linux runner and uploads it to the `nest-4.4.0` GitHub release; the same workflow reruns
+whenever the workflow file changes.
+
+### Updates and the release folder
+
+The packaged app bundles `www/` (written by `npm run sync:www`) and asks the server's
+`/api/update` for a package whose `build.json` hash matches the server's UI. `tools/pack-apps.sh`
+copies the artifacts into `release/` and writes `BUILD` (the shell hash it contains),
+`SHA256SUMS.txt` and `SIZES.txt`.
+
+A server deployed from git has no `release/Nest-*.exe` — the binaries are gitignored. The
+optional `base=` line in `release/BUILD` (or `RELEASE_BASE_URL`) names a release host; in that
+case `/api/update` returns an absolute URL there and `/apps/<file>` redirects instead of
+answering 404. The app still verifies the published SHA-256 before running anything. Override
+the base for a private mirror:
+
+```bash
+RELEASE_BASE_URL=https://example.com/nest/release ./tools/pack-apps.sh
+```
+
 ### Icons
 
 Both the desktop build and the Android APK use one master drawing:

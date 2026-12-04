@@ -715,23 +715,47 @@ ipcMain.handle('nest:ping', async (_event, url) => {
  * main-process job: download the installer over the same connection, check the hash the
  * server published, then hand it to the OS and quit so Windows can replace the running files.
  *
- * Only paths under `/apps/` on the configured server are accepted. That keeps a compromised
- * page (or a typo) from turning this channel into "download and run anything from anywhere";
- * the package itself is still executed, which is what an update is, so the hash check and the
- * origin check are the two invariants worth keeping. */
+ * The renderer only asks for an update; the main process asks the server which package belongs
+ * to this build. Same-origin packages live under `/apps/`; an external release host is accepted
+ * only when the server named that exact origin in the same answer. The SHA-256 check is still
+ * the invariant that decides whether the bytes are installed. */
 ipcMain.handle('nest:update', async (_event, payload) => {
-  const data = payload || {};
   /* A portable build runs from a temporary extraction directory; replacing it while it runs
      would fight the extractor. Point the user at the portable file instead. */
   if (process.env.PORTABLE_EXECUTABLE_DIR) return { started: false, reason: 'portable' };
 
   const server = readServer();
+  /* Ask the server itself what package belongs to this build. The page triggers the update
+     but must not choose the bytes: with an external release host, an origin check against the
+     configured server alone is no longer enough. The server's answer also carries the hash
+     that is verified below. */
+  let data = payload || {};
+  let info = null;
+  try {
+    const platform = process.platform === 'win32' ? 'win32' : 'linux';
+    const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
+    const res = await net.fetch(server + '/api/update?platform=' + platform + '&arch=' + arch, {
+      headers: { 'tuna-skip-browser-warning': '1', 'user-agent': APP_USER_AGENT },
+    });
+    if (res.ok) info = await res.json();
+  } catch (err) { /* offline or an old server: fall back to what the page had */ }
+  if (info && info.available) data = info;
+
   let target;
   try { target = new URL(String(data.url || ''), server + '/'); } catch (err) { return { started: false, error: 'bad url' }; }
   let base;
   try { base = new URL(server); } catch (err) { return { started: false, error: 'bad server' }; }
-  if (target.origin !== base.origin) return { started: false, error: 'wrong origin' };
-  if (!target.pathname.startsWith('/apps/')) return { started: false, error: 'wrong path' };
+  /* Same-origin packages live under /apps/. A release host is allowed only when the server
+     named that exact origin in the same response, which is what lets a git-only deployment
+     serve the binaries without letting the renderer point at an arbitrary host. */
+  let externalOrigin = '';
+  if (info && info.available && info.url) {
+    try { externalOrigin = new URL(String(info.url), server + '/').origin; } catch (err) { /* ignore */ }
+  }
+  const sameOrigin = target.origin === base.origin;
+  const namedHost = !!externalOrigin && target.origin === externalOrigin;
+  if (!sameOrigin && !namedHost) return { started: false, error: 'wrong origin' };
+  if (sameOrigin && !target.pathname.startsWith('/apps/')) return { started: false, error: 'wrong path' };
 
   const name = path.basename(String(data.name || decodeURIComponent(target.pathname.split('/').pop() || 'Nest-update')));
   if (!/\.(exe|AppImage|tar\.gz)$/i.test(name)) return { started: false, error: 'bad package' };

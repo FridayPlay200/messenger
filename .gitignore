@@ -12,6 +12,8 @@ data/
 release/*
 !release/index.html
 !release/SHA256SUMS.txt
+!release/SIZES.txt
+!release/BUILD
 !release/shots/
 mobile/android/
 mobile/node_modules/

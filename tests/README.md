@@ -36,6 +36,7 @@ node profiles.mjs     # profile sheet/editor, gallery, tabs, long names and bios
 node upload.mjs       # a dropped 4 MB slice resumes and the file still arrives whole
 node shells.mjs       # node --check on every entry point + javac for the native bridge
 node premium.mjs      # stories, custom emoji, tags, invites, topics, privacy, 2FA, storage
+node russian.mjs      # Russian UI, dates, message safety and the account's push language
 ```
 
 Or all of them, with a fresh server per script:

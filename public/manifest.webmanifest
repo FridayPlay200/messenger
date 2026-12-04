@@ -1,6 +1,9 @@
 {
+  "id": "/",
   "name": "Nest",
   "short_name": "Nest",
+  "lang": "en",
+  "dir": "ltr",
   "description": "Private self-hosted chats, groups, media and calls.",
   "start_url": "/",
   "scope": "/",

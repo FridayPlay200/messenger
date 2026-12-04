@@ -218,6 +218,9 @@
      the emoji is never HTML-parsed. A family badge is a separate glyph after the status. */
   function paintName(el, name, status) {
     if (!el) return;
+    /* A person can be called "Delete" or "Message". Whatever the app's own dictionary says,
+       a name is never interface text, so the translator must skip it entirely. */
+    el.setAttribute('data-no-i18n', '');
     el.textContent = name || '';
     const badge = statusBadge(status);
     if (badge) {
@@ -270,7 +273,7 @@
     if (!m) return '';
     const d = new Date(Date.UTC(2000, Number(m[2]) - 1, Number(m[3])));
     if (Number.isNaN(d.getTime())) return '';
-    return d.toLocaleDateString([], { day: 'numeric', month: 'long' }) + (m[1] ? ', ' + m[1] : '');
+    return d.toLocaleDateString(uiLocale(), { day: 'numeric', month: 'long' }) + (m[1] ? ', ' + m[1] : '');
   }
 
   /* True when today is the person's birthday; groups show a cake next to the name. */
@@ -282,14 +285,19 @@
     return today.getMonth() + 1 === Number(m[2]) && today.getDate() === Number(m[3]);
   }
 
+  /* Dates and times follow the interface language, not the browser's locale: a phone set to
+     English must still print "4 декабря" when the app is in Russian. */
+  function uiLocale() {
+    return window.NestI18n ? NestI18n.locale() : undefined;
+  }
   function fmtTime(ts) {
-    return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    return new Date(ts).toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' });
   }
   function fmtListTime(ts) {
     const d = new Date(ts);
     const now = new Date();
     if (d.toDateString() === now.toDateString()) return fmtTime(ts);
-    return d.toLocaleDateString([], { day: '2-digit', month: '2-digit' });
+    return d.toLocaleDateString(uiLocale(), { day: '2-digit', month: '2-digit' });
   }
   function dayKey(ts) { return new Date(ts).toDateString(); }
   function dayLabel(ts) {
@@ -299,7 +307,7 @@
     const y = new Date(now);
     y.setDate(now.getDate() - 1);
     if (d.toDateString() === y.toDateString()) return 'Yesterday';
-    return d.toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' });
+    return d.toLocaleDateString(uiLocale(), { day: 'numeric', month: 'short', year: 'numeric' });
   }
   function fmtSize(bytes) {
     if (!bytes) return '0 B';
@@ -437,6 +445,109 @@
 
   function notifySupported() {
     return typeof window.Notification !== 'undefined' && window.isSecureContext !== false;
+  }
+
+  /* ---------------- iPhone home-screen app ----------------
+     iOS has no native Nest build. Safari can install this page to the Home Screen, and only
+     that installed copy is allowed to receive Web Push when the app is closed. The checks
+     below drive the one explanation a phone user needs; they are no-ops on every other
+     platform. */
+  function isIosDevice() {
+    const ua = navigator.userAgent || '';
+    return /iPad|iPhone|iPod/.test(ua) ||
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  }
+
+  function isIosBrowser() {
+    const ua = navigator.userAgent || '';
+    return isIosDevice() && !/CriOS|FxiOS|EdgiOS|OPiOS|GSA|DuckDuckGo/.test(ua);
+  }
+
+  function isStandaloneApp() {
+    if (window.NEST_NATIVE) return true;
+    if (navigator.standalone === true) return true;
+    return !!(window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+  }
+
+  function iosNeedsInstall() {
+    return isIosDevice() && !isStandaloneApp();
+  }
+
+  function updateInstallBanner() {
+    const el = $('installBanner');
+    if (!el) return;
+    el.hidden = !S.me || !iosNeedsInstall();
+  }
+
+  function showIosInstallHelp() {
+    const card = document.createElement('div');
+    const safari = isIosBrowser();
+    /* Each sentence is one text node. The translator matches whole labels, so splitting
+       "Choose Add to Home Screen" around a <b> would leave the pieces untranslated. */
+    card.innerHTML =
+      '<h2>Nest on the Home Screen</h2>' +
+      '<p class="muted">On iPhone, notifications only reach an installed web app. ' +
+      (safari
+        ? 'This is how Safari installs Nest:'
+        : 'Open this link in Safari first, then install it:') +
+      '</p>' +
+      '<ol class="ios-steps">' +
+      (safari ? '' : '<li>Open the address in Safari.</li>') +
+      '<li><span class="ios-share"><svg class="ic sm"><use href="#i-download"></use></svg></span>' +
+      ' Tap the Share button in the toolbar.</li>' +
+      '<li>Choose “Add to Home Screen”.</li>' +
+      '<li>Tap “Add”, then open Nest from the new icon.</li>' +
+      '</ol>' +
+      '<p class="muted">Open the installed app once and allow notifications when it asks. ' +
+      'After that, messages arrive even when Nest is closed.</p>';
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    actions.appendChild(button('Got it', 'primary', () => closeModal()));
+    card.appendChild(actions);
+    openModal(card);
+  }
+
+  function updateNotifyBanner() {
+    const el = $('notifyBanner');
+    if (!el) return;
+    /* Safari outside the Home Screen has no Notification API at all; explaining the install
+       step is more useful than a bell that cannot do anything. */
+    el.hidden = iosNeedsInstall() || !notifySupported() ||
+      Notification.permission !== 'default' || !S.me;
+    updateInstallBanner();
+  }
+  async function subscribeIfPossible() {
+    const res = await enablePush();
+    if (res.ok) return 'Notifications enabled — you will get them even when Nest is closed';
+    if (res.reason === 'disabled') return 'Notifications enabled for this tab only';
+    if (res.reason === 'ios-version') return 'Update iOS to 16.4 or later to get background notifications';
+    if (res.reason === 'unsupported') return 'Notifications enabled, background push is unsupported here';
+    if (res.reason === 'denied') return 'Permission granted, but the browser refused a push subscription';
+    return 'Notifications enabled, but background push failed';
+  }
+
+  async function requestNotifications() {
+    if (iosNeedsInstall()) {
+      showIosInstallHelp();
+      return;
+    }
+    if (!notifySupported()) return toast('Notifications need HTTPS in this browser');
+    if (Notification.permission === 'denied') return toast('Notifications are blocked in browser settings');
+    try {
+      /* Already granted still needs a subscription: the browser may have dropped it
+         (storage cleared, key rotation, different origin). Always reconcile. */
+      if (Notification.permission === 'granted') {
+        toast(await subscribeIfPossible());
+        updateNotifyBanner();
+        return;
+      }
+      const permission = await Notification.requestPermission();
+      if (permission !== 'granted') { updateNotifyBanner(); return toast('Notifications not enabled'); }
+      toast(await subscribeIfPossible());
+      updateNotifyBanner();
+    } catch (e) {
+      toast('Could not request notifications');
+    }
   }
   /* ------------------------------------------------------------------ */
   /* update prompt                                                       */
@@ -631,39 +742,6 @@
     setTimeout(checkForUpdate, 2000);
   }
 
-  function updateNotifyBanner() {
-    const el = $('notifyBanner');
-    if (!el) return;
-    el.hidden = !notifySupported() || Notification.permission !== 'default' || !S.me;
-  }
-  async function subscribeIfPossible() {
-    const res = await enablePush();
-    if (res.ok) return 'Notifications enabled — you will get them even when Nest is closed';
-    if (res.reason === 'disabled') return 'Notifications enabled for this tab only';
-    if (res.reason === 'unsupported') return 'Notifications enabled, background push is unsupported here';
-    if (res.reason === 'denied') return 'Permission granted, but the browser refused a push subscription';
-    return 'Notifications enabled, but background push failed';
-  }
-
-  async function requestNotifications() {
-    if (!notifySupported()) return toast('Notifications need HTTPS in this browser');
-    if (Notification.permission === 'denied') return toast('Notifications are blocked in browser settings');
-    try {
-      /* Already granted still needs a subscription: the browser may have dropped it
-         (storage cleared, key rotation, different origin). Always reconcile. */
-      if (Notification.permission === 'granted') {
-        toast(await subscribeIfPossible());
-        updateNotifyBanner();
-        return;
-      }
-      const permission = await Notification.requestPermission();
-      if (permission !== 'granted') { updateNotifyBanner(); return toast('Notifications not enabled'); }
-      toast(await subscribeIfPossible());
-      updateNotifyBanner();
-    } catch (e) {
-      toast('Could not request notifications');
-    }
-  }
   async function notifyMessage(chat, message) {
     if (!chat || !message || !message.sender || message.sender.id === S.me.id) return;
     /* "Send without sound" means exactly that: the notification still appears in the shade, it
@@ -1006,6 +1084,7 @@
     $('app').hidden = false;
     paintAvatar($('profileBtn'), S.me);
     updateNotifyBanner();
+    syncLanguageWithServer();
     startUpdateWatch();
     connectSocket();
     /* Anything that was typed offline is attempted as soon as a session exists, even if the
@@ -1813,7 +1892,9 @@
      refreshed by the browser or a new deployment VAPID key cannot silently break pushes. */
   async function enablePush() {
     if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
-      return { ok: false, reason: 'unsupported' };
+      /* Installed on the Home Screen but on iOS 16.3 or older: there is no PushManager and no
+         amount of retrying will create one. Say so instead of the generic "unsupported". */
+      return { ok: false, reason: isIosDevice() && isStandaloneApp() ? 'ios-version' : 'unsupported' };
     }
     if (!S.config || !S.config.push || !S.config.vapidPublicKey) {
       return { ok: false, reason: 'disabled' };
@@ -2209,6 +2290,15 @@
     return item;
   }
 
+  /* `Saved Messages` is the app's own title for the self chat, not a name the user chose,
+     so it follows the interface language. Every other title may be a person or a group and
+     is painted verbatim. */
+  function displayChatTitle(chat) {
+    if (!chat) return '';
+    if (chat.isSelf) return window.NestI18n ? NestI18n.translateText('Saved Messages') : 'Saved Messages';
+    return chat.title || '';
+  }
+
   function patchChatItem(item, c, opts) {
     opts = opts || {};
     const p = chatItemParts(item);
@@ -2230,7 +2320,7 @@
     if ((p.title.dataset.status || '') !== wantStatus || (p.title.dataset.title || '') !== (c.title || '')) {
       p.title.dataset.status = wantStatus;
       p.title.dataset.title = c.title || '';
-      paintName(p.title, c.title || '', peerStatus);
+      paintName(p.title, displayChatTitle(c), peerStatus);
     }
 
     if (opts.archive) {
@@ -2816,7 +2906,7 @@
     paintAvatar($('chatAvatar'), chat);
     /* The peer's status badge belongs next to their name in a 1:1, not in the member list. */
     const peerStatus = chat.type === 'dm' && chat.other ? chat.other.status : null;
-    paintName($('chatTitle'), chat.title, peerStatus);
+    paintName($('chatTitle'), displayChatTitle(chat), peerStatus);
     $('chatSub').textContent = chatSubtitle(chat);
     applyChatWallpaper(chat);
     /* Group calls were built on the server and then hidden here: `!== 'dm'` meant the button
@@ -5312,6 +5402,8 @@
     gate.className = 'media-gate';
     const label = document.createElement('span');
     label.className = 'mg-title';
+    /* The fallback ("Video", "Photo") is interface text; a real file name is not. */
+    if (m.media && m.media.name) label.setAttribute('data-no-i18n', '');
     label.textContent = m.media && m.media.name
       ? m.media.name
       : kind === 'video' ? 'Video' : kind === 'audio' ? 'Audio' : kind === 'voice' ? 'Voice message' : 'Photo';
@@ -9320,7 +9412,7 @@
     for (let i = 0; i < 7; i += 1) {
       const d = new Date();
       d.setDate(d.getDate() - i);
-      dayOptions.push([i === 0 ? 'Today' : i === 1 ? 'Yesterday' : d.toLocaleDateString([], { weekday: 'short' }), d]);
+      dayOptions.push([i === 0 ? 'Today' : i === 1 ? 'Yesterday' : d.toLocaleDateString(uiLocale(), { weekday: 'short' }), d]);
     }
     let pickedDay = 0;
     const paintDays = () => {
@@ -9423,7 +9515,7 @@
           const who = m.sender ? m.sender.displayName : 'Deleted';
           row.innerHTML = '<div class="grow"><div>' + esc(summary(m)) + '</div>' +
             '<div class="muted">' + esc(who) + ' · ' +
-            new Date(m.createdAt).toLocaleDateString([], { day: '2-digit', month: 'short' }) +
+            new Date(m.createdAt).toLocaleDateString(uiLocale(), { day: '2-digit', month: 'short' }) +
             ' ' + esc(fmtTime(m.createdAt)) + '</div></div>';
           row.addEventListener('click', async () => {
             closeModal();
@@ -9480,6 +9572,8 @@
           const row = document.createElement('button');
           row.type = 'button';
           row.className = 'list-item';
+          /* sender name and message preview are user content, not interface text */
+          row.setAttribute('data-no-i18n', '');
           const txt = document.createElement('div');
           txt.className = 'grow';
           txt.innerHTML = '<div>' + esc(summary(m)) + '</div><div class="muted">' +
@@ -10675,6 +10769,63 @@
     setTimeout(() => remoteInput.focus(), 60);
   }
 
+  /* The interface language is a device preference, but push text is rendered on the server,
+     so the choice is also written to the account. Switching reloads: the page is always
+     built in English first, and translating in place is one-way. */
+  function openLanguage() {
+    const card = document.createElement('div');
+    card.innerHTML = '<h2>Language</h2>' +
+      '<p class="muted">Choose the interface language. Push notifications follow it too.</p>';
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    const current = window.NestI18n ? NestI18n.language : 'en';
+    const choose = (code, label) => button(
+      label + (current === code ? ' ✓' : ''),
+      current === code ? 'primary' : '',
+      async () => {
+        if (current === code) return closeModal();
+        if (window.NestI18n) NestI18n.setLanguage(code);
+        try {
+          await api('/api/me', { method: 'PATCH', body: JSON.stringify({ language: code }) });
+        } catch (err) { /* the local choice still applies */ }
+        location.reload();
+      }
+    );
+    actions.appendChild(choose('en', 'English'));
+    actions.appendChild(choose('ru', 'Русский'));
+    actions.appendChild(button('Close', '', closeModal));
+    card.appendChild(actions);
+    openModal(card);
+  }
+
+  /* Keep the account's push language in step with this device. An explicit local choice wins;
+     otherwise the language detected from the phone is adopted by the account, and a choice
+     made on another device is adopted here once. */
+  function syncLanguageWithServer() {
+    if (!window.NestI18n || !S.me) return;
+    const stored = NestI18n.storedLanguage();
+    if (stored) {
+      if (S.me.language !== stored) {
+        api('/api/me', { method: 'PATCH', body: JSON.stringify({ language: stored }) })
+          .catch(() => {});
+      }
+      return;
+    }
+    /* No explicit choice: a Russian phone should also get Russian pushes, so record what the
+       detector picked without pinning it in localStorage (the next launch may differ). */
+    if (NestI18n.language === 'ru') {
+      if (S.me.language !== 'ru') {
+        api('/api/me', { method: 'PATCH', body: JSON.stringify({ language: 'ru' }) })
+          .catch(() => {});
+      }
+      return;
+    }
+    if (S.me.language === 'ru') {
+      NestI18n.setLanguage('ru');
+      location.reload();
+    }
+  }
+
   function openProfile() {
     const card = document.createElement('div');
     card.innerHTML = '<h2>My profile</h2>';
@@ -11056,6 +11207,7 @@
     );
     actions.appendChild(notifyBtn);
     actions.appendChild(button('Appearance', '', openAppearance));
+    actions.appendChild(button('Language', '', openLanguage));
     actions.appendChild(button('Server connection', '', openServerConnection));
     actions.appendChild(button('Sessions', '', openSessions));
     actions.appendChild(button('Privacy', '', openPrivacy));
@@ -11224,6 +11376,7 @@
     meta.className = 'pt-meta';
     const t = document.createElement('div');
     t.className = 'pt-title';
+    if (track.name) t.setAttribute('data-no-i18n', '');
     t.textContent = track.name || 'Pinned track';
     const sub = document.createElement('div');
     sub.className = 'pt-sub';
@@ -13284,7 +13437,10 @@
             if (cb.checked) chosen.add(u.id); else chosen.delete(u.id);
           });
           row.appendChild(cb);
-          row.appendChild(document.createTextNode(' ' + u.displayName));
+          const who = document.createElement('span');
+          who.setAttribute('data-no-i18n', '');
+          who.textContent = ' ' + u.displayName;
+          row.appendChild(who);
           audienceList.appendChild(row);
         });
       } catch (err) { /* an empty picker is not fatal */ }
@@ -14073,6 +14229,7 @@
         ic.textContent = t.icon || '🏷️';
         const title = document.createElement('span');
         title.className = 'topic-title';
+        title.setAttribute('data-no-i18n', '');
         title.textContent = t.title;
         const count = document.createElement('span');
         count.className = 'topic-count';
@@ -14171,6 +14328,7 @@
       row.className = 'privacy-row';
       const name = document.createElement('span');
       name.className = 'privacy-label';
+      name.setAttribute('data-no-i18n', '');
       name.textContent = m.displayName + (m.role === 'owner' ? ' (owner)' : m.role === 'admin' ? ' (admin)' : '');
       row.appendChild(name);
       const input = document.createElement('input');
@@ -14202,6 +14360,7 @@
       if (m.id === S.me.id) continue;
       const opt = document.createElement('option');
       opt.value = String(m.id);
+      opt.setAttribute('data-no-i18n', '');
       opt.textContent = m.displayName;
       who.appendChild(opt);
     }
@@ -14404,6 +14563,7 @@
           row.className = 'privacy-row';
           const label = document.createElement('span');
           label.className = 'privacy-label';
+          label.setAttribute('data-no-i18n', '');
           label.textContent = req.display_name;
           row.appendChild(label);
           row.appendChild(button('Approve', 'small', async () => {
@@ -14907,6 +15067,7 @@
       row.className = 'topic-row';
       const title = document.createElement('span');
       title.className = 'topic-title';
+      title.setAttribute('data-no-i18n', '');
       title.textContent = '#' + t.tag;
       const count = document.createElement('span');
       count.className = 'topic-count';
@@ -15761,6 +15922,7 @@
     $('callBtn').addEventListener('click', () => startCall('audio'));
     $('videoCallBtn').addEventListener('click', () => startCall('video'));
     $('notifyBanner').addEventListener('click', requestNotifications);
+    $('installBanner').addEventListener('click', showIosInstallHelp);
     $('updateBanner').addEventListener('click', applyUpdate);
 
     $('searchInput').addEventListener('input', (e) => {

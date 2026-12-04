@@ -392,8 +392,10 @@ actually contain; `/api/update` refuses to offer a package whose stamp does not 
 running server code, so a half-updated release folder cannot hand out the wrong build. The
 server also serves that folder at **`/apps`**, so a phone on the same network (or anyone with
 the tunnel URL) can download the APK straight from the app's own address instead of
-transferring it over adb. `release/` is gitignored except for the landing page and the
-checksums; on a machine without it, `/apps` answers 404 and nothing else changes.
+transferring it over adb. `release/` is gitignored except for the landing page, the checksums,
+the size manifest and `BUILD`; on a git-only deployment the binaries are fetched from the
+release host named in `release/BUILD` (or `RELEASE_BASE_URL`), so `/apps/<file>` redirects
+instead of answering 404.
 
 Details: [`desktop/README.md`](desktop/README.md).
 
@@ -405,7 +407,22 @@ Details: [`desktop/README.md`](desktop/README.md).
 4. Share the same URL with friends. Each person creates their own account.
 5. Tap **+ → Direct**, search for `@username`, and start chatting.
 6. On Android, use the browser menu → **Add to Home screen** for an app-like shortcut.
+   On iPhone, use Safari → **Share** → **Add to Home Screen** (see below).
 7. Tap **Enable message notifications** once so the browser can ask for permission.
+
+### iPhone (Home Screen web app)
+
+There is no native iOS build. Safari can install the same web app, and iOS 16.4+ delivers Web
+Push only to that installed copy:
+
+1. Open the server URL in **Safari** (not Chrome or an in-app browser).
+2. Tap **Share** → **Add to Home Screen** → **Add**.
+3. Open Nest from the new icon, sign in, and allow notifications when asked.
+
+Notifications then arrive while Nest is closed. In a normal Safari tab there is no
+`Notification` API at all; the app shows **Add Nest to Home Screen** instead of a bell that
+cannot work, and opening that banner repeats these steps. Camera, microphone and calls work in
+the installed app on iOS 16.4+ as well. Older iOS can still use chats, but not background push.
 
 ### Invite code (recommended for a public URL)
 
@@ -765,8 +782,20 @@ for the package that matches the running code (`/api/update`), downloads it and 
 system installer (the APK installer on Android, the setup on Windows; AppImage replaces
 itself). The server must have `release/` beside `server.js` and the folder must have been
 written by `tools/pack-apps.sh`; otherwise the bar opens the `/apps` download page instead.
-Server-side API changes do not need a new APK. A build from before the updater existed cannot
-update itself — install the current package once; every build after that can.
+When the deployment only has the git tree, `/api/update` returns the release host from
+`release/BUILD` (or `RELEASE_BASE_URL`), the device downloads the same bytes from there, and
+the SHA-256 check still runs before anything is installed. Server-side API changes do not need
+a new APK. A build from before the updater existed cannot update itself — install the current
+package once; every build after that can.
+
+**The update button opens "Cannot GET /apps/Nest-….exe"** — that answer comes from Express,
+not from Nest, so the server is running but has no `release/` folder beside `server.js`. Git
+does not store the 80–100 MB packages: a clone has `release/BUILD`, `SHA256SUMS.txt` and the
+landing page, but not the binaries. Fix it in one of two ways: copy the `release/` folder from
+the build machine, or leave the git-only tree and let the server redirect to the release host
+named in `release/BUILD` (`base=…`, or set `RELEASE_BASE_URL`). The redirect works only when
+`SHA256SUMS.txt` lists that exact file name, because the device still verifies the hash before
+installing. To download by hand, open `/apps/` and use the links on that page.
 
 **My new avatar still shows initials** — the photo is only readable by people who share a chat
 with you, and the client falls back to initials when the image fails. If the upload succeeded

@@ -14,6 +14,7 @@ name: Linux AppImage
 # the follow-up rebuild drops the build-clock comparison that could hide the bar.
 # 2026-12-03b: rebuild after the story viewer, media-permission and directory fixes.
 # 2026-12-03c: rebuild after the highlight, pin, chat-preview and privacy fixes.
+# 2026-12-04: iPhone/PWA, Russian UI and the external release base; publish to nest-4.4.0.
 
 on:
   push:
@@ -51,14 +52,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          TAG=appimage-4.4.0
+          TAG=nest-4.4.0
           ASSET=desktop/dist/Nest-4.4.0-linux-x86_64.AppImage
           test -f "$ASSET"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$ASSET" --clobber
           else
             gh release create "$TAG" "$ASSET" \
-              --title "Nest 4.4.0 — Linux AppImage" \
-              --notes "Portable x86_64 AppImage built from the 4.4.0 shell sources. Make it executable and run it; the UI is bundled inside." \
+              --title "Nest 4.4.0 — all platforms" \
+              --notes "Portable x86_64 AppImage built from the 4.4.0 shell sources. The Android APK, Windows installer/portable and Linux tar.gz are attached to this same release." \
               --prerelease
           fi

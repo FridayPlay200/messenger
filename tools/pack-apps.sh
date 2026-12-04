@@ -33,7 +33,7 @@ mkdir -p "$OUT"
 # Every artifact this script owns is removed first; the landing page, the screenshots and
 # anything else a human put there are left alone.
 rm -f "$OUT"/Nest-*-android.apk "$OUT"/Nest-*-linux-*.AppImage "$OUT"/Nest-*-linux-*.deb \
-  "$OUT"/Nest-*-linux-*.tar.gz "$OUT"/Nest-*-win-*.exe "$OUT"/BUILD
+  "$OUT"/Nest-*-linux-*.tar.gz "$OUT"/Nest-*-win-*.exe "$OUT"/BUILD "$OUT"/SIZES.txt
 
 copy() { # copy <source> <dest-name>
   if [ ! -f "$1" ]; then
@@ -60,6 +60,11 @@ cd "$OUT"
 ls -lh
 echo
 sha256sum Nest-* > SHA256SUMS.txt 2>/dev/null && cat SHA256SUMS.txt
+# Sizes let a server that only has the checksums show an honest progress bar before the
+# first byte of an externally hosted artifact arrives.
+for f in Nest-*; do
+  [ -f "$f" ] && printf '%s=%s\n' "$f" "$(wc -c < "$f" | tr -d ' ')"
+done > SIZES.txt
 echo
 
 # `/api/update` only offers a package when it was built from the UI the server is running.
@@ -75,10 +80,14 @@ if [ -f ../desktop/www/build.json ]; then
       exit 1
     fi
   fi
-  printf 'version=%s\nmobile=%s\ndesktop=%s\nshell=%s\nbuilt=%s\n' \
-    "$SHELL_VERSION" "$SHELL_VERSION" "$DESKTOP_VERSION" "$DESKTOP_BUILD" \
+  # Binaries are gitignored, so a server that pulls from git has BUILD but not the packages.
+  # `base` is where the same files are published; override it for a private mirror.
+  RELEASE_BASE="${RELEASE_BASE_URL:-https://github.com/FridayPlay200/messenger/releases/download/nest-$SHELL_VERSION}"
+  printf 'version=%s\nmobile=%s\ndesktop=%s\nshell=%s\nbase=%s\nbuilt=%s\n' \
+    "$SHELL_VERSION" "$SHELL_VERSION" "$DESKTOP_VERSION" "$DESKTOP_BUILD" "$RELEASE_BASE" \
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > BUILD
   echo "update stamp: shell $DESKTOP_BUILD"
+  echo "release base: $RELEASE_BASE"
 else
   echo "warning: desktop/www/build.json is missing; /api/update will stay disabled" >&2
 fi
