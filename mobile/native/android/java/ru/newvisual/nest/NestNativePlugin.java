@@ -132,8 +132,9 @@ public class NestNativePlugin extends Plugin {
         if (manager == null) return;
 
         NotificationChannel messages = new NotificationChannel(
-            CHANNEL_MESSAGES, "Messages", NotificationManager.IMPORTANCE_HIGH);
-        messages.setDescription("New messages in your chats");
+            CHANNEL_MESSAGES, getContext().getString(R.string.nest_channel_messages),
+            NotificationManager.IMPORTANCE_HIGH);
+        messages.setDescription(getContext().getString(R.string.nest_channel_messages_desc));
         messages.enableVibration(true);
         messages.setShowBadge(true);
         manager.createNotificationChannel(messages);
@@ -142,8 +143,9 @@ public class NestNativePlugin extends Plugin {
            immutable once created, so this one is separate from the normal messages channel
            rather than a flag the user could have flipped to "loud". */
         NotificationChannel quiet = new NotificationChannel(
-            CHANNEL_SILENT, "Silent messages", NotificationManager.IMPORTANCE_LOW);
-        quiet.setDescription("Messages sent without sound");
+            CHANNEL_SILENT, getContext().getString(R.string.nest_channel_silent),
+            NotificationManager.IMPORTANCE_LOW);
+        quiet.setDescription(getContext().getString(R.string.nest_channel_silent_desc));
         quiet.setSound(null, null);
         quiet.enableVibration(false);
         quiet.setShowBadge(true);
@@ -246,9 +248,11 @@ public class NestNativePlugin extends Plugin {
         /* Inline reply: a RemoteInput attached to the activity intent. The typed text lands
            in a bundle that MainActivity reads back, not in the intent's data. */
         String replyKey = call.getString("replyKey", "nest.reply");
+        String replyLabel = call.getString("replyLabel", getContext().getString(R.string.nest_reply));
+        String replyHint = call.getString("replyPlaceholder", getContext().getString(R.string.nest_reply_hint));
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && call.getBoolean("inlineReply", true).booleanValue()) {
             android.app.RemoteInput input = new android.app.RemoteInput.Builder(replyKey)
-                .setLabel("Reply")
+                .setLabel(replyHint)
                 .build();
             Intent replyIntent = new Intent(getContext(), MainActivity.class);
             replyIntent.setAction("ru.newvisual.nest.REPLY");
@@ -258,7 +262,7 @@ public class NestNativePlugin extends Plugin {
                 getContext(), ("reply:" + chatId).hashCode(), replyIntent, flags);
             Notification.Action action = new Notification.Action.Builder(
                 android.graphics.drawable.Icon.createWithResource(getContext(), R.mipmap.ic_launcher),
-                "Reply", replyPending).addRemoteInput(input).build();
+                replyLabel, replyPending).addRemoteInput(input).build();
             builder.addAction(action);
         }
 
@@ -295,8 +299,9 @@ public class NestNativePlugin extends Plugin {
         NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
         if (manager == null || manager.getNotificationChannel(CHANNEL_CALLS) != null) return;
         NotificationChannel calls = new NotificationChannel(
-            CHANNEL_CALLS, "Calls", NotificationManager.IMPORTANCE_HIGH);
-        calls.setDescription("Incoming voice and video calls");
+            CHANNEL_CALLS, context.getString(R.string.nest_channel_calls),
+            NotificationManager.IMPORTANCE_HIGH);
+        calls.setDescription(context.getString(R.string.nest_channel_calls_desc));
         calls.enableVibration(true);
         calls.setBypassDnd(true);
         calls.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
@@ -309,7 +314,20 @@ public class NestNativePlugin extends Plugin {
      * page is alive or the phone is asleep.
      */
     static void showCallNotification(Context context, String callId, String title, String body) {
+        showCallNotification(context, callId, title, body,
+            context.getString(R.string.nest_call_answer),
+            context.getString(R.string.nest_call_decline));
+    }
+
+    static void showCallNotification(Context context, String callId, String title, String body,
+                                     String acceptLabel, String declineLabel) {
         ensureCallChannel(context);
+        if (acceptLabel == null || acceptLabel.isEmpty()) {
+            acceptLabel = context.getString(R.string.nest_call_answer);
+        }
+        if (declineLabel == null || declineLabel.isEmpty()) {
+            declineLabel = context.getString(R.string.nest_call_decline);
+        }
 
         int flags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
@@ -339,8 +357,10 @@ public class NestNativePlugin extends Plugin {
             : new Notification.Builder(context);
 
         builder.setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle(title == null ? "Incoming call" : title)
-            .setContentText(body == null ? "Tap to answer" : body)
+            .setContentTitle(title == null || title.isEmpty()
+                ? context.getString(R.string.nest_incoming_call) : title)
+            .setContentText(body == null || body.isEmpty()
+                ? context.getString(R.string.nest_tap_answer) : body)
             .setCategory(Notification.CATEGORY_CALL)
             .setOngoing(true)
             .setAutoCancel(false)
@@ -356,10 +376,10 @@ public class NestNativePlugin extends Plugin {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             builder.addAction(new Notification.Action.Builder(
                 android.graphics.drawable.Icon.createWithResource(context, R.mipmap.ic_launcher),
-                "Answer", answerPending).build());
+                acceptLabel, answerPending).build());
             builder.addAction(new Notification.Action.Builder(
                 android.graphics.drawable.Icon.createWithResource(context, R.mipmap.ic_launcher),
-                "Decline", declinePending).build());
+                declineLabel, declinePending).build());
         }
 
         NotificationManagerCompat manager = NotificationManagerCompat.from(context);
@@ -384,13 +404,15 @@ public class NestNativePlugin extends Plugin {
     @PluginMethod
     public void showIncomingCall(PluginCall call) {
         String callId = call.getString("callId", "");
-        String title = call.getString("title", "Incoming call");
-        String body = call.getString("body", "Tap to answer");
+        String title = call.getString("title", getContext().getString(R.string.nest_incoming_call));
+        String body = call.getString("body", getContext().getString(R.string.nest_tap_answer));
+        String acceptLabel = call.getString("acceptLabel", getContext().getString(R.string.nest_call_answer));
+        String declineLabel = call.getString("declineLabel", getContext().getString(R.string.nest_call_decline));
         if (callId == null || callId.isEmpty()) {
             call.reject("missing callId");
             return;
         }
-        showCallNotification(getContext(), callId, title, body);
+        showCallNotification(getContext(), callId, title, body, acceptLabel, declineLabel);
         call.resolve();
     }
 

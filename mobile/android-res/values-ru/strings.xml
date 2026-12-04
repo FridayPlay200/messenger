@@ -1,0 +1,26 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <!-- Russian fallback for a phone whose system language is Russian. The app passes the
+         labels of the language chosen inside Nest for the notifications it posts, so these
+         strings matter mostly for the channel list and for the background call watcher. -->
+    <string name="nest_channel_messages">Сообщения</string>
+    <string name="nest_channel_messages_desc">Новые сообщения в ваших чатах</string>
+    <string name="nest_channel_silent">Тихие сообщения</string>
+    <string name="nest_channel_silent_desc">Сообщения, отправленные без звука</string>
+    <string name="nest_channel_calls">Звонки</string>
+    <string name="nest_channel_calls_desc">Входящие аудио- и видеозвонки</string>
+    <string name="nest_channel_watch">Готовность к звонкам</string>
+    <string name="nest_channel_watch_desc">Позволяет Nest принимать входящие звонки, когда приложение закрыто</string>
+    <string name="nest_watch_title">Nest</string>
+    <string name="nest_watch_text">Готов к звонкам</string>
+    <string name="nest_call_answer">Ответить</string>
+    <string name="nest_call_decline">Отклонить</string>
+    <string name="nest_incoming_call">Входящий звонок</string>
+    <string name="nest_tap_answer">Нажмите, чтобы ответить</string>
+    <string name="nest_reply">Ответить</string>
+    <string name="nest_reply_hint">Сообщение</string>
+    <string name="nest_call_service_channel">Текущие звонки</string>
+    <string name="nest_call_service_channel_desc">Не даёт звонку оборваться, пока вы пользуетесь другим приложением</string>
+    <string name="nest_call_in_progress">Идёт звонок</string>
+    <string name="nest_call_default">Звонок в Nest</string>
+</resources>

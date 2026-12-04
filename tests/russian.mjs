@@ -69,6 +69,8 @@ ok('self-destruct keeps the chosen interval', (await t('Self-destruct: 1 day')) 
 ok('the app version banner is translated', (await t('New version 4.9.9 — reload')) === 'Новая версия 4.9.9 — перезагрузить');
 ok('a missing preview says to download the file', /Скачайте файл/.test(await t('Could not load text preview. Download the file instead.')));
 ok('sticker categories are translated', (await t('People & hands')) === 'Люди и руки');
+ok('incoming-call notifications are translated', (await t('Incoming call')) === 'Входящий звонок' && (await t('Answer')) === 'Ответить' && (await t('Decline')) === 'Отклонить');
+ok('a notification preview keeps the sender text', (await t('You: Delete')) === 'Вы: Delete');
 
 console.log('\n== settings ==');
 await page.click('#profileBtn');

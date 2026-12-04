@@ -139,8 +139,8 @@ public class CallWatchService extends Service {
 
         Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("Nest")
-            .setContentText("Ready for calls")
+            .setContentTitle(getString(R.string.nest_watch_title))
+            .setContentText(getString(R.string.nest_watch_text))
             .setContentIntent(content)
             .setOngoing(true)
             .setAutoCancel(false)
@@ -163,8 +163,8 @@ public class CallWatchService extends Service {
         NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (manager == null) return;
         NotificationChannel channel = new NotificationChannel(
-            CHANNEL_ID, "Call availability", NotificationManager.IMPORTANCE_MIN);
-        channel.setDescription("Keeps Nest able to ring for incoming calls while it is closed");
+            CHANNEL_ID, getString(R.string.nest_channel_watch), NotificationManager.IMPORTANCE_MIN);
+        channel.setDescription(getString(R.string.nest_channel_watch_desc));
         channel.setShowBadge(false);
         channel.setSound(null, null);
         manager.createNotificationChannel(channel);
@@ -251,9 +251,12 @@ public class CallWatchService extends Service {
                 JSONObject obj = new JSONObject(data);
                 String callId = obj.optString("callId", "");
                 if (callId.isEmpty()) return;
-                String title = obj.optString("title", "Incoming call");
-                String body = obj.optString("body", "Tap to answer");
-                NestNativePlugin.showCallNotification(this, callId, title, body);
+                String title = obj.optString("title", getString(R.string.nest_incoming_call));
+                String body = obj.optString("body", getString(R.string.nest_tap_answer));
+                String acceptLabel = obj.optString("acceptLabel", getString(R.string.nest_call_answer));
+                String declineLabel = obj.optString("declineLabel", getString(R.string.nest_call_decline));
+                NestNativePlugin.showCallNotification(
+                    this, callId, title, body, acceptLabel, declineLabel);
             } else if ("call-ended".equals(event)) {
                 JSONObject obj = new JSONObject(data);
                 NestNativePlugin.cancelCallNotification(this, obj.optString("callId", ""));

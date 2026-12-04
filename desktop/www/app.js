@@ -295,6 +295,12 @@
   function uiLocale() {
     return window.NestI18n ? NestI18n.locale() : undefined;
   }
+  /* Interface text that never reaches the DOM translator: notification titles, native
+     notification buttons and the reply hint. User content must go through untouched, so only
+     the app's own words are passed here. */
+  function tr(text) {
+    return window.NestI18n ? NestI18n.translateText(text) : text;
+  }
   function fmtTime(ts) {
     return new Date(ts).toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' });
   }
@@ -747,6 +753,28 @@
     setTimeout(checkForUpdate, 2000);
   }
 
+  /* The notification preview is built here, outside the DOM, so the Russian dictionary cannot
+     reach it on its own. Only the app's own labels are translated: a text message is the
+     sender's words and must survive exactly as typed. */
+  function notificationSummary(message) {
+    if (!message) return '';
+    if (message.type === 'image') return tr('Photo');
+    if (message.type === 'video') return tr('Video');
+    if (message.type === 'video_note') return tr('Video message');
+    if (message.type === 'sticker') return tr('Sticker');
+    if (message.type === 'voice') return tr('Voice message');
+    if (message.type === 'audio') {
+      return message.media && message.media.name ? message.media.name : tr('Audio');
+    }
+    if (message.type === 'file') {
+      return message.media && message.media.name ? message.media.name : tr('File');
+    }
+    if (message.type === 'poll') {
+      return tr('Poll') + ': ' + plainText(message.poll ? message.poll.question : message.text || '');
+    }
+    return plainText(message.text);
+  }
+
   async function notifyMessage(chat, message) {
     if (!chat || !message || !message.sender || message.sender.id === S.me.id) return;
     /* "Send without sound" means exactly that: the notification still appears in the shade, it
@@ -754,7 +782,7 @@
     const quiet = !!message.silent;
     const title = chat.title || 'Nest';
     const prefix = chat.type !== 'dm' && message.sender ? message.sender.displayName + ': ' : '';
-    const body = (prefix + (summary(message) || 'New message')).slice(0, 180);
+    const body = (prefix + (notificationSummary(message) || tr('New message'))).slice(0, 180);
     /* On Android the plugin posts the notification itself, which is what buys the inline
        reply action and the chat-grouping. The web Notification API inside a WebView does not
        give either, so the native path is tried first and the web path is the fallback. */
@@ -768,6 +796,8 @@
         summary: false,
         silent: quiet,
         inlineReply: true,
+        replyLabel: tr('Reply'),
+        replyPlaceholder: tr('Message'),
         link: 'nest://chat/' + chat.id + '/' + message.id,
       }, null);
       if (posted !== null) return;
@@ -795,7 +825,7 @@
       silent: quiet,
       /* Inline reply: the notification action is what lets an Android user answer without
          opening the chat. The service worker handles the text it sends back. */
-      actions: [{ action: 'reply', title: 'Reply', type: 'text', placeholder: 'Message' }],
+      actions: [{ action: 'reply', title: tr('Reply'), type: 'text', placeholder: tr('Message') }],
       /* A silent message must not re-alert an existing one, which is what renotify does. */
       renotify: !quiet,
     };
@@ -822,9 +852,11 @@
       const caller = call.caller ? call.caller.displayName : 'Nest';
       nativeCall('showIncomingCall', {
         callId: call.id,
-        title: call.kind === 'video' ? 'Incoming video call' : 'Incoming call',
+        title: call.kind === 'video' ? tr('Incoming video call') : tr('Incoming call'),
         body: caller,
         video: call.kind === 'video',
+        acceptLabel: tr('Answer'),
+        declineLabel: tr('Decline'),
       }, null).then((posted) => {
         if (posted !== null) {
           try { if (navigator.vibrate) navigator.vibrate([400, 200, 400, 200, 400]); } catch (e) { /* ignore */ }
@@ -836,7 +868,7 @@
     /* When the tab is visible the full-screen call UI is already the alert. A system
        notification on top of it would ring twice. */
     if (!document.hidden) return;
-    const title = call.kind === 'video' ? 'Incoming video call' : 'Incoming call';
+    const title = call.kind === 'video' ? tr('Incoming video call') : tr('Incoming call');
     const options = {
       body: call.caller ? call.caller.displayName : 'Nest',
       tag: 'nest-call-' + call.id,
@@ -850,8 +882,8 @@
       /* Answer opens the app with the call screen ready; a web page cannot grant the
          microphone from a notification action, so the actual join happens after the tap. */
       actions: [
-        { action: 'accept', title: 'Answer' },
-        { action: 'decline', title: 'Decline' },
+        { action: 'accept', title: tr('Answer') },
+        { action: 'decline', title: tr('Decline') },
       ],
     };
     try {

@@ -41,7 +41,7 @@ public class CallForegroundService extends Service {
     public static void start(Context context, String title, boolean video) {
         Intent intent = new Intent(context, CallForegroundService.class);
         intent.setAction(ACTION_START);
-        intent.putExtra(EXTRA_TITLE, title == null ? "Nest call" : title);
+        intent.putExtra(EXTRA_TITLE, title == null ? context.getString(R.string.nest_call_default) : title);
         intent.putExtra(EXTRA_VIDEO, video);
         try {
             ContextCompat.startForegroundService(context, intent);
@@ -94,7 +94,7 @@ public class CallForegroundService extends Service {
         Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(intent.getStringExtra(EXTRA_TITLE))
-            .setContentText("Call in progress")
+            .setContentText(getString(R.string.nest_call_in_progress))
             .setContentIntent(content)
             .setOngoing(true)
             .setAutoCancel(false)
@@ -126,8 +126,8 @@ public class CallForegroundService extends Service {
         NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (manager == null) return;
         NotificationChannel channel = new NotificationChannel(
-            CHANNEL_ID, "Ongoing calls", NotificationManager.IMPORTANCE_LOW);
-        channel.setDescription("Keeps a call connected while you use another app");
+            CHANNEL_ID, getString(R.string.nest_call_service_channel), NotificationManager.IMPORTANCE_LOW);
+        channel.setDescription(getString(R.string.nest_call_service_channel_desc));
         channel.setShowBadge(false);
         channel.setSound(null, null);
         manager.createNotificationChannel(channel);

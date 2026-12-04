@@ -22,6 +22,7 @@
     'Add Nest to Home Screen': 'Добавить Nest на главный экран',
     'Add sticker': 'Добавить стикер',
     'All': 'Все',
+    'Answer': 'Ответить',
     'Attach': 'Прикрепить',
     'Audio call': 'Аудиозвонок',
     'Back': 'Назад',

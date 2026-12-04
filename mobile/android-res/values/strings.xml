@@ -4,4 +4,29 @@
     <string name="title_activity_main">Nest</string>
     <string name="package_name">ru.newvisual.nest</string>
     <string name="custom_url_scheme">ru.newvisual.nest</string>
+
+    <!-- Notification channels and actions. The app chooses its language independently of
+         Android, so the JavaScript side passes localised titles and button labels for every
+         notification it posts; these resources are the system-locale fallback and the text
+         used by the background call watcher, which runs without the page. -->
+    <string name="nest_channel_messages">Messages</string>
+    <string name="nest_channel_messages_desc">New messages in your chats</string>
+    <string name="nest_channel_silent">Silent messages</string>
+    <string name="nest_channel_silent_desc">Messages sent without sound</string>
+    <string name="nest_channel_calls">Calls</string>
+    <string name="nest_channel_calls_desc">Incoming voice and video calls</string>
+    <string name="nest_channel_watch">Call availability</string>
+    <string name="nest_channel_watch_desc">Keeps Nest able to ring for incoming calls while it is closed</string>
+    <string name="nest_watch_title">Nest</string>
+    <string name="nest_watch_text">Ready for calls</string>
+    <string name="nest_call_answer">Answer</string>
+    <string name="nest_call_decline">Decline</string>
+    <string name="nest_incoming_call">Incoming call</string>
+    <string name="nest_tap_answer">Tap to answer</string>
+    <string name="nest_reply">Reply</string>
+    <string name="nest_reply_hint">Message</string>
+    <string name="nest_call_service_channel">Ongoing calls</string>
+    <string name="nest_call_service_channel_desc">Keeps a call connected while you use another app</string>
+    <string name="nest_call_in_progress">Call in progress</string>
+    <string name="nest_call_default">Nest call</string>
 </resources>
