@@ -1,5 +1,5 @@
 Nest-4.4.0-android.apk=5632463
 Nest-4.4.0-linux-x64.tar.gz=102491922
-Nest-4.4.0-linux-x86_64.AppImage=108486725
+Nest-4.4.0-linux-x86_64.AppImage=108486782
 Nest-4.4.0-win-x64-portable.exe=78813074
 Nest-4.4.0-win-x64-setup.exe=79088808
