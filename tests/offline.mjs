@@ -24,6 +24,16 @@ await p.waitForSelector('#app:not([hidden])', { timeout: 20000 });
 await p.waitForTimeout(2500);
 
 console.log('\n== offline reload ==');
+const cached = await p.evaluate(async () => {
+  const paths = [];
+  for (const name of await caches.keys()) {
+    const cache = await caches.open(name);
+    for (const req of await cache.keys()) paths.push(new URL(req.url).pathname);
+  }
+  return paths;
+});
+const needs = ['/app.js', '/i18n.js', '/local-db.js', '/qrcode.js', '/native-boot.js'];
+ok('every script the shell loads is cached', needs.every((x) => cached.includes(x)), JSON.stringify(cached.sort()));
 await ctx.setOffline(true);
 await p.reload({ waitUntil: 'domcontentloaded' });
 await p.waitForTimeout(2500);

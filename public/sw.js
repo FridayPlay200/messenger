@@ -1,9 +1,14 @@
 /* Nest service worker: Web Push delivery, notification clicks, offline shell. */
 const VERSION = 'nest-v6.5';
-/* Only the offline fallback shell is precached. app.js and index.html are fetched
-   network-first: a cache-first app.js is how a deploy keeps running old code on a phone
-   for days, which is exactly the bug this version fixes. */
-const SHELL = ['/', '/icon.svg', '/manifest.webmanifest', '/emoji-index.json'];
+/* Everything the page needs before it can paint is precached, including the local scripts:
+   without them a cold offline start would load the shell but lose the Russian dictionary,
+   the offline database helper and the QR renderer. They are still fetched network-first —
+   a cache-first app.js is how a deploy keeps running old code on a phone for days, which is
+   exactly the bug this version fixes — but the cached copy is what makes offline work. */
+const SHELL = [
+  '/', '/icon.svg', '/manifest.webmanifest', '/emoji-index.json', '/apple-touch-icon.png',
+  '/app.js', '/i18n.js', '/local-db.js', '/qrcode.js', '/native-boot.js'
+];
 
 /* The tunnel in front of the server sometimes answers a browser with its own HTML page — an
    "are you sure you want to visit" interstitial, a rate-limit page, a maintenance notice —
@@ -119,7 +124,7 @@ self.addEventListener('fetch', (event) => {
 
   /* Same rule for the code bundle: a short network head start, then whatever is cached, so a
      flaky radio cannot leave the page waiting on a request that may never finish. */
-  if (SHELL.includes(url.pathname) || url.pathname === '/app.js' || url.pathname === '/styles.css') {
+  if (SHELL.includes(url.pathname)) {
     event.respondWith(networkOrCache(req, NET_GRACE));
     return;
   }
