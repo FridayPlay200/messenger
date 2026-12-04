@@ -15,11 +15,20 @@ name: Linux AppImage
 # 2026-12-03b: rebuild after the story viewer, media-permission and directory fixes.
 # 2026-12-03c: rebuild after the highlight, pin, chat-preview and privacy fixes.
 # 2026-12-04: iPhone/PWA, Russian UI and the external release base; publish to nest-4.4.0.
+# 2026-12-04b: video messages, Android call watcher and the Telegram palette.
+#
+# Rebuild whenever the bundled UI changes, not only when this file changes: otherwise a push
+# that updates public/ leaves the release AppImage on an older shell hash and /api/update
+# quietly stops offering it.
 
 on:
   push:
+    branches:
+      - main
     paths:
       - .github/workflows/linux-appimage.yml
+      - public/**
+      - desktop/**
   workflow_dispatch:
 
 permissions:

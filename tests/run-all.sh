@@ -16,13 +16,16 @@ if [ ! -d node_modules/playwright ] && [ ! -d node_modules ]; then
   echo "tests/node_modules is missing. Run: cd tests && npm i playwright && npx playwright install firefox"
   exit 2
 fi
-SUITES="${*:-apitest pollanon ui saved mobile audio call captest offline retry pollui avatars groupcall clearall update polish layout messaging profiles upload shells premium russian}"
+SUITES="${*:-apitest pollanon ui saved mobile audio call captest offline retry pollui avatars groupcall clearall update polish layout messaging profiles upload shells premium russian video-note call-watch}"
 fails=0
+server_pid=""
 
 stop_server() {
-  local pid
-  pid="$(ss -ltnp 2>/dev/null | grep ":$PORT " | sed -E 's/.*pid=([0-9]+).*/\1/')"
-  [ -n "$pid" ] && kill "$pid" 2>/dev/null
+  if [ -n "$server_pid" ]; then
+    kill "$server_pid" 2>/dev/null
+    wait "$server_pid" 2>/dev/null
+    server_pid=""
+  fi
   sleep 0.6
 }
 
@@ -32,7 +35,11 @@ for suite in $SUITES; do
   dir="/tmp/nest-suite-$suite"
   rm -rf "$dir"
   echo "\n######## $suite ########"
-  (cd .. && DATA_DIR="$dir" PORT="$PORT" setsid node server.js > "$dir.log" 2>&1 < /dev/null &)
+  # No setsid/ss: this runner is used from Git Bash on Windows too, where neither exists.
+  # The subshell changes directory only; `exec` makes server_pid the node process itself so
+  # stop_server can end it reliably.
+  ( cd .. && DATA_DIR="$dir" PORT="$PORT" exec node server.js > "$dir.log" 2>&1 < /dev/null ) &
+  server_pid=$!
   for _ in $(seq 1 60); do
     curl -sf "$R/api/version" > /dev/null 2>&1 && break
     sleep 0.25

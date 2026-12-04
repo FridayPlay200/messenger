@@ -139,6 +139,7 @@ self.addEventListener('push', (event) => {
     payload = { title: 'Nest', body: event.data ? event.data.text() : 'New message' };
   }
   const title = payload.title || 'Nest';
+  const isCall = !!payload.callId;
   const data = {
     chatId: payload.chatId || null,
     messageId: payload.messageId || null,
@@ -155,12 +156,18 @@ self.addEventListener('push', (event) => {
     icon: payload.icon || '/icon-192.png',
     badge: payload.badge || '/icon-192.png',
     data,
-    requireInteraction: !!payload.callId,
-    vibrate: payload.callId ? [400, 200, 400, 200, 400] : [80, 40, 80],
-    /* A push for a chat message offers inline reply; a call offer does not. */
-    actions: data.chatId && !data.callId
-      ? [{ action: 'reply', title: 'Reply', type: 'text', placeholder: 'Message' }]
-      : [],
+    /* A call has to stay on screen until the person acts on it, the way a phone call does. */
+    requireInteraction: isCall || payload.requireInteraction === true,
+    vibrate: isCall ? [400, 200, 400, 200, 400] : [80, 40, 80],
+    timestamp: payload.timestamp || Date.now(),
+    silent: payload.silent === true,
+    /* A push for a chat message offers inline reply; a call offers Answer and Decline. */
+    actions: isCall
+      ? [
+        { action: 'accept', title: payload.acceptLabel || 'Answer' },
+        { action: 'decline', title: payload.declineLabel || 'Decline' },
+      ]
+      : (data.chatId ? [{ action: 'reply', title: payload.replyLabel || 'Reply', type: 'text', placeholder: payload.replyPlaceholder || 'Message' }] : []),
   };
   event.waitUntil(self.registration.showNotification(title, options));
 });
@@ -212,14 +219,24 @@ self.addEventListener('notificationclick', (event) => {
     return;
   }
   const chatId = data.chatId;
-  const target = data.url || (chatId
-    ? '/?chat=' + encodeURIComponent(chatId) + (data.callId ? '&call=' + encodeURIComponent(data.callId) : '')
-    : (data.callId ? '/?call=' + encodeURIComponent(data.callId) : '/'));
+  const action = event.action === 'accept' || event.action === 'decline' ? event.action : '';
+  const callAction = action ? '&action=' + encodeURIComponent(action) : '';
+  const target = data.url
+    ? data.url + (data.callId && action ? '&action=' + encodeURIComponent(action) : '')
+    : (chatId
+      ? '/?chat=' + encodeURIComponent(chatId) + (data.callId ? '&call=' + encodeURIComponent(data.callId) + callAction : '')
+      : (data.callId ? '/?call=' + encodeURIComponent(data.callId) + callAction : '/'));
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
       for (const client of clients) {
         if ('focus' in client) {
-          client.postMessage({ type: 'open-chat', chatId, callId: data.callId, messageId: data.messageId });
+          client.postMessage({
+            type: 'open-chat',
+            chatId,
+            callId: data.callId,
+            messageId: data.messageId,
+            action,
+          });
           return client.focus();
         }
       }

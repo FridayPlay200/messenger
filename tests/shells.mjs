@@ -99,7 +99,7 @@ if (!jar) {
     } catch (err) {
       error = String(err.stderr || err.message).trim().split('\n').slice(0, 8).join('\n');
     }
-    ok('MainActivity, NestNativePlugin and SharedFiles compile', !error, error || ('android.jar=' + jar));
+    ok('every native Android source compiles', !error, error || ('android.jar=' + jar));
     /* PiP is a manifest declaration as well as code: the activity must opt in or Android
        refuses the window even though the Java calls succeed. */
     const manifest = readFileSync(join(root, 'mobile/AndroidManifest.template.xml'), 'utf8');
@@ -114,6 +114,11 @@ if (!jar) {
     const paths = readFileSync(join(root, 'mobile/native/android/res/xml/file_paths.xml'), 'utf8');
     ok('FileProvider can read the updater download directory',
       /external-files-path[^>]*path="Download\/"/.test(paths));
+    /* A closed app can only ring when the foreground watcher is both allowed and declared. */
+    ok('the background call watcher is declared',
+      /android\.permission\.FOREGROUND_SERVICE_REMOTE_MESSAGING/.test(manifest) &&
+      /android:name="\.CallWatchService"/.test(manifest) &&
+      /android:foregroundServiceType="remoteMessaging"/.test(manifest));
   } finally {
     rmSync(out, { recursive: true, force: true });
   }

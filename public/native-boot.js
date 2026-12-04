@@ -63,14 +63,28 @@
     } catch (e) { return fallback || ''; }
   }
 
+  /* The server a fresh APK talks to before the owner has opened Server Connection. Without
+     this a bundled UI has no API host at all: every relative `/api/...` request would hit
+     `https://localhost`, which serves the page, not the server. The address is also the one
+     the Server Connection screen shows, so a fresh install and a configured one agree. */
+  var DEFAULT_SERVER = 'https://merry-squid-2022.a.tuna.free';
+  /* The old setup placeholder was never a live host. A phone that saved it (or a user who
+     tapped the placeholder text) would otherwise keep trying a dead TLS name forever. */
+  var STALE_SERVERS = { 'https://calm-otter-4821.a.tuna.am': DEFAULT_SERVER };
+
   var native = isNative();
-  var remote = normalise(
+  var configured = normalise(
     (w.nestDesktop && w.nestDesktop.serverUrl) ||
     saved('nest_remote') ||
     saved('nest_server') ||
     w.NEST_SERVER ||
     ''
   );
+  if (native && STALE_SERVERS[configured]) configured = STALE_SERVERS[configured];
+  var remote = configured || (native ? DEFAULT_SERVER : '');
+  if (native && remote === DEFAULT_SERVER && configured !== w.NEST_SERVER) {
+    try { localStorage.setItem('nest_server', DEFAULT_SERVER); } catch (e) { /* private mode */ }
+  }
   var lan = normalise(saved('nest_lan', ''));
 
   /* These prefixes belong to the server, never to the local bundle. `manifest.webmanifest`

@@ -9,4 +9,6 @@ public class PluginCall {
   public Boolean getBoolean(String n, Boolean d){return d;}
   public void resolve(){}
   public void resolve(JSObject o){}
+  public void reject(String message){}
+  public void reject(String message, JSObject o){}
 }

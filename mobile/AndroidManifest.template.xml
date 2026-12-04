@@ -22,6 +22,7 @@
     FOREGROUND_SERVICE_MICROPHONE     declare *what* the foreground service does (14+)
     FOREGROUND_SERVICE_MEDIA_PLAYBACK declare the playback kind (14+)
     FOREGROUND_SERVICE_CAMERA         video calls in the background (14+)
+    FOREGROUND_SERVICE_REMOTE_MESSAGING  hold the call-watch stream while Nest is closed
     USE_FULL_SCREEN_INTENT            incoming call rings over the lock screen
     POST_NOTIFICATIONS                Android 13+ silently drops notifications without it
     VIBRATE                           incoming call vibration
@@ -57,6 +58,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING" />
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.VIBRATE" />
@@ -182,6 +184,16 @@
             android:name=".CallForegroundService"
             android:exported="false"
             android:foregroundServiceType="microphone|camera" />
+
+        <!-- Watches for calls while the app is closed. remoteMessaging is the platform type
+             intended for delivering messages between devices; it is the closest honest fit for
+             a self-hosted messenger without FCM and does not impose the six-hour dataSync
+             limit that would silently stop calls every evening. -->
+        <service
+            android:name=".CallWatchService"
+            android:exported="false"
+            android:foregroundServiceType="remoteMessaging"
+            android:stopWithTask="false" />
 
         <provider
             android:name="androidx.core.content.FileProvider"

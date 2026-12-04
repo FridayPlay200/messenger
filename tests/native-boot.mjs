@@ -22,11 +22,9 @@ const ok = (n, c, e) => {
 
 function FakeWebSocket() {}
 
-function makeContext({ desktop }) {
-  const values = new Map([
-    ['nest_token', 'tok123'],
-    ['nest_server', 'https://server.test'],
-  ]);
+function makeContext({ desktop, storedServer = 'https://server.test' }) {
+  const values = new Map([['nest_token', 'tok123']]);
+  if (storedServer) values.set('nest_server', storedServer);
   const storage = {
     getItem: (key) => (values.has(String(key)) ? values.get(String(key)) : null),
     setItem: (key, value) => values.set(String(key), String(value)),
@@ -49,6 +47,7 @@ function makeContext({ desktop }) {
   sandbox.XMLHttpRequest.prototype.open = function open() {};
   sandbox.window = sandbox;
   sandbox.calls = calls;
+  sandbox.storage = storage;
   if (desktop) {
     sandbox.nestDesktop = {
       isDesktop: true,
@@ -100,6 +99,27 @@ ok('Android GIFs point at the server', android.nestUrl('/api/gifs/hello') === 'h
 const rewritten = await android.fetch('/api/chats');
 ok('the fetch wrapper rewrites a server path', rewritten.ok === true && android.calls.includes('https://server.test/api/chats'),
   android.calls.join(', '));
+
+/* A fresh install has no saved server. Falling back to the bundled page origin made every
+   /api request hit https://localhost and the app looked broken before the first login. */
+const fresh = makeContext({ desktop: false, storedServer: '' });
+vm.runInContext(source, fresh, { filename: 'native-boot.js' });
+ok('a fresh install gets the built-in server', fresh.NEST_SERVER === 'https://merry-squid-2022.a.tuna.free',
+  fresh.NEST_SERVER);
+ok('a fresh install rewrites API calls to it',
+  fresh.nestUrl('/api/register') === 'https://merry-squid-2022.a.tuna.free/api/register',
+  fresh.nestUrl('/api/register'));
+ok('the built-in server is persisted for the next launch',
+  fresh.storage.getItem('nest_server') === 'https://merry-squid-2022.a.tuna.free',
+  fresh.storage.getItem('nest_server'));
+
+const stale = makeContext({ desktop: false, storedServer: 'https://calm-otter-4821.a.tuna.am' });
+vm.runInContext(source, stale, { filename: 'native-boot.js' });
+ok('a dead setup placeholder is replaced', stale.NEST_SERVER === 'https://merry-squid-2022.a.tuna.free',
+  stale.NEST_SERVER);
+ok('the replacement is saved over the placeholder',
+  stale.storage.getItem('nest_server') === 'https://merry-squid-2022.a.tuna.free',
+  stale.storage.getItem('nest_server'));
 
 console.log('\n' + pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);

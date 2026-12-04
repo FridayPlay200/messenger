@@ -80,7 +80,7 @@ public class NestNativePlugin extends Plugin {
 
     private static final String CHANNEL_MESSAGES = "nest-messages";
     private static final String CHANNEL_SILENT = "nest-messages-silent";
-    private static final String CHANNEL_CALLS = "nest-calls";
+    static final String CHANNEL_CALLS = "nest-calls";
     private static final String GROUP_MESSAGES = "ru.newvisual.nest.MESSAGES";
 
     /** The launch intent's data, kept until the web layer asks for it once. */
@@ -151,13 +151,7 @@ public class NestNativePlugin extends Plugin {
 
         /* Calls get their own channel at maximum importance so the ring is not silenced by
            a user who turned message sounds down. */
-        NotificationChannel calls = new NotificationChannel(
-            CHANNEL_CALLS, "Calls", NotificationManager.IMPORTANCE_HIGH);
-        calls.setDescription("Incoming voice and video calls");
-        calls.enableVibration(true);
-        calls.setBypassDnd(true);
-        calls.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
-        manager.createNotificationChannel(calls);
+        ensureCallChannel(getContext());
     }
 
     /* ------------------------------------------------------------------ */
@@ -296,39 +290,57 @@ public class NestNativePlugin extends Plugin {
         call.resolve();
     }
 
+    static void ensureCallChannel(Context context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+        NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (manager == null || manager.getNotificationChannel(CHANNEL_CALLS) != null) return;
+        NotificationChannel calls = new NotificationChannel(
+            CHANNEL_CALLS, "Calls", NotificationManager.IMPORTANCE_HIGH);
+        calls.setDescription("Incoming voice and video calls");
+        calls.enableVibration(true);
+        calls.setBypassDnd(true);
+        calls.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+        manager.createNotificationChannel(calls);
+    }
+
     /**
-     * Incoming call: a notification with a full-screen intent, so the phone rings and lights
-     * up even when locked. Answer/decline are two activities intents that carry the call id.
+     * Builds and posts the one notification that represents a ringing call. The in-app plugin
+     * and the background watcher service both call this, so a call looks identical whether the
+     * page is alive or the phone is asleep.
      */
-    @PluginMethod
-    public void showIncomingCall(PluginCall call) {
-        String callId = call.getString("callId", "");
-        String title = call.getString("title", "Incoming call");
-        String body = call.getString("body", "Tap to answer");
+    static void showCallNotification(Context context, String callId, String title, String body) {
+        ensureCallChannel(context);
 
         int flags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
 
-        Intent open = new Intent(getContext(), MainActivity.class);
+        Intent open = new Intent(context, MainActivity.class);
         open.setAction(Intent.ACTION_VIEW);
         open.setData(Uri.parse("nest://call/" + callId));
         open.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        PendingIntent full = PendingIntent.getActivity(getContext(), ("call:" + callId).hashCode(), open, flags);
+        PendingIntent full = PendingIntent.getActivity(context, ("call:" + callId).hashCode(), open, flags);
 
-        Intent decline = new Intent(getContext(), MainActivity.class);
+        Intent answer = new Intent(context, MainActivity.class);
+        answer.setAction(Intent.ACTION_VIEW);
+        answer.setData(Uri.parse("nest://call/" + callId + "?action=accept"));
+        answer.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        PendingIntent answerPending = PendingIntent.getActivity(
+            context, ("answer:" + callId).hashCode(), answer, flags);
+
+        Intent decline = new Intent(context, MainActivity.class);
         decline.setAction("ru.newvisual.nest.DECLINE");
         decline.setData(Uri.parse("nest://call/" + callId));
         decline.putExtra("decline", true);
         PendingIntent declinePending = PendingIntent.getActivity(
-            getContext(), ("decline:" + callId).hashCode(), decline, flags);
+            context, ("decline:" + callId).hashCode(), decline, flags);
 
         Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-            ? new Notification.Builder(getContext(), CHANNEL_CALLS)
-            : new Notification.Builder(getContext());
+            ? new Notification.Builder(context, CHANNEL_CALLS)
+            : new Notification.Builder(context);
 
         builder.setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle(title)
-            .setContentText(body)
+            .setContentTitle(title == null ? "Incoming call" : title)
+            .setContentText(body == null ? "Tap to answer" : body)
             .setCategory(Notification.CATEGORY_CALL)
             .setOngoing(true)
             .setAutoCancel(false)
@@ -343,16 +355,61 @@ public class NestNativePlugin extends Plugin {
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             builder.addAction(new Notification.Action.Builder(
-                android.graphics.drawable.Icon.createWithResource(getContext(), R.mipmap.ic_launcher),
+                android.graphics.drawable.Icon.createWithResource(context, R.mipmap.ic_launcher),
+                "Answer", answerPending).build());
+            builder.addAction(new Notification.Action.Builder(
+                android.graphics.drawable.Icon.createWithResource(context, R.mipmap.ic_launcher),
                 "Decline", declinePending).build());
         }
 
-        NotificationManagerCompat manager = NotificationManagerCompat.from(getContext());
+        NotificationManagerCompat manager = NotificationManagerCompat.from(context);
         try {
             manager.notify(("call:" + callId).hashCode(), builder.build());
         } catch (SecurityException err) {
-            /* The in-app ring still runs; only the system notification is unavailable. */
+            /* POST_NOTIFICATIONS was denied. The in-app ring still runs; only the system
+               notification is unavailable. */
         }
+    }
+
+    static void cancelCallNotification(Context context, String callId) {
+        try {
+            NotificationManagerCompat.from(context).cancel(("call:" + callId).hashCode());
+        } catch (Exception ignored) { /* already gone */ }
+    }
+
+    /**
+     * Incoming call: a notification with a full-screen intent, so the phone rings and lights
+     * up even when locked. Answer/decline are two activities intents that carry the call id.
+     */
+    @PluginMethod
+    public void showIncomingCall(PluginCall call) {
+        String callId = call.getString("callId", "");
+        String title = call.getString("title", "Incoming call");
+        String body = call.getString("body", "Tap to answer");
+        if (callId == null || callId.isEmpty()) {
+            call.reject("missing callId");
+            return;
+        }
+        showCallNotification(getContext(), callId, title, body);
+        call.resolve();
+    }
+
+    /** Starts the long-lived background watcher that rings when the app is not running. */
+    @PluginMethod
+    public void startCallWatch(PluginCall call) {
+        String server = call.getString("server", "");
+        String token = call.getString("token", "");
+        if (server == null || server.isEmpty() || token == null || token.isEmpty()) {
+            call.resolve();
+            return;
+        }
+        CallWatchService.start(getContext(), server, token);
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void stopCallWatch(PluginCall call) {
+        CallWatchService.stop(getContext());
         call.resolve();
     }
 

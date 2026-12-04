@@ -46,6 +46,11 @@
     remoteStream: null,
     callTimer: null,
     ringTimer: null,
+    /* A push notification can open the app before the socket has replayed the ringing call.
+       Remember which action the user tapped so the call screen can answer or decline it. */
+    pendingCallId: null,
+    pendingCallAction: '',
+    callWaitTimer: null,
     audioCtx: null,
     recWaveform: [],
     search: '',
@@ -828,13 +833,40 @@
       return;
     }
     if (!notifySupported() || Notification.permission !== 'granted') return;
+    /* When the tab is visible the full-screen call UI is already the alert. A system
+       notification on top of it would ring twice. */
+    if (!document.hidden) return;
+    const title = call.kind === 'video' ? 'Incoming video call' : 'Incoming call';
+    const options = {
+      body: call.caller ? call.caller.displayName : 'Nest',
+      tag: 'nest-call-' + call.id,
+      icon: '/icon-192.png',
+      badge: '/icon-192.png',
+      data: { callId: call.id, kind: call.kind || 'audio', chatId: call.chatId || null },
+      requireInteraction: true,
+      renotify: true,
+      vibrate: [400, 200, 400, 200, 400],
+      timestamp: Date.now(),
+      /* Answer opens the app with the call screen ready; a web page cannot grant the
+         microphone from a notification action, so the actual join happens after the tap. */
+      actions: [
+        { action: 'accept', title: 'Answer' },
+        { action: 'decline', title: 'Decline' },
+      ],
+    };
     try {
-      S.callNote = new Notification(call.kind === 'video' ? 'Incoming video call' : 'Incoming call', {
-        body: call.caller ? call.caller.displayName : 'Nest',
-        tag: 'nest-call-' + call.id,
-        icon: '/icon.svg',
-        silent: true,
-      });
+      if (S.swReg && S.swReg.showNotification) {
+        S.swReg.showNotification(title, options).catch(() => {});
+        S.callNote = null;
+      } else {
+        const n = new Notification(title, options);
+        n.onclick = () => {
+          window.focus();
+          if (S.call) showCall();
+          n.close();
+        };
+        S.callNote = n;
+      }
     } catch (e) { /* ignore */ }
   }
 
@@ -842,6 +874,13 @@
     /* Android: the ringing notification is cancelled with the call's own tag. */
     if (S.call && nativePlugin()) {
       nativeCall('cancelNotification', { chatId: 'call:' + S.call.call.id }, null);
+    }
+    /* Web: the service worker owns the notification, so close it by tag. */
+    if (S.call && S.swReg && S.swReg.getNotifications) {
+      const tag = 'nest-call-' + S.call.call.id;
+      S.swReg.getNotifications({ tag }).then((list) => {
+        list.forEach((n) => { try { n.close(); } catch (e) { /* ignore */ } });
+      }).catch(() => {});
     }
     if (S.callNote) {
       try { S.callNote.close(); } catch (e) { /* ignore */ }
@@ -1094,7 +1133,17 @@
     loadStories();
     /* Native shell: probe once, then bind the hardware back button. Both are no-ops in a
        browser, so the same file serves the web app and the APK. */
-    if (nativePlugin()) { bindNativeBack(); bindNativePip(); }
+    if (nativePlugin()) {
+      bindNativeBack();
+      bindNativePip();
+      /* Calls are the one feature that cannot wait for the user to visit a settings screen.
+         Asking here is a no-op when the permission is already granted, and it is what makes
+         the full-screen call notification possible on Android 13+. */
+      if (nativeIsAndroid()) {
+        nativeAskNotifications().catch(() => {});
+        startNativeCallWatch();
+      }
+    }
     maybeLockApp();
     /* Service worker + push + stickers are all non-critical. Deferring them keeps the
        first desktop paint independent of SW installs, VAPID keys and media permissions. */
@@ -1353,6 +1402,7 @@
     S.loggingOut = true;
     try {
       try { await api('/api/logout', { method: 'POST' }); } catch (e) { /* ignore */ }
+      stopNativeCallWatch();
       if (S.socket) { S.socket.disconnect(); S.socket = null; }
       cleanupCall(false);
       closeModal();
@@ -1432,20 +1482,44 @@
        templates), the https form a browser link might use, and a bare query string produced
        by the service worker. */
     raw = raw.replace(/^(?:nest|familytg):\/\//i, '').replace(/^https?:\/\/[^/]+\//i, '');
-    if (raw.startsWith('?')) {
-      const q = new URLSearchParams(raw);
+    /* Path links can carry the same parameters as the query form: a notification's Answer
+       action opens `nest://call/<id>?action=accept`, and that action has to survive the
+       round trip instead of being lost when the path regex sees the `?`. */
+    let query = '';
+    const qIndex = raw.indexOf('?');
+    if (qIndex >= 0) {
+      query = raw.slice(qIndex + 1);
+      raw = raw.slice(0, qIndex);
+    }
+    const queryOnly = !raw || raw.startsWith('&');
+    if (queryOnly) {
+      const q = new URLSearchParams(query || raw.replace(/^&/, ''));
+      /* A call link also carries the chat, and it must win: the old order returned the chat
+         first, so tapping Answer on a push opened the conversation and never the call. */
+      if (q.get('call')) return {
+        kind: 'call',
+        callId: String(q.get('call')),
+        chatId: q.get('chat') ? Number(q.get('chat')) : null,
+        action: q.get('action') === 'accept' || q.get('action') === 'decline' ? q.get('action') : '',
+      };
       if (q.get('chat')) return { kind: 'chat', chatId: Number(q.get('chat')), messageId: q.get('message') ? Number(q.get('message')) : null };
-      if (q.get('call')) return { kind: 'call', callId: String(q.get('call')) };
       if (q.get('story')) return { kind: 'story', userId: Number(q.get('story')) };
       if (q.get('t')) return { kind: 'user', username: String(q.get('t')).replace(/^@/, '') };
       if (q.get('join')) return { kind: 'join', code: String(q.get('join')) };
       if (q.get('folder')) return { kind: 'folder', code: String(q.get('folder')) };
       return null;
     }
+    const q = new URLSearchParams(query);
+    const action = q.get('action') === 'accept' || q.get('action') === 'decline' ? q.get('action') : '';
     const chat = /^chat\/(\d+)(?:\/(\d+))?$/i.exec(raw);
     if (chat) return { kind: 'chat', chatId: Number(chat[1]), messageId: chat[2] ? Number(chat[2]) : null };
     const call = /^call\/([a-z0-9-]{6,40})$/i.exec(raw);
-    if (call) return { kind: 'call', callId: call[1] };
+    if (call) return {
+      kind: 'call',
+      callId: call[1],
+      chatId: q.get('chat') ? Number(q.get('chat')) : null,
+      action,
+    };
     const story = /^story(?:\/(\d+))?$/i.exec(raw);
     if (story) return { kind: 'story', userId: story[1] ? Number(story[1]) : null };
     const user = /^t\/([a-z0-9_]{3,24})$/i.exec(raw);
@@ -1533,6 +1607,31 @@
     return !!(res && res.granted);
   }
 
+  /* Android has no FCM project in this build, so a closed app cannot receive a call through a
+     WebView. The native shell keeps a tiny foreground service connected to the server's call
+     stream instead; this hands it the current server and session. Restarting it is cheap and
+     idempotent, so every entry into the app reconciles the address. */
+  function nativeCallWatchServer() {
+    try {
+      const configured = window.NEST_SERVER || localStorage.getItem('nest_server') || '';
+      return String(configured || '').replace(/\/+$/, '');
+    } catch (err) {
+      return '';
+    }
+  }
+
+  function startNativeCallWatch() {
+    if (!nativeIsAndroid() || !nativePlugin() || !S.token) return;
+    const server = nativeCallWatchServer();
+    if (!server || /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::|\/|$)/i.test(server)) return;
+    nativeCall('startCallWatch', { server, token: S.token }, null);
+  }
+
+  function stopNativeCallWatch() {
+    if (!nativeIsAndroid() || !nativePlugin()) return;
+    nativeCall('stopCallWatch', {}, null);
+  }
+
   /* The audio route the phone is actually using, for the in-call sheet. The browser path
      enumerates devices; on Android only the system knows about earpiece and SCO. */
   async function nativeAudioRoute(route) {
@@ -1618,8 +1717,24 @@
     }
     if (link.kind === 'call') {
       /* The server replays a ringing call as soon as this socket is connected, so there is
-         nothing to dial here; if it has ended, say so instead of leaving a spinner. */
-      setTimeout(() => { if (!S.call) toast('That call has already ended'); }, 2500);
+         nothing to dial here. A push notification that was tapped with Answer or Decline
+         leaves an action to apply the moment that replay arrives. */
+      S.pendingCallId = link.callId || null;
+      S.pendingCallAction = link.action || '';
+      /* The socket may have replayed the call while the page was still booting, before this
+         deep link was handled. In that case apply the action to the call already on screen. */
+      if (S.call && String(S.call.call.id) === String(link.callId)) {
+        showCall();
+        applyPendingCallAction(S.call.call);
+      }
+      /* Put the chat behind the call screen, so declining or hanging up lands in the right
+         conversation instead of the empty pane. */
+      if (link.chatId) openChat(link.chatId).catch(() => {});
+      clearTimeout(S.callWaitTimer);
+      S.callWaitTimer = setTimeout(() => {
+        S.callWaitTimer = null;
+        if (!S.call) toast('That call has already ended');
+      }, 8000);
       return;
     }
     if (link.kind === 'story') {
@@ -1818,10 +1933,29 @@
       registerServiceWorker.bound = true;
       navigator.serviceWorker.addEventListener('message', (event) => {
         const data = event.data || {};
-        if (data.type === 'open-chat' && data.chatId && S.me) {
-          openChat(Number(data.chatId)).then(() => {
-            if (data.messageId) setTimeout(() => scrollToMessage(Number(data.messageId)), 400);
-          });
+        if (data.type === 'open-chat' && S.me) {
+          /* A ringing call outranks the chat: tapping the notification must show (or answer)
+             the call, not leave the user on the message list behind it. */
+          if (data.callId) {
+            if (S.call && String(S.call.call.id) === String(data.callId)) {
+              showCall();
+              if (data.action) {
+                S.pendingCallAction = data.action;
+                applyPendingCallAction(S.call.call);
+              }
+            } else {
+              handleDeepLink({
+                kind: 'call',
+                callId: String(data.callId),
+                action: data.action === 'accept' || data.action === 'decline' ? data.action : '',
+              });
+            }
+          }
+          if (data.chatId) {
+            openChat(Number(data.chatId)).then(() => {
+              if (data.messageId) setTimeout(() => scrollToMessage(Number(data.messageId)), 400);
+            });
+          }
         }
         if (data.type === 'quick-reply' && data.chatId && data.text && S.me) quickReply(data);
         if (data.type === 'push-resubscribed' && data.subscription) sendPushSubscription(data.subscription);
@@ -2061,6 +2195,7 @@
 
     socket.on('call:ringing', (payload) => {
       if (S.call) return;
+      if (S.callWaitTimer) { clearTimeout(S.callWaitTimer); S.callWaitTimer = null; }
       S.call = {
         call: payload.call,
         role: 'caller',
@@ -2087,6 +2222,7 @@
       sfx('call');
       startRingtone();
       notifyIncomingCall(payload.call);
+      applyPendingCallAction(payload.call);
     });
     /* A group call already in progress, or one that started while this phone was asleep. */
     socket.on('call:roster', (payload) => {
@@ -2114,6 +2250,7 @@
     });
     socket.on('call:resumed', (payload) => {
       if (!payload || !payload.call || S.call) return;
+      if (S.callWaitTimer) { clearTimeout(S.callWaitTimer); S.callWaitTimer = null; }
       S.call = {
         call: payload.call,
         role: payload.call.caller.id === S.me.id ? 'caller' : 'callee',
@@ -7088,6 +7225,14 @@
       el.classList.toggle('warn', rec.mode === 'video' && elapsed > max - 30);
       el.classList.toggle('danger', rec.mode === 'video' && elapsed > max - 12);
     }
+    if (rec.mode === 'video') {
+      const vnTime = $('vnRecTime');
+      if (vnTime) {
+        vnTime.textContent = fmtDur(Math.max(0, Math.ceil(max - elapsed)));
+        vnTime.classList.toggle('warn', elapsed > max - 30);
+        vnTime.classList.toggle('danger', elapsed > max - 12);
+      }
+    }
     paintRecProgress(rec, elapsed, max);
     if (elapsed >= max) {
       if (rec.mode === 'video') autoStopVideoNote();
@@ -7098,18 +7243,15 @@
   /* The ring is drawn with stroke-dashoffset so it animates on the compositor instead of
      repainting the canvas every frame. */
   function paintRecProgress(rec, elapsed, max) {
-    const ring = $('recRing');
-    if (!ring) return;
-    const circle = ring.querySelector('circle.progress');
-    if (!circle) return;
     const ratio = Math.max(0, Math.min(1, elapsed / max));
-    const circumference = 2 * Math.PI * 26;
-    circle.style.strokeDasharray = String(circumference);
-    circle.style.strokeDashoffset = String(circumference * (1 - ratio));
-    /* Three stages, not two: green while there is time, amber as a warning, red when the
-       clip is about to close itself. */
-    ring.classList.toggle('warn', rec.mode === 'video' && ratio > 0.62);
-    ring.classList.toggle('danger', rec.mode === 'video' && ratio > 0.86);
+    /* The full-screen recorder uses a 100-unit path, so the same ratio maps directly. */
+    const vnRing = $('vnRecRing');
+    if (vnRing) {
+      const circle = vnRing.querySelector('circle.progress');
+      if (circle) circle.style.strokeDashoffset = String(100 - ratio * 100);
+      vnRing.classList.toggle('warn', rec.mode === 'video' && ratio > 0.62);
+      vnRing.classList.toggle('danger', rec.mode === 'video' && ratio > 0.86);
+    }
   }
 
   /* At the hard limit the clip stops by itself and goes to review — matching Telegram, where
@@ -7172,30 +7314,57 @@
   }
 
   function showRecBar(mode) {
+    /* Video messages get the full-screen circular recorder. The old in-composer preview
+       looked like a tiny avatar and never showed what the camera was framing. */
+    if (mode === 'video') {
+      $('recordBar').hidden = true;
+      $('composer').classList.add('recording');
+      const vn = $('vnRecorder');
+      if (vn) {
+        vn.hidden = false;
+        vn.classList.add('starting');
+        vn.classList.remove('locked', 'cancelling');
+      }
+      const hint = $('vnRecHint');
+      if (hint) hint.textContent = 'Slide up to lock · slide left to cancel';
+      const time = $('vnRecTime');
+      if (time) {
+        time.textContent = fmtDur(REC_MAX_VIDEO);
+        time.classList.remove('warn', 'danger');
+      }
+      const ring = $('vnRecRing');
+      if (ring) {
+        ring.classList.remove('warn', 'danger');
+        const circle = ring.querySelector('circle.progress');
+        if (circle) circle.style.strokeDashoffset = '100';
+      }
+      const send = $('vnRecSend');
+      if (send) send.disabled = true;
+      return;
+    }
+    $('vnRecorder').hidden = true;
     $('recordBar').hidden = false;
     $('composer').classList.add('recording');
-    $('recPreview').hidden = mode !== 'video';
-    $('recWave').hidden = mode === 'video';
-    $('recFlip').hidden = mode !== 'video' || !isMobile();
-    $('recLock').hidden = true;
-    $('recTime').textContent = mode === 'video' ? fmtDur(REC_MAX_VIDEO) : '0:00';
+    $('recWave').hidden = false;
+    $('recTime').textContent = '0:00';
     $('recTime').classList.remove('warn');
     $('recCancel').hidden = false;
     $('recSend').hidden = false;
-    const ring = $('recRing');
-    if (ring) {
-      ring.classList.remove('warn');
-      const circle = ring.querySelector('circle.progress');
-      if (circle) circle.style.strokeDashoffset = '163.4';
-    }
   }
 
   function hideRecBar() {
     $('recordBar').hidden = true;
     $('composer').classList.remove('recording');
-    $('recPreview').hidden = true;
     $('recWave').hidden = false;
-    $('recPreviewVideo').srcObject = null;
+    const vn = $('vnRecorder');
+    if (vn) {
+      vn.hidden = true;
+      vn.classList.remove('locked', 'starting', 'cancelling');
+    }
+    const video = $('vnRecVideo');
+    if (video) video.srcObject = null;
+    const send = $('vnRecSend');
+    if (send) send.disabled = false;
   }
 
   async function beginRecord(mode) {
@@ -7271,6 +7440,21 @@
     rec.mode = stream.getVideoTracks().length ? 'video' : 'voice';
     showRecBar(rec.mode);
     $('recordBar').classList.remove('starting');
+    const vn = $('vnRecorder');
+    if (vn) vn.classList.remove('starting');
+    if (rec.mode === 'video') {
+      const live = $('vnRecVideo');
+      if (live) {
+        live.srcObject = stream;
+        live.play().catch(() => {});
+      }
+      const circle = $('vnRecCircle');
+      if (circle) circle.classList.toggle('rear', rec.faceMode === 'environment');
+      const flip = $('vnRecFlip');
+      if (flip) flip.disabled = false;
+      const send = $('vnRecSend');
+      if (send) send.disabled = false;
+    }
 
     /* Video notes are recorded from a canvas, not straight from the camera track. That is
        what makes a mid-recording front/rear switch possible: swapping camera tracks on a
@@ -7349,14 +7533,8 @@
     rec.transcription = startLiveTranscription(stream);
     attachRecAnalyser(stream);
     watchRecLevels();
-    if (rec.mode === 'video') {
-      const preview = $('recPreviewVideo');
-      /* Show the real camera feed in the bar preview; the canvas owns the recording. */
-      if (preview) preview.srcObject = stream;
-    }
     rec.timer = setInterval(paintRecTimer, 400);
     paintRecTimer();
-    if (rec.mode === 'video') $('recFlip').hidden = !isMobile();
   }
 
   function finishRecord(send) {
@@ -7407,96 +7585,33 @@
       if (mode === 'video') {
         if (blob.size < 2000) return toast('Video message too short');
         const ext = type.indexOf('mp4') >= 0 ? 'mp4' : 'webm';
-        openVideoReview(blob, {
+        /* Telegram sends the round note the moment the button is released. An extra review
+           screen made the gesture feel like a camera app instead of a chat. */
+        sendRecordedBlob(blob, 'video_note', 'video-message.' + ext, {
           duration: dur,
           width: side || settings.width || 480,
           height: side || settings.height || 480,
-          ext,
           transcript,
         });
       } else {
         if (blob.size < 1200) return toast('Recording too short');
         const ext = type.indexOf('ogg') >= 0 ? 'ogg' : type.indexOf('mp4') >= 0 ? 'm4a' : 'webm';
         const waveform = resample(S.recWaveform, 48).map((v) => Math.max(4, Math.min(100, Math.round(v))));
-        /* Voice sends immediately: there is nothing to review that the waveform in the chat
-           does not already show. Only the video note gets a review screen, because its
-           framing is worth one look before it is permanent. */
         sendRecordedBlob(blob, 'voice', 'voice.' + ext, { duration: dur, waveform, transcript });
       }
     };
     try { recorder.stop(); } catch (e) { /* already stopped */ }
   }
 
-  function openVideoReview(blob, meta) {
-    const url = URL.createObjectURL(blob);
-    const card = document.createElement('div');
-    card.className = 'vn-review';
-
-    const stage = document.createElement('div');
-    stage.className = 'vn-review-stage';
-    const video = document.createElement('video');
-    video.src = url;
-    video.className = 'vn-review-video';
-    video.playsInline = true;
-    video.loop = true;
-    video.autoplay = true;
-    video.muted = false;
-    stage.appendChild(video);
-
-    const bar = document.createElement('div');
-    bar.className = 'vn-review-bar';
-    const timer = document.createElement('span');
-    timer.className = 'vn-review-time';
-    timer.textContent = fmtDur(meta.duration);
-    const del = document.createElement('button');
-    del.type = 'button';
-    del.className = 'btn danger';
-    del.textContent = 'Delete';
-    const send = document.createElement('button');
-    send.type = 'button';
-    send.className = 'btn primary';
-    send.textContent = 'Send';
-    bar.appendChild(timer);
-    bar.appendChild(del);
-    bar.appendChild(send);
-
-    card.appendChild(stage);
-    card.appendChild(bar);
-    openModal(card, true);
-
-    let done = false;
-    const finish = (sendIt) => {
-      if (done) return;
-      done = true;
-      try { video.pause(); } catch (e) { /* ignore */ }
-      closeModal();
-      URL.revokeObjectURL(url);
-      if (!sendIt) return toast('Video message deleted');
-      sendRecordedBlob(blob, 'video_note', 'video-message.' + (meta.ext || 'webm'), {
-        duration: meta.duration,
-        width: meta.width,
-        height: meta.height,
-        transcript: meta.transcript,
-      });
-    };
-    del.addEventListener('click', () => finish(false));
-    send.addEventListener('click', () => finish(true));
-    /* Closing by backdrop or Escape must stop the preview and revoke its blob URL; otherwise
-       the deleted recording keeps playing under a modal that is gone. */
-    modalCancel = () => finish(false);
-    card.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') finish(false);
-      if (e.key === 'Enter') finish(true);
-    });
-    setTimeout(() => send.focus(), 60);
-  }
-
   function setRecLocked(on) {
     if (!S.rec) return;
     S.rec.locked = !!on;
     $('recordBar').classList.toggle('locked', !!on);
-    $('recLock').hidden = !on;
     $('recBtn').classList.toggle('locked', !!on);
+    const vn = $('vnRecorder');
+    if (vn) vn.classList.toggle('locked', !!on);
+    const hint = $('vnRecHint');
+    if (hint) hint.textContent = on ? 'Locked · tap Send when ready' : 'Slide up to lock · slide left to cancel';
   }
 
   /* Swap the video track of the running recording without restarting MediaRecorder.
@@ -7532,8 +7647,13 @@
       camera.addTrack(fresh.getVideoTracks()[0]);
       rec.faceMode = next;
       S.faceMode = next;
-      const preview = $('recPreviewVideo');
-      if (preview) preview.srcObject = camera;
+      const live = $('vnRecVideo');
+      if (live) {
+        live.srcObject = camera;
+        live.play().catch(() => {});
+      }
+      const circle = $('vnRecCircle');
+      if (circle) circle.classList.toggle('rear', next === 'environment');
       const feed = rec.previewVideo;
       if (feed) {
         feed.srcObject = null;
@@ -10643,7 +10763,7 @@
     remoteInput.inputMode = 'url';
     remoteInput.autocomplete = 'off';
     remoteInput.spellcheck = false;
-    remoteInput.placeholder = 'https://calm-otter-4821.a.tuna.am';
+    remoteInput.placeholder = 'https://merry-squid-2022.a.tuna.free';
     remoteInput.value = snap.remote;
     remoteField.appendChild(remoteLabel);
     remoteField.appendChild(remoteInput);
@@ -10702,6 +10822,7 @@
       const lan = normaliseServerInput(lanInput.value);
       const target = remote || lan;
       if (!target) return setStatus('Enter at least one address', 'bad');
+      stopNativeCallWatch();
       if (typeof window.nestApplyServer === 'function') {
         window.nestApplyServer(target, { remote: remote || target, lan });
         setStatus('Saved — reconnecting…', 'ok');
@@ -12111,6 +12232,26 @@
     vizState = null;
     const canvas = $('callViz');
     if (canvas) canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
+  }
+
+  /* A notification action is only a hint: the call itself arrives through the socket replay.
+     This applies that hint to the call screen once the same call is on it. */
+  function applyPendingCallAction(call) {
+    if (S.callWaitTimer) {
+      clearTimeout(S.callWaitTimer);
+      S.callWaitTimer = null;
+    }
+    if (!call) return;
+    if (S.pendingCallId && String(call.id) !== String(S.pendingCallId)) return;
+    const action = S.pendingCallAction;
+    S.pendingCallId = null;
+    S.pendingCallAction = '';
+    if (!action) return;
+    setTimeout(() => {
+      if (!S.call || S.call.phase !== 'incoming') return;
+      if (action === 'accept') acceptCall();
+      else if (action === 'decline') declineCall();
+    }, 250);
   }
 
   async function acceptCall() {
@@ -16044,7 +16185,15 @@
     $('attachBtn').addEventListener('click', openAttachSheet);
     $('recCancel').addEventListener('click', () => finishRecord(false));
     $('recSend').addEventListener('click', () => finishRecord(true));
-    $('recFlip').addEventListener('click', flipRecCamera);
+    /* The full-screen video recorder owns its own controls: release-to-send is the gesture,
+       but a locked or attach-sheet recording is finished from these buttons. */
+    $('vnRecCancel').addEventListener('click', () => finishRecord(false));
+    $('vnRecClose').addEventListener('click', () => finishRecord(false));
+    $('vnRecSend').addEventListener('click', () => finishRecord(true));
+    $('vnRecFlip').addEventListener('click', flipRecCamera);
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && S.rec && S.rec.active) finishRecord(false);
+    });
     wireRecordButton();
     wirePicker();
     $('replyCancel').addEventListener('click', () => {

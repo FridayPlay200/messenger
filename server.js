@@ -1342,6 +1342,52 @@ function httpError(status, message) {
 }
 
 /* ------------------------------------------------------------------ */
+/* native background call watch                                       */
+/* ------------------------------------------------------------------ */
+/*
+ * The Android shell keeps one long-lived HTTP request open while the app is in the
+ * background (or closed). Without FCM there is no other way to wake a process that the
+ * system has frozen, so the service opens this SSE stream, and the call that would have
+ * arrived through Socket.IO is written to it in the same format. The stream is deliberately
+ * tiny: one `call` event per incoming call and one `call-ended` event to clear the ring.
+ */
+const nativeWatchers = new Map();
+
+function nativeWatcherCount(userId) {
+  const set = nativeWatchers.get(userId);
+  return set ? set.size : 0;
+}
+
+function nativeSend(userId, event, data) {
+  const set = nativeWatchers.get(userId);
+  if (!set || !set.size) return false;
+  const frame = 'event: ' + event + '\ndata: ' + JSON.stringify(data || {}) + '\n\n';
+  for (const res of set) {
+    try { res.write(frame); } catch (err) { /* removed by its close handler */ }
+  }
+  return true;
+}
+
+function nativeCallEvent(call, userId, chat) {
+  const ru = userLanguage(userId) === 'ru';
+  const caller = call && call.caller ? call.caller.displayName : 'Nest';
+  const group = chat && chat.type !== 'dm';
+  return {
+    callId: call.id,
+    chatId: call.chatId,
+    kind: call.kind,
+    video: call.kind === 'video',
+    title: call.kind === 'video'
+      ? (ru ? 'Входящий видеозвонок' : 'Incoming video call')
+      : (ru ? 'Входящий звонок' : 'Incoming call'),
+    body: caller + (ru ? ' звонит' : ' is calling') +
+      (group ? ' · ' + (chat.title || (ru ? 'Группа' : 'Group')) : ''),
+    acceptLabel: ru ? 'Ответить' : 'Answer',
+    declineLabel: ru ? 'Отклонить' : 'Decline',
+  };
+}
+
+/* ------------------------------------------------------------------ */
 /* online presence                                                     */
 /* ------------------------------------------------------------------ */
 const online = new Map();
@@ -3138,6 +3184,69 @@ app.post('/api/push/unsubscribe', requireAuth, (req, res) => {
     db.prepare('DELETE FROM push_subscriptions WHERE endpoint = ? AND user_id = ?').run(String(endpoint), req.user.id);
   }
   res.json({ ok: true });
+});
+
+/* A native Android shell keeps this request open while it is closed. The service shows the
+   full-screen call notification and a heartbeat keeps the tunnel from treating the stream as
+   idle. The token is read from the query because Java's HttpURLConnection cannot attach an
+   Authorization header to every redirect a tunnel may make as reliably as a URL. */
+app.get('/api/native/watch', (req, res) => {
+  const header = req.headers.authorization || '';
+  const token = String(
+    (req.query && req.query.token) ||
+    (header.startsWith('Bearer ') ? header.slice(7) : '')
+  );
+  const user = userByToken(token);
+  if (!user) return res.status(401).json({ error: 'Unauthorized' });
+
+  res.status(200);
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  if (typeof res.flushHeaders === 'function') res.flushHeaders();
+  res.write(': nest native watch\n\n');
+
+  let set = nativeWatchers.get(user.id);
+  if (!set) {
+    set = new Set();
+    nativeWatchers.set(user.id, set);
+  }
+  set.add(res);
+
+  const heartbeat = setInterval(() => {
+    try { res.write(': ping ' + Date.now() + '\n\n'); } catch (err) { /* close handler cleans up */ }
+  }, 20000);
+
+  let closed = false;
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    clearInterval(heartbeat);
+    set.delete(res);
+    if (!set.size) nativeWatchers.delete(user.id);
+  };
+  req.on('close', cleanup);
+  res.on('close', cleanup);
+  res.on('error', cleanup);
+
+  /* A watcher that connects while a call is already ringing must ring immediately, exactly
+     like the socket replay above. This is the cold-start path: the service was restarted by
+     Android after the caller had already dialled. */
+  try {
+    const ringing = db.prepare(
+      `SELECT c.id FROM calls c
+         JOIN call_participants cp ON cp.call_id = c.id
+        WHERE cp.user_id = ? AND cp.state = 'invited' AND c.status = 'ringing'`
+    ).all(user.id);
+    for (const row of ringing) {
+      const call = callPayload(row.id);
+      const chat = call ? db.prepare('SELECT * FROM chats WHERE id = ?').get(call.chatId) : null;
+      if (call) res.write('event: call\ndata: ' + JSON.stringify(nativeCallEvent(call, user.id, chat)) + '\n\n');
+    }
+  } catch (err) {
+    console.warn('[native watch] replay', err.message);
+  }
 });
 
 app.post('/api/push/test', requireAuth, (req, res) => {
@@ -6202,6 +6311,9 @@ function emitCall(id, event, extra) {
   if (!call) return;
   for (const uid of callAudience(id)) {
     io.to('user:' + uid).emit(event, Object.assign({ call }, extra || {}));
+    if (event === 'call:ended') {
+      nativeSend(uid, 'call-ended', { callId: id, reason: (extra && extra.reason) || 'ended' });
+    }
   }
 }
 
@@ -6410,8 +6522,10 @@ io.on('connection', (socket) => {
         return fail(busy.some((b) => b.user_id === uid) ? 'You are already in a call' : 'Someone is already in a call');
       }
       /* An offline peer is fine if a push subscription can wake it; otherwise the call rings
-         into the void for 35 s. For a group, one reachable device is enough to start. */
-      const reachable = others.some((id) => isOnline(id) || pushSubscriptionsFor(id).length);
+         into the void for 35 s. For a group, one reachable device is enough to start. A native
+         Android background watcher counts as reachable even when no socket is connected. */
+      const reachable = others.some((id) =>
+        isOnline(id) || pushSubscriptionsFor(id).length || nativeWatcherCount(id) > 0);
       if (!reachable) return fail('Everyone is offline');
 
       const id = crypto.randomUUID();
@@ -6436,6 +6550,7 @@ io.on('connection', (socket) => {
       io.to('user:' + uid).emit('call:ringing', { call });
       for (const other of others) {
         io.to('user:' + other).emit('call:incoming', { call });
+        nativeSend(other, 'call', nativeCallEvent(call, other, chat));
         const ru = userLanguage(other) === 'ru';
         sendPushToUser(other, {
           title: kind === 'video'
@@ -6448,6 +6563,9 @@ io.on('connection', (socket) => {
           callId: id,
           kind,
           icon: '/icon-192.png',
+          acceptLabel: ru ? 'Ответить' : 'Answer',
+          declineLabel: ru ? 'Отклонить' : 'Decline',
+          timestamp: Date.now(),
           urgency: 'high',
         }).catch(() => {});
       }
