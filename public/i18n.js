@@ -777,7 +777,78 @@
     'Saved Messages': 'Избранное',
     'your cloud': 'ваше облако',
     'online': 'в сети',
-    'Your audio never leaves the device.': 'Ваш звук не покидает устройство.'
+    'Your audio never leaves the device.': 'Ваш звук не покидает устройство.',
+    'Add option': 'Добавить вариант',
+    'Add a question': 'Добавьте вопрос',
+    'Add at least two options': 'Добавьте хотя бы два варианта',
+    'A poll needs at least two options': 'В опросе нужно хотя бы два варианта',
+    'Could not play audio': 'Не удалось воспроизвести звук',
+    'Could not play video': 'Не удалось воспроизвести видео',
+    'Could not play video message': 'Не удалось воспроизвести видеосообщение',
+    'Could not load text preview. Download the file instead.': 'Не удалось показать текст. Скачайте файл.',
+    'Could not switch camera': 'Не удалось переключить камеру',
+    'People & hands': 'Люди и руки',
+    'Animals & nature': 'Животные и природа',
+    'Food & drink': 'Еда и напитки',
+    'Activity & sport': 'Активность и спорт',
+    'Could not send sticker': 'Не удалось отправить стикер',
+    'Could not send that GIF': 'Не удалось отправить этот GIF',
+    'Animated sticker — it is uploaded as-is so the animation survives.': 'Анимированный стикер загружается как есть, поэтому анимация сохранится.',
+    'Add to pack': 'Добавить в набор',
+    'Background removed': 'Фон удалён',
+    'Could not export the sticker': 'Не удалось сохранить стикер',
+    'Any emoji or sticker': 'Любой эмодзи или стикер',
+    'Members: @alex, @bob': 'Участники: @alex, @bob',
+    'Any day': 'Любой день',
+    'Both sides of this chat see this background.': 'Обе стороны этого чата видят этот фон.',
+    'Could not prepare the photo': 'Не удалось подготовить фото',
+    'Code scanned. Tap Save & reconnect.': 'Код отсканирован. Нажмите «Сохранить и переподключиться».',
+    'Badge set': 'Значок установлен',
+    'Badge cleared': 'Значок снят',
+    'Animated emoji': 'Анимированные эмодзи',
+    'A shortcode inserts the animated image into your message.': 'Короткий код вставляет анимированное изображение в сообщение.',
+    'Could not play the track': 'Не удалось воспроизвести трек',
+    'Already in a call': 'Вы уже в звонке',
+    'Could not join the call': 'Не удалось присоединиться к звонку',
+    'Could not share the screen': 'Не удалось показать экран',
+    'Add story': 'Добавить историю',
+    'A story poll needs a question and two options': 'Для опроса в истории нужны вопрос и два варианта',
+    'Could not prepare the audio': 'Не удалось подготовить звук',
+    'Filter by name or @username': 'Поиск по имени или @username',
+    'Could not set up fingerprint unlock': 'Не удалось настроить разблокировку отпечатком',
+    'Could not load the folder': 'Не удалось загрузить папку',
+    'MB for video and files': 'МБ для видео и файлов',
+    'Anyone with this link can copy the folder. Chats are not included — the link carries the filter, not the conversations.': 'Любой, у кого есть эта ссылка, может скопировать папку. Чаты не передаются — ссылка содержит только фильтр, а не переписку.',
+    'Could not load the recording — check the connection': 'Не удалось загрузить запись — проверьте соединение',
+    'Create group': 'Создать группу',
+    'Create channel': 'Создать канал',
+    'Exclude muted': 'Исключить без звука',
+    'Share folder': 'Поделиться папкой',
+    'permission denied': 'доступ запрещён',
+    'After that, messages arrive even when Nest is closed.': 'После этого сообщения приходят, даже когда Nest закрыт.',
+    'Update iOS to 16.4 or later to get background notifications': 'Обновите iOS до 16.4 или новее, чтобы получать фоновые уведомления',
+    'Permission granted, but the browser refused a push subscription': 'Разрешение выдано, но браузер отклонил подписку на push',
+    'Could not request notifications': 'Не удалось запросить уведомления',
+    'Auto-download': 'Автозагрузка',
+    'Connecting…': 'Подключение…',
+    'Downloading…': 'Скачивание…',
+    'Downloading update…': 'Скачивание обновления…',
+    'Except…': 'Кроме…',
+    'GIFs': 'GIF',
+    'Incoming…': 'Входящий…',
+    'Listening…': 'Слушаю…',
+    'Loading…': 'Загрузка…',
+    'Objects': 'Предметы',
+    'Ocean': 'Океан',
+    'Picture-in-Picture': 'Картинка в картинке',
+    'Reply sent': 'Ответ отправлен',
+    'Reply…': 'Ответ…',
+    'Ringing…': 'Звоним…',
+    'Saving…': 'Сохранение…',
+    'Share…': 'Поделиться…',
+    'Testing…': 'Проверка…',
+    'Updating…': 'Обновление…',
+    'Uploading…': 'Загрузка…'
   };
 
   var RULES = [
@@ -791,6 +862,70 @@
     }],
     [/^(.+) is typing…$/, function (m) { return m[1] + ' печатает…'; }],
     [/^(.+) is typing\.\.\.$/, function (m) { return m[1] + ' печатает…'; }],
+    [/^New version (.+) — reload$/, function (m) { return 'Новая версия ' + m[1] + ' — перезагрузить'; }],
+    [/^Poll: (.+)$/, function (m) { return 'Опрос: ' + m[1]; }],
+    [/^You: (.+)$/, function (m) { return 'Вы: ' + m[1]; }],
+    [/^Forwarded from (.+)$/, function (m) { return 'Переслано от ' + m[1]; }],
+    [/^Voice message · (.+)$/, function (m) { return 'Голосовое сообщение · ' + m[1]; }],
+    [/^Scheduled for (.+)$/, function (m) { return 'Запланировано на ' + m[1]; }],
+    [/^Sent (\d+) attachments?$/, function (m) {
+      return 'Отправлено ' + m[1] + ' ' + plural(Number(m[1]), 'вложение', 'вложения', 'вложений');
+    }],
+    [/^Ended (\d+) sessions?$/, function (m) {
+      return 'Завершено ' + m[1] + ' ' + plural(Number(m[1]), 'сеанс', 'сеанса', 'сеансов');
+    }],
+    [/^Set status to (.+) for (.+)$/, function (m) { return 'Установить статус ' + m[1] + ' для ' + m[2]; }],
+    [/^Active: (.+)$/, function (m) { return 'Активно: ' + translateText(m[1]); }],
+    [/^Fastest: (.+)$/, function (m) { return 'Самый быстрый: ' + m[1]; }],
+    [/^Camera unavailable: (.+)$/, function (m) { return 'Камера недоступна: ' + translateText(m[1]); }],
+    [/^No answer from (.+)$/, function (m) { return 'Нет ответа от ' + m[1]; }],
+    [/^Slow mode: (.+)$/, function (m) { return 'Медленный режим: ' + translateText(m[1]); }],
+    [/^Types: (.+)$/, function (m) {
+      var types = { dm: 'Личные', group: 'Группы', channel: 'Каналы' };
+      return 'Типы: ' + m[1].split(', ').map(function (t) { return types[t] || translateText(t); }).join(', ');
+    }],
+    [/^Jump to (.+)$/, function (m) { return 'Перейти к ' + m[1]; }],
+    [/^Reaction (.+), (\d+)$/, function (m) {
+      return 'Реакция ' + (m[1] === 'sticker' ? 'стикер' : m[1]) + ', ' + m[2];
+    }],
+    [/^Option (\d+)$/, function (m) { return 'Вариант ' + m[1]; }],
+    [/^Profile colour (.+)$/, function (m) { return 'Цвет профиля ' + m[1]; }],
+    [/^Colour (.+)$/, function (m) { return 'Цвет ' + m[1]; }],
+    [/^Members: (.+)$/, function (m) { return 'Участники: ' + m[1]; }],
+    [/^New chat: (.+)$/, function (m) { return 'Новый чат: ' + m[1]; }],
+    [/^A call here is limited to (\d+) people$/, function (m) {
+      return 'В этом чате можно собрать до ' + m[1] + ' человек';
+    }],
+    [/^Messages will self-destruct after (.+)$/, function (m) {
+      return 'Сообщения исчезнут через ' + translateText(m[1]);
+    }],
+    [/^Upload failed at (.+) — check the connection$/, function (m) {
+      return 'Загрузка прервалась на ' + m[1] + ' — проверьте соединение';
+    }],
+    [/^Upload failed at (.+)$/, function (m) { return 'Загрузка прервалась на ' + m[1]; }],
+    [/^Freed (.+)$/, function (m) { return 'Освобождено ' + m[1]; }],
+    [/^Could not load the recording \((\d+)\)$/, function (m) {
+      return 'Не удалось загрузить запись (' + m[1] + ')';
+    }],
+    [/^Reply failed: (.+)$/, function (m) { return 'Не удалось ответить: ' + m[1]; }],
+    [/^A queued message could not be sent: (.+)$/, function (m) {
+      return 'Не удалось отправить отложенное сообщение: ' + m[1];
+    }],
+    [/^Transcription failed: (.+)$/, function (m) { return 'Не удалось распознать: ' + m[1]; }],
+    [/^Audio: (.+) disconnected$/, function (m) { return 'Звук: ' + m[1] + ' отключён'; }],
+    [/^Audio: (.+)$/, function (m) { return 'Звук: ' + m[1]; }],
+    [/^(\d+) on the call · (.+)$/, function (m) {
+      return m[1] + ' в звонке · ' + translateText(m[2]);
+    }],
+    [/^Self-destruct: (.+)$/, function (m) { return 'Самоуничтожение: ' + translateText(m[1]); }],
+    [/^Nest folder: (.+)$/, function (m) { return 'Папка Nest: ' + m[1]; }],
+    [/^React (.+)$/, function (m) { return 'Реакция ' + m[1]; }],
+    [/^Calling (\d+) people:$/, function (m) {
+      return 'Вызов: ' + m[1] + ' ' + plural(Number(m[1]), 'человек', 'человека', 'человек');
+    }],
+    [/^Send (\d+) attachments?$/, function (m) {
+      return 'Отправить ' + m[1] + ' ' + plural(Number(m[1]), 'вложение', 'вложения', 'вложений');
+    }],
     [/^(\d+) members?$/, function (m) { return m[1] + ' ' + plural(Number(m[1]), 'участник', 'участника', 'участников'); }],
     [/^(\d+) subscribers?$/, function (m) { return m[1] + ' ' + plural(Number(m[1]), 'подписчик', 'подписчика', 'подписчиков'); }],
     [/^(\d+) people$/, function (m) { return m[1] + ' человек'; }],
@@ -879,7 +1014,12 @@
     if (Object.prototype.hasOwnProperty.call(DICT, key)) return match[1] + DICT[key] + match[3];
     for (var i = 0; i < RULES.length; i += 1) {
       var rule = RULES[i][0];
-      if (rule.test(key)) return match[1] + key.replace(rule, RULES[i][1]) + match[3];
+      if (rule.test(key)) {
+        var out = key.replace(rule, function () {
+          return RULES[i][1](Array.prototype.slice.call(arguments));
+        });
+        return match[1] + out + match[3];
+      }
     }
     return text;
   }

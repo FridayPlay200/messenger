@@ -55,6 +55,21 @@ await page.waitForTimeout(500);
 const early = await get('/api/me', A.token);
 ok('a detected Russian phone also gets Russian pushes', early.d.user && early.d.user.language === 'ru', JSON.stringify(early.d.user && early.d.user.language));
 
+console.log('\n== dynamic text ==');
+const t = (s) => page.evaluate((v) => window.NestI18n.translateText(v), s);
+ok('a chat preview keeps the words after "You:"', (await t('You: привет')) === 'Вы: привет');
+ok('a poll preview keeps the question', (await t('Poll: Что дальше?')) === 'Опрос: Что дальше?');
+ok('forwarding keeps the original author', (await t('Forwarded from Delete')) === 'Переслано от Delete');
+ok('a voice message title keeps the sender name', (await t('Voice message · Delete')) === 'Голосовое сообщение · Delete');
+ok('an attachment batch is pluralised', (await t('Sent 3 attachments')) === 'Отправлено 3 вложения');
+ok('a call status is translated', (await t('Ringing…')) === 'Звоним…');
+ok('folder types are translated', (await t('Types: dm, group')) === 'Типы: Личные, Группы');
+ok('slow mode keeps the number and translates the unit', (await t('Slow mode: 30 s')) === 'Медленный режим: 30 с');
+ok('self-destruct keeps the chosen interval', (await t('Self-destruct: 1 day')) === 'Самоуничтожение: 1 день');
+ok('the app version banner is translated', (await t('New version 4.9.9 — reload')) === 'Новая версия 4.9.9 — перезагрузить');
+ok('a missing preview says to download the file', /Скачайте файл/.test(await t('Could not load text preview. Download the file instead.')));
+ok('sticker categories are translated', (await t('People & hands')) === 'Люди и руки');
+
 console.log('\n== settings ==');
 await page.click('#profileBtn');
 await page.waitForTimeout(300);
