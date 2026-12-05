@@ -2322,12 +2322,16 @@
 
   function preview(c) {
     const m = c.lastMessage;
-    if (!m) return c.type === 'channel' ? 'Channel' : 'No messages yet';
-    if (m.type === 'system') return m.text || '';
+    /* The preview is user content, so the DOM translator deliberately skips it. Its app-made
+       parts still need the chosen language: an empty chat must not say "No messages yet" in a
+       Russian list, and a photo preview must not say "Photo". The sender's own words are never
+       passed through the dictionary. */
+    if (!m) return c.type === 'channel' ? tr('Channel') : tr('No messages yet');
+    if (m.type === 'system') return tr(m.text || '');
     const prefix = c.type !== 'dm' && m.sender && m.sender.id !== S.me.id
       ? m.sender.displayName + ': '
-      : (m.sender && m.sender.id === S.me.id && c.type !== 'dm' ? 'You: ' : '');
-    return prefix + summary(m);
+      : (m.sender && m.sender.id === S.me.id && c.type !== 'dm' ? tr('You:') + ' ' : '');
+    return prefix + notificationSummary(m);
   }
 
   /* ------------------------------------------------------------------ */
@@ -13501,7 +13505,10 @@
     own.appendChild(ownRing);
     const ownLabel = document.createElement('div');
     ownLabel.className = 'story-label';
-    ownLabel.textContent = mine ? 'My story' : 'Add story';
+    /* The label sits in a user-content container so other people's names stay untouched, but
+       this one is the app's own call to action. Telegram names the first cell "My story"
+       whether or not anything has been posted; the plus badge is what says "add". */
+    ownLabel.textContent = tr('My story');
     own.appendChild(ownLabel);
     own.addEventListener('click', () => {
       if (mine) openStoryViewer(mine.user.id);

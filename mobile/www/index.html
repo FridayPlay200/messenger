@@ -432,7 +432,10 @@
   .ci-archive .ic { width: 16px; height: 16px; }
   .chat-item:hover .ci-archive, .chat-item:focus-within .ci-archive { opacity: 1; }
   .ci-archive:hover { background: var(--panel-3); color: var(--text); }
-  @media (hover: none) { .ci-archive { display: none; } }
+  /* Touch screens have no hover, so the per-message menu button would sit on every bubble and
+     clutter the conversation. Telegram opens that menu with a long press instead; the button
+     stays for a mouse, where hovering it is the affordance. */
+  @media (hover: none) { .ci-archive { display: none; } .msg-menu { display: none; } }
   .archive-row { margin-top: 4px; }
   .archive-row .ci-title { color: var(--accent); }
   .archive-row .ci-time.count {
@@ -1058,6 +1061,12 @@
   .send-btn:hover { background: #5f97d1; filter: none; }
   .send-btn:active { transform: scale(.94); }
   .send-btn .ic { width: 21px; height: 21px; margin-left: 1px; }
+
+  /* Telegram shows a single round action at the right edge: the microphone while the field
+     is empty, the send arrow once there is something to send. The two buttons are siblings
+     after the textarea, so the placeholder state drives which one is visible. */
+  .composer textarea:placeholder-shown ~ .send-btn { display: none; }
+  .composer textarea:not(:placeholder-shown) ~ .rec-btn { display: none; }
 
   /* single dynamic record button: tap switches mode, hold records, swipe up locks */
   .rec-btn {
@@ -2026,7 +2035,8 @@
     .only-mobile { display: inline-flex; }
     .bubble { max-width: 84%; }
     .messages { padding: 11px 8px 5px; }
-    .msg-menu { opacity: .9; pointer-events: auto; background: rgba(29,44,59,.55); }
+    /* Long press is the mobile gesture; a permanently visible menu button is not Telegram. */
+    .msg-menu { display: none; }
     .modal { max-height: 90dvh; }
     .video-note { width: 188px; height: 188px; }
     .call-controls { gap: 10px; padding-bottom: 28px; }
@@ -2768,9 +2778,9 @@
       </div>
       <form class="composer" id="composer">
         <button class="icon-btn" id="attachBtn" type="button" title="Attach"><svg class="ic"><use href="#i-paperclip"></use></svg></button>
-        <button class="icon-btn" id="emojiBtn" type="button" title="Emoji, stickers, GIFs"><svg class="ic"><use href="#i-smile"></use></svg></button>
         <button class="icon-btn fmt-toggle" id="fmtToggle" type="button" title="Formatting"><svg class="ic"><use href="#i-text"></use></svg></button>
         <textarea id="input" rows="1" maxlength="4000" placeholder="Message" enterkeyhint="send"></textarea>
+        <button class="icon-btn" id="emojiBtn" type="button" title="Emoji, stickers, GIFs"><svg class="ic"><use href="#i-smile"></use></svg></button>
         <button class="send-btn" id="sendBtn" type="submit" title="Send (hold to pick an effect)"><svg class="ic"><use href="#i-send"></use></svg></button>
         <button class="rec-btn" id="recBtn" type="button" title="Hold to record voice; tap to switch to video">
           <svg class="ic" id="recBtnIcon"><use href="#i-mic"></use></svg>
