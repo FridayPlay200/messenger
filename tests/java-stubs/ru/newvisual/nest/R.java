@@ -23,5 +23,12 @@ public final class R {
     public static final int nest_call_service_channel_desc = 18;
     public static final int nest_call_in_progress = 19;
     public static final int nest_call_default = 20;
+    public static final int nest_update_title = 21;
+    public static final int nest_update_desc = 22;
+    public static final int nest_update_unavailable = 23;
+    public static final int nest_update_failed = 24;
+    public static final int nest_update_missing = 25;
+    public static final int nest_update_checksum = 26;
+    public static final int nest_update_installer = 27;
   }
 }
