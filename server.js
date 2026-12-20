@@ -2980,12 +2980,14 @@ app.post(
     try {
       const chatId = Number(req.params.id);
       if (!membership(chatId, req.user.id)) return res.status(403).json({ error: 'Not a member' });
-      const buf = req.body;
-      if (!Buffer.isBuffer(buf) || !buf.length) return res.status(400).json({ error: 'Empty upload' });
-
       let kind = String(req.query.kind || 'file');
       if (!['image', 'video', 'video_note', 'voice', 'audio', 'file', 'sticker'].includes(kind)) kind = 'file';
-      const mime = String(req.headers['content-type'] || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+      /* An empty body reaches express.raw as `{}` rather than a zero-length Buffer. An empty
+         document is a perfectly valid file to send, while an empty photo or voice note is a
+         truncated recording; treat the two cases differently below. */
+      const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (!buf.length && kind !== 'file') return res.status(400).json({ error: 'Empty upload' });
+      let mime = String(req.headers['content-type'] || 'application/octet-stream').split(';')[0].trim().toLowerCase();
       const name = cleanText(req.query.name, 120).replace(/[\/\\]/g, '_') || 'file';
       const duration = Math.max(0, Math.min(3600, Number(req.query.duration) || 0));
       const width = Math.max(0, Math.min(20000, Number(req.query.width) || 0));
@@ -3004,11 +3006,15 @@ app.post(
       const transcript = cleanText(req.query.transcript, 4000) || null;
 
       if (!mime || mime === 'application/octet-stream') {
-        return res.status(415).json({ error: 'Missing content type' });
+        /* Arbitrary documents (archives, executables, unknown extensions) legitimately arrive
+           as application/octet-stream. Only playable media needs a real container type. */
+        if (kind !== 'file') return res.status(415).json({ error: 'Missing content type' });
+        mime = 'application/octet-stream';
       }
       /* A recorder that produced no data still sends a valid Content-Type; a truncated
-         upload must not be stored as a playable-looking file that fails in the player. */
-      if (buf.length < 32) return res.status(400).json({ error: 'Upload too small' });
+         upload must not be stored as a playable-looking file that fails in the player.
+         Plain files have no header to sniff, so even a one-byte text file is valid. */
+      if (buf.length < 32 && kind !== 'file') return res.status(400).json({ error: 'Upload too small' });
       if (!mimeAllowed(kind, mime)) {
         return res.status(415).json({ error: 'Unsupported ' + kind + ' type: ' + mime });
       }
@@ -4454,14 +4460,19 @@ function partialPath(id) {
 }
 
 app.post('/api/uploads', requireAuth, (req, res) => {
-  const total = Number(req.body && req.body.total);
-  if (!Number.isFinite(total) || total <= 0 || total > CHUNK_MAX_TOTAL) {
-    return res.status(400).json({ error: 'Total size must be between 1 byte and 2 GB' });
-  }
   const kind = ['image', 'video', 'video_note', 'voice', 'audio', 'file', 'sticker'].includes(String(req.body.kind))
     ? String(req.body.kind)
     : 'file';
-  const mime = String((req.body && req.body.mime) || '').split(';')[0].trim().toLowerCase();
+  const total = Number(req.body && req.body.total);
+  const minimum = kind === 'file' ? 0 : 1;
+  if (!Number.isFinite(total) || total < minimum || total > CHUNK_MAX_TOTAL) {
+    return res.status(400).json({ error: 'Total size must be between ' + minimum + ' bytes and 2 GB' });
+  }
+  /* Match the single-shot route: playable kinds cannot be empty or truncated, while a plain
+     document may legitimately be a tiny text file. */
+  if (kind !== 'file' && total < 32) return res.status(400).json({ error: 'Upload too small' });
+  let mime = String((req.body && req.body.mime) || '').split(';')[0].trim().toLowerCase();
+  if (kind === 'file' && (!mime || mime === 'application/octet-stream')) mime = 'application/octet-stream';
   if (!mimeAllowed(kind, mime)) return res.status(415).json({ error: 'Unsupported ' + kind + ' type: ' + mime });
   /* The chunked route is the one used for large files, so it must honour the same per-kind
      ceiling as the single-shot route. Without this a client could stream a 2 GB video past the

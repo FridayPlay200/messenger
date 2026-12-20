@@ -26,6 +26,7 @@
     USE_FULL_SCREEN_INTENT            incoming call rings over the lock screen
     POST_NOTIFICATIONS                Android 13+ silently drops notifications without it
     VIBRATE                           incoming call vibration
+    RECEIVE_BOOT_COMPLETED            restart the closed-app call watcher after a reboot
     SCHEDULE_EXACT_ALARM              a scheduled message fires at the minute it was set for
     READ_MEDIA_IMAGES/VIDEO          attach a photo without the legacy storage permission
     READ_EXTERNAL_STORAGE             the same on Android 12 and older
@@ -62,6 +63,7 @@
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <!-- The in-app updater downloads the APK that matches the server and hands it to the
          system installer. This declaration is what makes the "install unknown apps" switch
@@ -194,6 +196,19 @@
             android:exported="false"
             android:foregroundServiceType="remoteMessaging"
             android:stopWithTask="false" />
+
+        <!-- A sticky foreground service survives a swipe-away but not a reboot. This receiver
+             hears the system's boot and package-replaced broadcasts and resumes the watcher
+             from its saved login, so calls still ring before the app is opened again. -->
+        <receiver
+            android:name=".CallWatchBootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
 
         <provider
             android:name="androidx.core.content.FileProvider"

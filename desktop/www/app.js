@@ -40,6 +40,7 @@
     authMode: 'login',
     uploading: 0,
     pending: [],
+    pendingCaption: '',
     previewReturn: false,
     call: null,
     localStream: null,
@@ -3239,7 +3240,6 @@
        draft is already saved server-side by the debounce, so the field starts empty and the
        new chat's draft is fetched below. */
     flushDraft();
-    const previous = S.activeId;
     S.activeId = id;
     S.reply = null;
     S.replyQuote = null;
@@ -3248,7 +3248,6 @@
     clearComposerContext();
     $('input').value = '';
     autosize();
-    if (previous && previous !== id) S.draftCache.delete(previous);
     document.body.classList.add('chat-open');
     $('empty').hidden = true;
     $('chat').hidden = false;
@@ -3579,12 +3578,14 @@
       const copy = document.createElement('button');
       copy.type = 'button';
       copy.className = 'code-copy';
-      copy.textContent = 'Copy';
+      /* Code blocks live inside the message bubble, which the DOM translator skips as user
+         content, so the button's own labels have to be translated where they are written. */
+      copy.textContent = tr('Copy');
       copy.addEventListener('click', (e) => {
         e.stopPropagation();
         const raw = code.textContent || '';
         (navigator.clipboard ? navigator.clipboard.writeText(raw) : Promise.reject())
-          .then(() => { copy.textContent = 'Copied'; setTimeout(() => { copy.textContent = 'Copy'; }, 1400); })
+          .then(() => { copy.textContent = tr('Copied'); setTimeout(() => { copy.textContent = tr('Copy'); }, 1400); })
           .catch(() => toast('Copy failed'));
       });
       pre.appendChild(copy);
@@ -4326,7 +4327,15 @@
         const chip = document.createElement('button');
         chip.type = 'button';
         chip.className = 'quiz-chip' + (i === correctIndex ? ' on' : '');
-        chip.textContent = input.value.trim() || 'Option ' + (i + 1);
+        /* The chip repeats what the author typed into the option field, so it is their text
+           and must never be run through the dictionary. Only the numbered fallback is UI. */
+        const typed = input.value.trim();
+        if (typed) {
+          chip.setAttribute('data-no-i18n', '');
+          chip.textContent = typed;
+        } else {
+          chip.textContent = tr('Option ' + (i + 1));
+        }
         chip.addEventListener('click', () => { correctIndex = i; paintCorrectChoices(); });
         correctWrap.appendChild(chip);
       });
@@ -4621,7 +4630,8 @@
           post.comments = (post.comments || 0) + 1;
           const node = document.querySelector('[data-id="' + post.id + '"] .msg-comments span');
           if (node) {
-            node.textContent = post.comments + (post.comments === 1 ? ' comment' : ' comments');
+            /* The comment counter sits inside the protected message bubble. */
+            node.textContent = tr(post.comments + (post.comments === 1 ? ' comment' : ' comments'));
           }
           state.messages = (state.messages || []).concat(res.message);
           renderDiscussion(state);
@@ -5991,6 +6001,7 @@
     meta.className = 'file-meta';
     const name = document.createElement('div');
     name.className = 'file-name';
+    name.setAttribute('data-no-i18n', '');
     name.textContent = media.name || tr('File');
     const size = document.createElement('div');
     size.className = 'file-size';
@@ -6005,12 +6016,7 @@
     dl.innerHTML = icon('download');
     dl.addEventListener('click', (e) => {
       e.stopPropagation();
-      const a = document.createElement('a');
-      a.href = '/media/' + media.id;
-      a.download = media.name || 'file';
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
+      downloadMedia('/media/' + media.id, media.name || 'file');
     });
 
     card.appendChild(ic);
@@ -6095,6 +6101,10 @@
     dl.download = media.name || 'file';
     dl.innerHTML = icon('download') + ' ' + esc(tr('Download'));
     dl.style.textDecoration = 'none';
+    dl.addEventListener('click', (e) => {
+      e.preventDefault();
+      downloadMedia(url, media.name || 'file');
+    });
     actions.appendChild(dl);
     actions.appendChild(button('Close', '', closeModal));
     card.appendChild(actions);
@@ -6240,7 +6250,10 @@
   }
 
   function openAttachmentPreview() {
-    if (!S.pending.length) return;
+    if (!S.pending.length) {
+      if (!$('modal').hidden) closeModal();
+      return;
+    }
     const card = document.createElement('div');
     const h2 = document.createElement('h2');
     h2.textContent = S.pending.length === 1 ? 'Send attachment' : 'Send ' + S.pending.length + ' attachments';
@@ -6289,6 +6302,11 @@
       remove.addEventListener('click', () => {
         S.pending = S.pending.filter((p) => p.id !== item.id);
         if (item.url) URL.revokeObjectURL(item.url);
+        if (!S.pending.length) {
+          S.pendingCaption = '';
+          closeModal();
+          return;
+        }
         openAttachmentPreview();
       });
       row.appendChild(thumb);
@@ -6305,13 +6323,17 @@
     caption.maxLength = 4000;
     caption.rows = 2;
     const previous = $('previewCaption');
-    if (previous) caption.value = previous.value;
+    caption.value = previous ? previous.value : S.pendingCaption;
+    caption.addEventListener('input', () => { S.pendingCaption = caption.value; });
     card.appendChild(caption);
 
     /* View-once applies to the attachment, so it belongs on the preview card, not in the
        attach sheet. Turning it on for text-only messages is meaningless and is refused
        server-side anyway. */
     const onceOnly = S.pending.every((p) => p.kind === 'image' || p.kind === 'video');
+    const hasVisual = S.pending.some((p) => p.kind === 'image' || p.kind === 'video');
+    if (!onceOnly) COMPOSER.viewOnce = false;
+    if (!hasVisual) COMPOSER.spoiler = false;
     if (onceOnly && S.pending.length) {
       const onceRow = document.createElement('label');
       onceRow.className = 'check';
@@ -6327,7 +6349,7 @@
 
     /* Spoiler: the attachment arrives blurred and is revealed with a tap. Only visual media
        can be spoiled; blurring a PDF makes no sense. */
-    if (S.pending.some((p) => p.kind === 'image' || p.kind === 'video')) {
+    if (hasVisual) {
       const spRow = document.createElement('label');
       spRow.className = 'check';
       spRow.style.margin = '0 0 8px';
@@ -6347,8 +6369,7 @@
     spacer.className = 'spacer';
     const cancel = button('Cancel', '', () => {
       closeModal();
-      S.pending.forEach((p) => { if (p.url) URL.revokeObjectURL(p.url); });
-      S.pending = [];
+      cancelPending();
     });
     const send = button('Send', 'primary', sendPending);
     actions.appendChild(more);
@@ -6358,6 +6379,8 @@
     card.appendChild(actions);
 
     openModal(card);
+    /* Clearing is handled here for every dismissal path (Cancel, Escape, backdrop). */
+    modalCancel = cancelPending;
     setTimeout(() => caption.focus(), 80);
   }
 
@@ -6464,13 +6487,13 @@
     const chatId = S.activeId;
     if (!chatId) return toast('Open a chat first');
     const label = kind === 'video_note' ? 'Video message' : kind === 'voice' ? 'Voice message' : 'File';
-    const pendingRow = showOutgoingPlaceholder(label);
+    const pendingRow = showOutgoingPlaceholder(kind, name || tr('File'));
     S.uploading += 1;
     try {
       const media = await uploadMedia(blob, kind, name, extra);
       await sendMediaMessage(media, kind === 'voice' ? 'voice' : kind === 'video_note' ? 'video_note' : kind, '', null, chatId, opts || null);
     } catch (err) {
-      toast(label + ': ' + (err.message || 'upload failed'));
+      toast(tr(label) + ': ' + tr(err.message || 'upload failed'));
     } finally {
       S.uploading -= 1;
       removeOutgoingPlaceholder(pendingRow);
@@ -6479,13 +6502,31 @@
 
   /* A tiny "Uploading…" bubble so a slow 3G upload is visibly in progress instead of looking
      like the message vanished. It is removed as soon as the real message arrives. */
-  function showOutgoingPlaceholder(label) {
+  function showOutgoingPlaceholder(kind, name) {
     const inner = $('messagesInner');
     if (!inner) return null;
     const row = document.createElement('div');
     row.className = 'msg out pending-upload';
-    row.innerHTML = '<div class="bubble"><span class="spin"></span> Uploading ' +
-      esc(label.toLowerCase()) + '…</div>';
+    const bubble = document.createElement('div');
+    bubble.className = 'bubble';
+    const spin = document.createElement('span');
+    spin.className = 'spin';
+    bubble.appendChild(spin);
+    /* The bubble is skipped by the DOM translator as message content, so the status label
+       has to be localized explicitly; a file name is user content and stays untouched. */
+    let status = 'Uploading…';
+    if (kind === 'image') status = 'Uploading photo…';
+    else if (kind === 'video') status = 'Uploading video…';
+    const label = document.createElement('span');
+    label.textContent = ' ' + tr(status);
+    bubble.appendChild(label);
+    if (kind !== 'image' && kind !== 'video' && name) {
+      const fileName = document.createElement('span');
+      fileName.setAttribute('data-no-i18n', '');
+      fileName.textContent = ' ' + name;
+      bubble.appendChild(fileName);
+    }
+    row.appendChild(bubble);
     inner.appendChild(row);
     $('messages').scrollTop = $('messages').scrollHeight;
     return row;
@@ -6500,6 +6541,7 @@
     const captionEl = $('previewCaption');
     const caption = captionEl ? captionEl.value.trim() : '';
     const reply = S.reply;
+    const replyQuote = S.replyQuote;
     /* Captured before the loop clears composer state: every attachment in one batch keeps
        the flags that were on the preview card when Send was tapped. The schedule time is
        read once here, so the whole album is parked for the same instant instead of the first
@@ -6521,6 +6563,9 @@
     const visual = items.filter((it) => it.kind === 'image' || it.kind === 'video');
     const albumId = visual.length > 1 ? 'alb-' + uid() : null;
     let captionUsed = false;
+    let replyUsed = false;
+    const failed = [];
+    let firstError = '';
 
     S.uploading += items.length;
     for (let i = 0; i < items.length; i += 1) {
@@ -6536,7 +6581,8 @@
       };
       let type = kind;
       const isVisual = kind === 'image' || kind === 'video';
-      const row = showOutgoingPlaceholder(kind === 'image' ? 'Photo' : kind === 'video' ? 'Video' : (name || 'File'));
+      const row = showOutgoingPlaceholder(kind, name || tr('File'));
+      let sent = false;
       try {
         if (kind === 'image' && item.file.type !== 'image/gif' && /^image\/(png|jpeg|webp|avif)$/.test(item.file.type)) {
           try {
@@ -6554,25 +6600,62 @@
           type = 'file';
         }
         if (kind === 'audio') type = 'audio';
-        /* The caption rides on the first item; repeating it under every photo of an album
-           would print it four times. */
+        /* The caption and reply ride on the first item; repeating them under every photo of an
+           album would print them four times. They are only consumed once the message really
+           arrived, so a failed first item leaves them for the retry. */
         const text = !captionUsed && caption ? caption : '';
-        if (text) captionUsed = true;
+        const replyTo = !replyUsed && reply ? reply.id : null;
         const media = await uploadChunked(blob, kind, name, Object.assign({}, extra, {
           onProgress: (ratio) => paintUploadRing(row, ratio),
         }), chatId);
-        await sendMediaMessage(media, type, text, text && reply ? reply.id : null, chatId,
-          Object.assign({}, flags, { albumId: isVisual ? albumId : null }));
+        await sendMediaMessage(media, type, text, replyTo, chatId,
+          Object.assign({}, flags, {
+            albumId: isVisual ? albumId : null,
+            viewOnce: isVisual && !!flags.viewOnce,
+            spoiler: isVisual && !!flags.spoiler,
+          }));
+        if (text) captionUsed = true;
+        if (replyTo) replyUsed = true;
+        sent = true;
       } catch (err) {
-        toast((item.name || 'File') + ': ' + (err.message || 'Upload failed'));
+        failed.push(item);
+        if (!firstError) firstError = err.message || 'Upload failed';
       } finally {
-        if (item.url) URL.revokeObjectURL(item.url);
+        if (sent && item.url) URL.revokeObjectURL(item.url);
         removeOutgoingPlaceholder(row);
         S.uploading -= 1;
       }
     }
+    if (failed.length) {
+      if (S.activeId === chatId) {
+        /* Put the failed attachments back into a fresh preview so Fix/Retry is possible. A
+           caption or reply that already rode on a delivered attachment is not repeated; the
+           send flags are restored so the retry keeps silent/view-once/spoiler choices. */
+        S.pendingCaption = captionUsed ? '' : caption;
+        COMPOSER.viewOnce = !!flags.viewOnce;
+        COMPOSER.spoiler = !!flags.spoiler;
+        COMPOSER.silent = !!flags.silent;
+        $('sendBtn').classList.toggle('silent', COMPOSER.silent);
+        if (!$('sendBtn').classList.contains('effect')) {
+          $('sendBtn').title = tr(COMPOSER.silent ? 'Silent send — no sound' : 'Send (hold to pick an effect)');
+        }
+        if (!replyUsed && reply && !S.reply && !S.editing) {
+          S.reply = reply;
+          S.replyQuote = replyQuote;
+          showComposerContext();
+        }
+        S.pending = failed.concat(S.pending);
+        openAttachmentPreview();
+      } else {
+        failed.forEach((it) => { if (it.url) URL.revokeObjectURL(it.url); });
+      }
+      const failedName = failed[0].name || tr('File');
+      toast(failedName + ': ' + tr(firstError) + (failed.length > 1 ? ' (+' + (failed.length - 1) + ')' : ''));
+      return;
+    }
+    S.pendingCaption = '';
     toast(scheduled
-      ? 'Scheduled for ' + new Date(flags.scheduledAt).toLocaleString()
+      ? tr('Scheduled for') + ' ' + new Date(flags.scheduledAt).toLocaleString(uiLocale())
       : (items.length === 1 ? 'Sent' : 'Sent ' + items.length + ' attachments'));
   }
 
@@ -6679,6 +6762,8 @@
     /* Local copy first: a draft typed with no network must survive the app being closed,
        and the server copy is only a convenience for the other devices. */
     if (window.NestDB) window.NestDB.saveDraft(chatId, text).catch(() => {});
+    if (text.trim()) S.draftCache.set(chatId, { chatId, text, replyTo: S.reply ? S.reply.id : null });
+    else S.draftCache.delete(chatId);
     clearTimeout(draftTimer);
     draftPending = { chatId, text };
     if (!text.trim()) {
@@ -6703,22 +6788,26 @@
   }
 
   /* Drafts are cached per chat for the session so flipping between two chats does not cost a
-     round trip each time. The cache is only ever filled from the server. */
+     round trip each time. Local typing updates the cache immediately; on the first open the
+     server copy wins, and when offline (or when the server has no draft) the IndexedDB copy
+     written while typing is used instead. */
   async function applyDraft(chatId) {
     try {
       let draft = S.draftCache.get(chatId);
       if (draft === undefined) {
-        const data = await api('/api/drafts');
-        for (const d of data.drafts || []) S.draftCache.set(d.chatId, d);
+        try {
+          const data = await api('/api/drafts');
+          for (const d of data.drafts || []) {
+            if (!S.draftCache.has(d.chatId)) S.draftCache.set(d.chatId, d);
+          }
+        } catch (err) { /* offline: fall through to the local copy */ }
         draft = S.draftCache.get(chatId) || null;
-        /* The server copy wins when it exists; otherwise fall back to the local one that was
-           written while offline. */
         if (!draft && window.NestDB) {
           const local = await window.NestDB.loadDraft(chatId).catch(() => '');
           if (local) draft = { chatId, text: local };
         }
-        if (S.activeId !== chatId) return;
       }
+      if (S.activeId !== chatId) return;
       const ta = $('input');
       if (!draft || !draft.text || (ta.value && ta.value.trim())) return;
       ta.value = draft.text;
@@ -6779,22 +6868,6 @@
   /* A draft is cloud state, so it is fetched when the chat opens rather than with the chat
      list. If the local field already has text (the user started typing during the fetch), the
      local text wins: never overwrite what someone is actively writing. */
-  async function applyDraft(chatId) {
-    try {
-      const data = await api('/api/drafts');
-      if (S.activeId !== chatId) return;
-      const draft = (data.drafts || []).find((d) => d.chatId === chatId);
-      const ta = $('input');
-      if (!draft || !draft.text || (ta.value && ta.value.trim())) return;
-      ta.value = draft.text;
-      autosize();
-      if (!S.reply && draft.replyTo) {
-        const arr = S.messages.get(chatId) || [];
-        const target = arr.find((m) => Number(m.id) === Number(draft.replyTo));
-        if (target) startReply(target);
-      }
-    } catch (err) { /* a missing draft is not an error worth showing */ }
-  }
 
   /* Long-press on Send opens the effect picker; a tap sends normally. The timer is what tells
      the two apart, and the click that follows a long press is swallowed once. */
@@ -7091,7 +7164,7 @@
           }),
         });
         removeFromLocal(temp.id);
-        toast('Scheduled for ' + new Date(scheduledAt).toLocaleString());
+        toast('Scheduled for ' + new Date(scheduledAt).toLocaleString(uiLocale()));
       } catch (err) {
         removeFromLocal(temp.id);
         toast(err.message);
@@ -7996,6 +8069,7 @@
       const cell = document.createElement('button');
       cell.type = 'button';
       cell.className = 'sticker-cell';
+      cell.setAttribute('data-no-i18n', '');
       cell.title = sticker.emoji;
       if (sticker.url) {
         if (/^video\//.test(sticker.mime || '')) {
@@ -11271,14 +11345,19 @@
         head.classList.remove('has-card');
       }
     };
+    const COLOUR_LABELS = {
+      blue: 'Blue', violet: 'Violet', green: 'Green', rose: 'Rose', amber: 'Amber',
+      graphite: 'Graphite', crimson: 'Crimson', teal: 'Teal', plum: 'Plum', slate: 'Slate',
+    };
     for (const [id, hex] of Object.entries(CARD_COLORS)) {
       const sw = document.createElement('button');
       sw.type = 'button';
       sw.className = 'swatch';
       sw.dataset.color = id;
       sw.style.background = hex;
-      sw.title = id;
-      sw.setAttribute('aria-label', 'Profile colour ' + id);
+      const colourName = tr(COLOUR_LABELS[id] || id);
+      sw.title = colourName;
+      sw.setAttribute('aria-label', tr('Profile colour') + ' ' + colourName);
       sw.addEventListener('click', async () => {
         pickedColor = pickedColor === id ? null : id;
         applyColourPreview();
@@ -11305,12 +11384,15 @@
       for (const b of patternButtons) b.classList.toggle('active', b.dataset.pattern === pickedPattern);
       applyColourPreview();
     };
+    const PATTERN_LABELS = {
+      none: 'None', waves: 'Waves', dots: 'Dots', grid: 'Grid', rings: 'Rings', diagonal: 'Diagonal',
+    };
     for (const id of ['none', 'waves', 'dots', 'grid', 'rings', 'diagonal']) {
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'pattern-chip';
       b.dataset.pattern = id;
-      b.textContent = id;
+      b.textContent = tr(PATTERN_LABELS[id]);
       b.addEventListener('click', async () => {
         pickedPattern = id;
         applyPatternPreview();
@@ -11382,18 +11464,24 @@
     const badgeRow = document.createElement('div');
     badgeRow.className = 'card-colours';
     const BADGES = [['star', '⭐'], ['crown', '👑'], ['heart', '❤️'], ['shield', '🛡️'], ['spark', '✨'], ['moon', '🌙']];
+    const BADGE_NAMES = { star: 'Star', crown: 'Crown', heart: 'Heart', shield: 'Shield', spark: 'Spark', moon: 'Moon' };
     for (const [id, glyph] of BADGES) {
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'pattern-chip' + (S.me.badge === id ? ' active' : '');
+      b.dataset.badge = id;
       b.textContent = glyph;
-      b.title = id;
+      /* The title and aria-label are UI text and get translated, so the active state is tracked
+         by data-badge rather than by comparing the (possibly translated) title. */
+      const badgeName = tr(BADGE_NAMES[id] || id);
+      b.title = badgeName;
+      b.setAttribute('aria-label', badgeName);
       b.addEventListener('click', async () => {
         const next = S.me.badge === id ? null : id;
         try {
           const data = await api('/api/me', { method: 'PATCH', body: JSON.stringify({ badge: next }) });
           S.me = data.user;
-          badgeRow.querySelectorAll('button').forEach((x) => x.classList.toggle('active', x.title === S.me.badge));
+          badgeRow.querySelectorAll('button').forEach((x) => x.classList.toggle('active', x.dataset.badge === S.me.badge));
           renderChatList(true);
           toast(next ? 'Badge set' : 'Badge cleared');
         } catch (err) { toast(err.message); }
@@ -11607,7 +11695,9 @@
       if (track.name) title.setAttribute('data-no-i18n', '');
       else title.removeAttribute('data-no-i18n');
     }
-    const who = track.displayName ? tr(track.displayName + "'s profile") : tr('Profile track');
+    const who = track.own ? tr('Your profile')
+      : track.displayName ? tr('Profile') + ': ' + track.displayName : tr('Profile track');
+    if (sub) sub.setAttribute('data-no-i18n', '');
     const label = track.duration ? who + ' · ' + fmtTrackTime(track.duration) : who;
     if (sub && sub.dataset.label !== label) {
       sub.dataset.label = label;
@@ -11625,8 +11715,9 @@
     fill.style.width = d ? Math.min(100, (audio.currentTime / d) * 100) + '%' : '0%';
   }
 
-  /* The small player inside a profile: title, artist line and a play/pause button. */
-  function buildTrackBar(track, owner) {
+  /* The small player inside a profile: title, artist line and a play/pause button. `own` is a
+     separate flag, not a "You" display name: someone can actually be called "You". */
+  function buildTrackBar(track, owner, own) {
     const wrap = document.createElement('div');
     wrap.className = 'profile-track';
     const play = document.createElement('button');
@@ -11641,13 +11732,15 @@
     t.textContent = track.name || tr('Pinned track');
     const sub = document.createElement('div');
     sub.className = 'pt-sub';
-    sub.textContent = tr(owner ? owner + ' · profile music' : 'Profile music');
+    sub.setAttribute('data-no-i18n', '');
+    sub.textContent = own ? tr('You · profile music')
+      : owner ? owner + ' · ' + tr('profile music') : tr('Profile music');
     meta.appendChild(t);
     meta.appendChild(sub);
     play.addEventListener('click', () => {
       const same = S.miniTrack && S.miniTrack.id === track.id;
       if (same) toggleMiniPlay();
-      else playTrack(Object.assign({}, track, { displayName: owner }));
+      else playTrack(Object.assign({}, track, { displayName: owner, own: !!own }));
       setIcon(play, S.miniPlaying && S.miniTrack && S.miniTrack.id === track.id ? 'pause' : 'play');
     });
     wrap.appendChild(play);
@@ -11665,7 +11758,7 @@
     wrap.appendChild(label);
 
     const current = S.me && S.me.pinnedTrack;
-    if (current) wrap.appendChild(buildTrackBar(current, 'You'));
+    if (current) wrap.appendChild(buildTrackBar(current, null, true));
 
     const row = document.createElement('div');
     row.className = 'actions';
@@ -13117,9 +13210,11 @@
   }
 
   function outputLabel(d) {
+    /* A real device name comes from the OS/Bluetooth and is shown verbatim; the two fallbacks
+       are our own labels, so they follow the interface language. */
     if (d.label) return d.label;
-    if (!d.deviceId || d.deviceId === 'default') return 'System default';
-    return 'Audio device';
+    if (!d.deviceId || d.deviceId === 'default') return tr('System default');
+    return tr('Audio device');
   }
 
   function renderOutputSheet() {
@@ -13193,14 +13288,15 @@
         b.type = 'button';
         if ((S.outputDeviceId || '') === route.deviceId) b.className = 'sel';
         b.innerHTML = icon(route.icon) + '<span></span>';
-        b.querySelector('span').textContent = route.label;
+        /* These four routes are the app's own labels, not hardware names, so they translate. */
+        b.querySelector('span').textContent = tr(route.label);
         b.addEventListener('click', async () => {
           const res = await nativeAudioRoute(route.deviceId.slice(7));
           if (res && res.applied === false) return toast('The phone refused that route');
           S.outputDeviceId = route.deviceId;
           rememberOutput(route.deviceId);
           renderNativeOutputSheet();
-          toast('Audio: ' + route.label);
+          toast('Audio: ' + tr(route.label));
           closeOutputSheet();
         });
         sheet.appendChild(b);
@@ -14436,7 +14532,7 @@
           if (cb.checked) chosen.add(s.id); else chosen.delete(s.id);
         });
         label.appendChild(cb);
-        label.appendChild(document.createTextNode(' Story from ' + new Date(s.createdAt).toLocaleString()));
+        label.appendChild(document.createTextNode(' Story from ' + new Date(s.createdAt).toLocaleString(uiLocale())));
         pick.appendChild(label);
       }
       card.appendChild(pick);
@@ -14500,7 +14596,7 @@
       const general = document.createElement('button');
       general.type = 'button';
       general.className = 'topic-row';
-      general.innerHTML = '<span class="topic-icon">💬</span><span class="topic-title">General</span>';
+      general.innerHTML = '<span class="topic-icon">💬</span><span class="topic-title">' + esc(tr('General')) + '</span>';
       general.addEventListener('click', () => {
         S.activeTopic = null;
         closeModal();
@@ -15234,6 +15330,10 @@
     image: '#3390ec', video: '#8b7cf6', voice: '#4fce7a', audio: '#f0a341',
     file: '#7f91a3', sticker: '#ef5da8', video_note: '#5ac8d8',
   };
+  const STORAGE_LABELS = {
+    image: 'Photos', video: 'Videos', voice: 'Voice', audio: 'Audio',
+    file: 'Files', sticker: 'Stickers', video_note: 'Video messages',
+  };
 
   async function openStorage() {
     let data;
@@ -15257,7 +15357,9 @@
       const dot = document.createElement('b');
       dot.style.background = STORAGE_COLORS[kind] || '#7f91a3';
       item.appendChild(dot);
-      item.appendChild(document.createTextNode(kind + ' · ' + fmtSize(info.bytes) + ' (' + info.count + ')'));
+      item.appendChild(document.createTextNode(
+        tr(STORAGE_LABELS[kind] || kind) + ' · ' + tr(fmtSize(info.bytes)) + ' (' + info.count + ')'
+      ));
       legend.appendChild(item);
     }
     card.appendChild(bar);
@@ -15930,6 +16032,7 @@
         const b = document.createElement('button');
         b.type = 'button';
         b.className = 'sticker-cell';
+        b.setAttribute('data-no-i18n', '');
         b.title = ':' + e.shortcode + ':';
         const img = document.createElement('img');
         img.src = e.url;
@@ -16173,6 +16276,7 @@
   function cancelPending() {
     S.pending.forEach((p) => { if (p.url) URL.revokeObjectURL(p.url); });
     S.pending = [];
+    S.pendingCaption = '';
   }
 
   /* The real visible rectangle, not `100vh`. Three different things move it:

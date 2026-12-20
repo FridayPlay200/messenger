@@ -79,6 +79,103 @@ ok('the page retried the slice', puts >= 3, 'PUTs=' + puts);
 const seenByPeer = (await call('GET', '/api/chats/' + dm.id + '/messages?limit=10', undefined, B.token)).d.messages || [];
 ok('the peer receives the file message', seenByPeer.some((m) => m.id === (sent && sent.id)),
   'messages=' + seenByPeer.length);
+
+const history = async () => (await call('GET', '/api/chats/' + dm.id + '/messages?limit=50', undefined, A.token)).d.messages || [];
+const waitForFile = async (name, timeout = 15000) => {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const found = (await history()).find((m) => m.type === 'file' && m.media && m.media.name === name);
+    if (found) return found;
+    await page.waitForTimeout(250);
+  }
+  return null;
+};
+const sendFromPreview = async (file) => {
+  await page.setInputFiles('#fileInput', file);
+  await page.waitForSelector('.preview-actions button.primary', { timeout: 5000 });
+  await page.click('.preview-actions button.primary');
+};
+
+console.log('\n== ordinary small and generic files send ==');
+await sendFromPreview({ name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('hello file') });
+const tiny = await waitForFile('notes.txt');
+ok('a 10-byte text file uploads and is stored', !!tiny && tiny.media.size === 10,
+  tiny ? 'size=' + tiny.media.size + ' mime=' + tiny.media.mime : 'no message');
+ok('the file card shows its name without translating it',
+  await page.locator('.file-name', { hasText: 'notes.txt' }).count() > 0);
+
+await sendFromPreview({ name: 'data.bin', mimeType: 'application/octet-stream', buffer: Buffer.from([1, 2, 3]) });
+const generic = await waitForFile('data.bin');
+ok('an application/octet-stream file is accepted', !!generic && generic.media.size === 3,
+  generic ? 'size=' + generic.media.size + ' mime=' + generic.media.mime : 'no message');
+
+await sendFromPreview({ name: 'empty.txt', mimeType: 'text/plain', buffer: Buffer.alloc(0) });
+const empty = await waitForFile('empty.txt');
+ok('an empty document is accepted as a file', !!empty && empty.media.size === 0,
+  empty ? 'size=' + empty.media.size : 'no message');
+
+console.log('\n== removing the last attachment closes the preview ==');
+await page.setInputFiles('#fileInput', {
+  name: 'solo.txt',
+  mimeType: 'text/plain',
+  buffer: Buffer.from('solo attachment'),
+});
+await page.waitForSelector('.preview-remove', { timeout: 5000 });
+await page.click('.preview-remove');
+await page.waitForTimeout(300);
+const afterRemove = await page.evaluate(() => ({
+  hidden: document.getElementById('modal').hidden,
+  items: document.querySelectorAll('.preview-item').length,
+}));
+ok('the preview modal closes when the last item is removed',
+  afterRemove.hidden && afterRemove.items === 0, JSON.stringify(afterRemove));
+ok('the removed file was not sent', !(await history()).some((m) => m.media && m.media.name === 'solo.txt'));
+
+console.log('\n== a failed upload reports the failure and can be retried ==');
+let failOnce = true;
+await page.route('**/api/chats/*/upload*', async (route) => {
+  if (failOnce && decodeURIComponent(route.request().url()).includes('name=fail.txt')) {
+    failOnce = false;
+    await route.fulfill({
+      status: 500,
+      contentType: 'application/json',
+      body: JSON.stringify({ error: 'Upload failed' }),
+    });
+    return;
+  }
+  await route.continue();
+});
+await page.setInputFiles('#fileInput', {
+  name: 'fail.txt',
+  mimeType: 'text/plain',
+  buffer: Buffer.from('this one fails once'),
+});
+await page.waitForSelector('.preview-actions button.primary', { timeout: 5000 });
+await page.fill('#previewCaption', 'keep this caption');
+await page.waitForTimeout(100);
+await page.click('.preview-actions button.primary');
+await page.waitForFunction(() => {
+  const modal = document.getElementById('modal');
+  const names = Array.from(document.querySelectorAll('.preview-name')).map((el) => el.textContent);
+  return !modal.hidden && names.includes('fail.txt');
+}, null, { timeout: 8000 });
+const failedState = await page.evaluate(() => ({
+  toast: document.getElementById('toast').textContent,
+  caption: document.getElementById('previewCaption') ? document.getElementById('previewCaption').value : '',
+  placeholders: document.querySelectorAll('.pending-upload').length,
+}));
+ok('the failure toast names the file and does not claim it was sent',
+  failedState.toast.includes('fail.txt') && failedState.toast !== 'Sent' && failedState.toast !== 'Отправлено',
+  failedState.toast);
+ok('the failed attachment returns to the preview with its caption',
+  failedState.caption === 'keep this caption', JSON.stringify(failedState));
+ok('the failed upload left no message behind',
+  !(await history()).some((m) => m.media && m.media.name === 'fail.txt'));
+await page.click('.preview-actions button.primary');
+const retried = await waitForFile('fail.txt');
+ok('retrying the same attachment succeeds', !!retried, retried ? 'id=' + retried.id : 'no message');
+await page.unroute('**/api/chats/*/upload*');
+
 ok('no page errors', errors.length === 0, errors.join(' | '));
 
 await browser.close();

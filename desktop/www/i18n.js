@@ -35,7 +35,6 @@
     'Create account': 'Создать аккаунт',
     'Decline': 'Отклонить',
     'Delete': 'Удалить',
-    'Display name': 'Отображаемое имя',
     'Drop files to send': 'Перетащите файлы, чтобы отправить',
     'Edit': 'Изменить',
     'Emoji': 'Эмодзи',
@@ -57,7 +56,6 @@
     'Message': 'Сообщение',
     'Monospace': 'Моноширинный',
     'New chat': 'Новый чат',
-    'New pack': 'Новый набор',
     'New version — reload': 'Новая версия — перезагрузить',
     'Next story': 'Следующая история',
     'Optional': 'Необязательно',
@@ -166,7 +164,6 @@
     'Current password': 'Текущий пароль',
     'Dark': 'Тёмная',
     'Default': 'По умолчанию',
-    'Display name': 'Отображаемое имя',
     'Done': 'Готово',
     'Dusk': 'Сумерки',
     'Family': 'Семья',
@@ -222,7 +219,26 @@
     'Play a test tone': 'Воспроизвести тестовый сигнал',
     'Privacy': 'Приватность',
     'Profile colour': 'Цвет профиля',
+    'Green': 'Зелёный',
+    'Crimson': 'Багровый',
+    'Teal': 'Бирюзовый',
+    'Plum': 'Сливовый',
+    'Slate': 'Сланцевый',
+    'Waves': 'Волны',
+    'Dots': 'Точки',
+    'Grid': 'Сетка',
+    'Rings': 'Кольца',
+    'Diagonal': 'Диагональ',
     'Profile music': 'Музыка профиля',
+    'profile music': 'музыка профиля',
+    'Star': 'Звезда',
+    'Crown': 'Корона',
+    'Heart': 'Сердце',
+    'Shield': 'Щит',
+    'Spark': 'Искра',
+    'Moon': 'Луна',
+    'Video messages': 'Видеосообщения',
+    'Your profile': 'Ваш профиль',
     'Profile music removed': 'Музыка профиля удалена',
     'Profile music updated': 'Музыка профиля обновлена',
     'Profile photo': 'Фото профиля',
@@ -345,7 +361,7 @@
     'Drag to move, pinch or scroll to zoom.': 'Перетаскивайте, чтобы двигать; щипок или прокрутка — масштаб.',
     'Drag to reposition · scroll to zoom': 'Перетащите, чтобы сдвинуть · прокрутите для масштаба',
     'Draw': 'Рисовать',
-    'Earpiece': 'Динамик',
+    'Earpiece': 'Телефонная трубка',
     'Edit folder': 'Изменить папку',
     'Edit message': 'Изменить сообщение',
     'Edit photo': 'Изменить фото',
@@ -439,7 +455,6 @@
     'New highlight from chosen stories': 'Новая подборка из выбранных историй',
     'New link': 'Новая ссылка',
     'New message': 'Новое сообщение',
-    'New pack': 'Новый набор',
     'New sticker pack': 'Новый набор стикеров',
     'New topic': 'Новая тема',
     'New version — update': 'Новая версия — обновить',
@@ -547,7 +562,6 @@
     'Recording too short': 'Запись слишком короткая',
     'Remove': 'Удалить',
     'Replace track': 'Заменить трек',
-    'Reply sent': 'Ответ отправлен',
     'Request sent': 'Запрос отправлен',
     'Requires approval': 'Требует одобрения',
     'Reset': 'Сбросить',
@@ -634,6 +648,9 @@
     'Topics off': 'Темы выкл.',
     'Topics on': 'Темы вкл.',
     'Total size must be between 1 byte and 2 GB': 'Общий размер должен быть от 1 байта до 2 ГБ',
+    'Total size must be between 0 bytes and 2 GB': 'Общий размер должен быть от 0 байт до 2 ГБ',
+    'Uploading photo…': 'Загрузка фото…',
+    'Uploading video…': 'Загрузка видео…',
     'Track must be under 20 MB': 'Трек должен быть меньше 20 МБ',
     'Transcribe': 'Расшифровать',
     'Transcribe again': 'Расшифровать снова',
@@ -682,6 +699,7 @@
     'Yes': 'Да',
     'You': 'Вы',
     'You:': 'Вы:',
+    'You · profile music': 'Вы · музыка профиля',
     'You will join this chat.': 'Вы присоединитесь к этому чату.',
 
     /* ---------------- update flow ---------------- */
@@ -689,7 +707,6 @@
     'Checking for the update…': 'Проверка обновления…',
     'Could not check for the update — opening the downloads page': 'Не удалось проверить обновление — открываем страницу загрузок',
     'Could not start the update — opening the downloads page': 'Не удалось начать обновление — открываем страницу загрузок',
-    'Downloading update…': 'Загрузка обновления…',
 
     /* ---------------- common server errors ---------------- */
     'Admins only': 'Только для админов',
@@ -1026,11 +1043,13 @@
   };
 
   var RULES = [
+    /* A person can be called "You", so these never special-case that display name. The own
+       profile uses the explicit key "Your profile" where the app knows it is the viewer. */
     [/^(.+)'s profile · (.+)$/, function (m) {
-      return (m[1] === 'You' ? 'Ваш профиль' : 'Профиль: ' + m[1]) + ' · ' + m[2];
+      return 'Профиль: ' + m[1] + ' · ' + translateText(m[2]);
     }],
     [/^(.+)'s profile$/, function (m) {
-      return m[1] === 'You' ? 'Ваш профиль' : 'Профиль: ' + m[1];
+      return 'Профиль: ' + m[1];
     }],
     [/^Reply to (.+)$/, function (m) { return 'Ответ: ' + m[1]; }],
     [/^Shared by (.+)$/, function (m) { return 'Поделился(ась): ' + m[1]; }],
@@ -1091,8 +1110,10 @@
     }],
     [/^Transcription failed: (.+)$/, function (m) { return 'Не удалось распознать: ' + translateText(m[1]); }],
     [/^HTTP (\d+)$/, function (m) { return 'Ошибка HTTP ' + m[1]; }],
-    [/^Audio: (.+) disconnected$/, function (m) { return 'Аудио: ' + translateText(m[1]) + ' отключён'; }],
-    [/^Audio: (.+)$/, function (m) { return 'Аудио: ' + translateText(m[1]); }],
+    /* A device label comes from the browser or the person who named their Bluetooth headset,
+       so it is never translated; only the surrounding status words are interface text. */
+    [/^Audio: (.+) disconnected$/, function (m) { return 'Аудио: ' + m[1] + ' отключён'; }],
+    [/^Audio: (.+)$/, function (m) { return 'Аудио: ' + m[1]; }],
     [/^(\d+) on the call · (.+)$/, function (m) {
       return m[1] + ' в звонке · ' + translateText(m[2]);
     }],
@@ -1125,7 +1146,7 @@
       return m[1] + ' · был(а) в сети ' + translateText(m[2]);
     }],
     [/^(.+) · profile music$/, function (m) {
-      return (m[1] === 'You' ? 'Вы' : m[1]) + ' · музыка профиля';
+      return m[1] + ' · музыка профиля';
     }],
     [/^🔒 secret · (.+)$/, function (m) { return '🔒 секретный · ' + translateText(m[1]); }],
     [/^(.+) effect — send now$/, function (m) {
@@ -1262,11 +1283,14 @@
      message that says "Delete" must stay a message; a caption must keep its author's words. */
   var USER_CONTENT = [
     '.bubble', '.msg-text', '.msg-media', '.msg-comments', '.album-grid',
-    '.ci-name', '.ci-title', '.ci-preview', '.avatar', '.profile-name', '.profile-bio',
-    '.story-caption', '.story-author', '.story-label', '.sv-caption', '#svCaption',
-    '.sv-poll-q', '.sv-poll-opt span', '.poll-question', '.poll-option',
-    '.comment-text', '.comment-author', '.sv-name', '#svName', '.media-name',
-    '.msg-name', '.discussion-name', '.call-reaction-who', '.tile-name', '.audio-title',
+    '.ci-title', '.ci-preview', '.avatar', '.profile-name', '.profile-bio',
+    '.profile-status', '.profile-birthday', '.story-label', '.sv-caption', '#svCaption',
+    '.sv-poll-q', '.sv-poll-opt', '.sv-poll-opt span',
+    '.poll', '.poll-q', '.poll-opt', '.poll-label', '.poll-note',
+    '.sv-name', '#svName', '.msg-name', '.reply-quote', '.reply-quote-part', '.fw', '.quote',
+    '.file-name', '.preview-name', '.audio-title', '.mg-title', '.mini-title', '.mini-sub',
+    '.pt-title', '.pt-sub', '.topic-title', '.link-row',
+    '.discussion-name', '.call-reaction-who', '.tile-name',
     '.li-title', '.li-sub', '.chat-title', '#replyText', '.transcribe-out',
     '.pip-name', '.call-name', '.discussion-post-text', '.discussion-text',
     '[data-no-i18n]'

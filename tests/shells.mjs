@@ -119,6 +119,11 @@ if (!jar) {
       /android\.permission\.FOREGROUND_SERVICE_REMOTE_MESSAGING/.test(manifest) &&
       /android:name="\.CallWatchService"/.test(manifest) &&
       /android:foregroundServiceType="remoteMessaging"/.test(manifest));
+    /* A reboot stops sticky services until something starts them again. */
+    ok('the background call watcher restarts after boot',
+      /android\.permission\.RECEIVE_BOOT_COMPLETED/.test(manifest) &&
+      /android:name="\.CallWatchBootReceiver"/.test(manifest) &&
+      /android\.intent\.action\.BOOT_COMPLETED/.test(manifest));
   } finally {
     rmSync(out, { recursive: true, force: true });
   }
