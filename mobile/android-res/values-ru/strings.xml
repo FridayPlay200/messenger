@@ -23,4 +23,11 @@
     <string name="nest_call_service_channel_desc">Не даёт звонку оборваться, пока вы пользуетесь другим приложением</string>
     <string name="nest_call_in_progress">Идёт звонок</string>
     <string name="nest_call_default">Звонок в Nest</string>
+    <string name="nest_update_title">Обновление Nest</string>
+    <string name="nest_update_desc">Загрузка новой версии</string>
+    <string name="nest_update_unavailable">Загрузка обновления недоступна</string>
+    <string name="nest_update_failed">Не удалось загрузить обновление</string>
+    <string name="nest_update_missing">Файл обновления не найден</string>
+    <string name="nest_update_checksum">Обновление не прошло проверку контрольной суммы</string>
+    <string name="nest_update_installer">Не удалось открыть установщик обновления</string>
 </resources>

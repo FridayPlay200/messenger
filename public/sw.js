@@ -139,6 +139,7 @@ self.addEventListener('push', (event) => {
     payload = { title: 'Nest', body: event.data ? event.data.text() : 'New message' };
   }
   const title = payload.title || 'Nest';
+  const ru = payload.lang === 'ru';
   const isCall = !!payload.callId;
   const data = {
     chatId: payload.chatId || null,
@@ -150,7 +151,7 @@ self.addEventListener('push', (event) => {
       : '/',
   };
   const options = {
-    body: payload.body || '',
+    body: payload.body || (ru ? 'Новое сообщение' : 'New message'),
     tag: payload.tag || 'nest',
     renotify: payload.renotify !== false,
     icon: payload.icon || '/icon-192.png',
@@ -164,10 +165,10 @@ self.addEventListener('push', (event) => {
     /* A push for a chat message offers inline reply; a call offers Answer and Decline. */
     actions: isCall
       ? [
-        { action: 'accept', title: payload.acceptLabel || 'Answer' },
-        { action: 'decline', title: payload.declineLabel || 'Decline' },
+        { action: 'accept', title: payload.acceptLabel || (ru ? 'Ответить' : 'Answer') },
+        { action: 'decline', title: payload.declineLabel || (ru ? 'Отклонить' : 'Decline') },
       ]
-      : (data.chatId ? [{ action: 'reply', title: payload.replyLabel || 'Reply', type: 'text', placeholder: payload.replyPlaceholder || 'Message' }] : []),
+      : (data.chatId ? [{ action: 'reply', title: payload.replyLabel || (ru ? 'Ответить' : 'Reply'), type: 'text', placeholder: payload.replyPlaceholder || (ru ? 'Сообщение' : 'Message') }] : []),
   };
   event.waitUntil(self.registration.showNotification(title, options));
 });

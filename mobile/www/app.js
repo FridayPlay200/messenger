@@ -215,12 +215,17 @@
     const span = document.createElement('span');
     span.className = 'status-badge';
     span.textContent = status.emoji;
-    span.title = 'Status';
+    span.title = tr('Status');
     return span;
   }
 
   /* Write "Name [emoji]" into an element, escaping the name and appending the badge node so
      the emoji is never HTML-parsed. A family badge is a separate glyph after the status. */
+  function senderName(m) {
+    if (!m || !m.sender) return tr('Deleted user');
+    return m.senderDeleted ? tr('Deleted user') : m.sender.displayName;
+  }
+
   function paintName(el, name, status) {
     if (!el) return;
     /* A person can be called "Delete" or "Message". Whatever the app's own dictionary says,
@@ -243,7 +248,7 @@
     const span = document.createElement('span');
     span.className = 'user-badge';
     span.textContent = glyph;
-    span.title = 'Family badge';
+    span.title = tr('Family badge');
     return span;
   }
 
@@ -340,15 +345,22 @@
     if (seconds < 86400) return Math.round(seconds / 3600) + ' h';
     return Math.round(seconds / 86400) + ' d';
   }
-  function timeAgo(ts) {
+  function relativeAgoRaw(ts) {
     if (!ts) return 'offline';
     const diff = Date.now() - ts;
-    if (diff < 60000) return 'last seen just now';
-    if (diff < 3600000) return 'last seen ' + Math.floor(diff / 60000) + ' min ago';
-    if (diff < 86400000) return 'last seen ' + Math.floor(diff / 3600000) + ' h ago';
-    return 'last seen ' + new Date(ts).toLocaleDateString();
+    if (diff < 60000) return 'just now';
+    if (diff < 3600000) return Math.floor(diff / 60000) + ' min ago';
+    if (diff < 86400000) return Math.floor(diff / 3600000) + ' h ago';
+    return new Date(ts).toLocaleDateString(uiLocale());
   }
-  function isMobile() { return window.matchMedia('(max-width: 860px)').matches; }
+  function relativeAgo(ts) {
+    return tr(relativeAgoRaw(ts));
+  }
+  function timeAgo(ts) {
+    if (!ts) return tr('offline');
+    return tr('last seen ' + relativeAgoRaw(ts));
+  }
+  function isMobile() { return window.matchMedia('(max-width: 960px)').matches; }
   function isNearBottom() {
     const el = $('messages');
     return el.scrollHeight - el.scrollTop - el.clientHeight < 140;
@@ -405,15 +417,15 @@
   }
   function summary(m) {
     if (!m) return '';
-    if (m.type === 'system') return m.text || '';
-    if (m.type === 'image') return 'Photo';
-    if (m.type === 'video') return 'Video';
-    if (m.type === 'video_note') return 'Video message';
-    if (m.type === 'sticker') return 'Sticker';
-    if (m.type === 'voice') return 'Voice message';
-    if (m.type === 'audio') return m.media && m.media.name ? m.media.name : 'Audio';
-    if (m.type === 'file') return m.media ? m.media.name : 'File';
-    if (m.type === 'poll') return 'Poll: ' + plainText(m.poll ? m.poll.question : m.text || '');
+    if (m.type === 'system') return tr(m.text || '');
+    if (m.type === 'image') return tr('Photo');
+    if (m.type === 'video') return tr('Video');
+    if (m.type === 'video_note') return tr('Video message');
+    if (m.type === 'sticker') return tr('Sticker');
+    if (m.type === 'voice') return tr('Voice message');
+    if (m.type === 'audio') return m.media && m.media.name ? m.media.name : tr('Audio');
+    if (m.type === 'file') return m.media ? m.media.name : tr('File');
+    if (m.type === 'poll') return tr('Poll') + ': ' + plainText(m.poll ? m.poll.question : m.text || '');
     return plainText(m.text);
   }
   function audioCtx() {
@@ -781,7 +793,7 @@
        just does not ring. The caller already skips its own tone for these. */
     const quiet = !!message.silent;
     const title = chat.title || 'Nest';
-    const prefix = chat.type !== 'dm' && message.sender ? message.sender.displayName + ': ' : '';
+    const prefix = chat.type !== 'dm' && message.sender ? senderName(message) + ': ' : '';
     const body = (prefix + (notificationSummary(message) || tr('New message'))).slice(0, 180);
     /* On Android the plugin posts the notification itself, which is what buys the inline
        reply action and the chat-grouping. The web Notification API inside a WebView does not
@@ -2329,7 +2341,7 @@
     if (!m) return c.type === 'channel' ? tr('Channel') : tr('No messages yet');
     if (m.type === 'system') return tr(m.text || '');
     const prefix = c.type !== 'dm' && m.sender && m.sender.id !== S.me.id
-      ? m.sender.displayName + ': '
+      ? senderName(m) + ': '
       : (m.sender && m.sender.id === S.me.id && c.type !== 'dm' ? tr('You:') + ' ' : '');
     return prefix + notificationSummary(m);
   }
@@ -2346,15 +2358,15 @@
   function chatSubtitle(chat) {
     if (!chat) return '';
     if (chat.type === 'dm') {
-      if (chat.isSelf) return 'your cloud';
+      if (chat.isSelf) return tr('your cloud');
       if (!chat.other) return '';
       /* A secret chat says so instead of showing a status that the other side may have
          hidden under privacy settings anyway. */
-      if (chat.isSecret && chat.ttlSeconds) return '🔒 secret · ' + fmtTtl(chat.ttlSeconds);
-      return chat.other.online ? 'online' : timeAgo(chat.other.lastSeen);
+      if (chat.isSecret && chat.ttlSeconds) return tr('🔒 secret · ' + fmtTtl(chat.ttlSeconds));
+      return chat.other.online ? tr('online') : timeAgo(chat.other.lastSeen);
     }
-    if (chat.type === 'channel') return chat.members.length + ' subscribers';
-    return chat.members.length + ' members';
+    if (chat.type === 'channel') return tr(chat.members.length + ' subscribers');
+    return tr(chat.members.length + ' members');
   }
 
   /* Sort key: pinned-by-archive rows are handled separately, everything else by activity. */
@@ -2823,12 +2835,13 @@
       groups: all.filter((c) => c.type === 'group').length,
       channels: all.filter((c) => c.type === 'channel').length,
     };
-    wrap.querySelectorAll('button').forEach((b) => {
+    const builtinLabels = { all: 'All', personal: 'Personal', groups: 'Groups', channels: 'Channels' };
+    wrap.querySelectorAll('button:not([data-custom])').forEach((b) => {
       b.classList.toggle('active', b.dataset.folder === S.folder);
       const n = counts[b.dataset.folder] || 0;
-      const label = b.dataset.label || b.textContent;
-      b.dataset.label = label;
-      b.textContent = label + (b.dataset.folder !== 'all' && n ? ' ' + n : '');
+      const base = builtinLabels[b.dataset.folder] || b.dataset.folder || '';
+      const text = tr(base) + (b.dataset.folder !== 'all' && n ? ' ' + n : '');
+      if (b.textContent !== text) b.textContent = text;
     });
     /* Custom folders are appended after the builtin tabs, once each. They are rebuilt only
        when the folder list itself changes so a re-render does not reshuffle the tab bar under
@@ -2839,9 +2852,12 @@
       b.type = 'button';
       b.dataset.folder = 'custom:' + f.id;
       b.dataset.custom = '1';
-      b.dataset.label = (f.icon ? f.icon + ' ' : '') + f.title;
       const n = all.filter((c) => folderMatches(f, c)).length;
-      b.textContent = b.dataset.label + (n ? ' ' + n : '');
+      const label = document.createElement('span');
+      label.setAttribute('data-no-i18n', '');
+      label.textContent = (f.icon ? f.icon + ' ' : '') + f.title;
+      b.appendChild(label);
+      if (n) b.appendChild(document.createTextNode(' ' + n));
       b.classList.toggle('active', S.folder === b.dataset.folder);
       wrap.appendChild(b);
     }
@@ -2958,7 +2974,7 @@
     if (folder) {
       actions.appendChild(button('Share', '', () => shareFolder(folder)));
       actions.appendChild(button('Delete', 'danger', async () => {
-        if (!confirm('Delete this folder?')) return;
+        if (!confirm(tr('Delete this folder?'))) return;
         try {
           await api('/api/folders/' + folder.id, { method: 'DELETE' });
           if (S.folder === 'custom:' + folder.id) S.folder = 'all';
@@ -3011,7 +3027,7 @@
     }));
     actions.appendChild(button('Share…', '', async () => {
       if (navigator.share) {
-        try { await navigator.share({ title: 'Nest folder: ' + folder.title, url: link }); } catch (err) { /* cancelled */ }
+        try { await navigator.share({ title: tr('Nest folder: ' + folder.title), url: link }); } catch (err) { /* cancelled */ }
       } else toast(link);
     }));
     actions.appendChild(button('Close', '', closeModal));
@@ -3031,22 +3047,23 @@
     }
     const card = document.createElement('div');
     const title = document.createElement('h2');
+    title.setAttribute('data-no-i18n', '');
     title.textContent = (data.folder.icon ? data.folder.icon + ' ' : '') + data.folder.title;
     card.appendChild(title);
     const owner = document.createElement('p');
     owner.className = 'muted';
-    owner.textContent = data.owner ? 'Shared by ' + data.owner.displayName : 'Shared folder';
+    owner.textContent = data.owner ? tr('Shared by ' + data.owner.displayName) : tr('Shared folder');
     card.appendChild(owner);
     const rules = document.createElement('div');
     rules.className = 'folder-summary';
     const parts = [];
     if (data.folder.filter && data.folder.filter.types && data.folder.filter.types.length) {
-      parts.push('Types: ' + data.folder.filter.types.join(', '));
+      parts.push(tr('Types: ' + data.folder.filter.types.join(', ')));
     }
-    if (data.folder.filter && data.folder.filter.unread) parts.push('Only unread');
-    if (data.folder.filter && data.folder.filter.muted) parts.push('Only muted');
-    if (data.folder.filter && data.folder.filter.excludeMuted) parts.push('Excluding muted');
-    rules.textContent = parts.length ? parts.join(' · ') : 'All chats';
+    if (data.folder.filter && data.folder.filter.unread) parts.push(tr('Only unread'));
+    if (data.folder.filter && data.folder.filter.muted) parts.push(tr('Only muted'));
+    if (data.folder.filter && data.folder.filter.excludeMuted) parts.push(tr('Excluding muted'));
+    rules.textContent = parts.length ? parts.join(' · ') : tr('All chats');
     card.appendChild(rules);
     const actions = document.createElement('div');
     actions.className = 'actions';
@@ -3130,12 +3147,16 @@
     const send = $('sendBtn');
     if (lock > 0) {
       input.setAttribute('disabled', 'disabled');
+      input.dataset.slow = '1';
       input.placeholder = 'Slow mode: ' + Math.ceil(lock / 1000) + ' s';
       if (send) send.setAttribute('disabled', 'disabled');
       startSlowWatch();
     } else {
       input.removeAttribute('disabled');
-      if (input.placeholder.indexOf('Slow mode') === 0) input.placeholder = 'Message';
+      if (input.dataset.slow) {
+        delete input.dataset.slow;
+        input.placeholder = 'Message';
+      }
       if (send) send.removeAttribute('disabled');
     }
   }
@@ -3166,7 +3187,10 @@
         updateComposerState();
       } else {
         const input = $('input');
-        if (input.hasAttribute('disabled')) input.placeholder = 'Slow mode: ' + Math.ceil(slowModeRemaining(chat) / 1000) + ' s';
+        if (input.hasAttribute('disabled')) {
+          input.dataset.slow = '1';
+          input.placeholder = 'Slow mode: ' + Math.ceil(slowModeRemaining(chat) / 1000) + ' s';
+        }
       }
     }, 1000);
   }
@@ -3179,6 +3203,7 @@
     bar.innerHTML = '';
     bar.appendChild(iconEl('pin'));
     const span = document.createElement('span');
+    span.setAttribute('data-no-i18n', '');
     span.textContent = summary(latest);
     bar.appendChild(span);
     bar.onclick = openPinnedModal;
@@ -3632,7 +3657,7 @@
       if (chat && chat.type !== 'dm') {
         const name = document.createElement('div');
         name.className = 'msg-name';
-        name.textContent = m.sender.displayName;
+        name.textContent = senderName(m);
         bubble.appendChild(name);
       }
     }
@@ -3640,7 +3665,9 @@
     if (m.forwardedFrom) {
       const fw = document.createElement('div');
       fw.className = 'fw';
-      fw.textContent = 'Forwarded from ' + m.forwardedFrom;
+      fw.textContent = m.forwardedDeleted
+        ? tr('Forwarded from a deleted user')
+        : tr('Forwarded from ' + m.forwardedFrom);
       bubble.appendChild(fw);
     }
 
@@ -3648,9 +3675,11 @@
       const quote = document.createElement('div');
       quote.className = 'reply-quote';
       const who = document.createElement('b');
-      who.textContent = m.reply.sender;
+      who.textContent = m.reply.senderDeleted ? tr('Deleted user') : m.reply.sender;
       const txt = document.createElement('span');
-      txt.textContent = m.reply.type === 'text' ? plainText(m.reply.text) : summary(m.reply);
+      txt.textContent = m.reply.deleted
+        ? tr('Deleted message')
+        : (m.reply.type === 'text' ? plainText(m.reply.text) : summary(m.reply));
       quote.appendChild(who);
       /* A reply can quote a specific substring. When it does, the quoted words are shown in
          place of the whole message, which is what makes "answer this sentence" work. */
@@ -3699,13 +3728,13 @@
            instead of drawing a broken image or, worse, serving it again. */
         const box = document.createElement('div');
         box.className = 'view-once spent';
-        box.innerHTML = icon('clock') + '<span>Opened</span>';
+        box.innerHTML = icon('clock') + '<span>' + esc(tr('Opened')) + '</span>';
         wrap.appendChild(box);
       } else if (m.viewOnce === 'opened') {
         /* Mid-open: the POST is in flight, so no second tap and no flash of the burned tile. */
         const box = document.createElement('div');
         box.className = 'view-once spent';
-        box.innerHTML = '<span class="spin"></span><span>Opening…</span>';
+        box.innerHTML = '<span class="spin"></span><span>' + esc(tr('Opening…')) + '</span>';
         wrap.appendChild(box);
       } else if (m.viewOnce) {
         wrap.appendChild(buildViewOnce(m, url));
@@ -3718,7 +3747,7 @@
              12-megapixel photo decodes slowly on a phone and is bigger than the bubble can
              show, so the small file is what makes a long chat scroll smoothly. */
           img.src = url + '?thumb=1';
-          img.alt = m.media.name || 'image';
+          img.alt = m.media.name || tr('Photo');
           img.loading = 'lazy';
           /* If the thumbnail route cannot answer (an old server, an exotic format), fall back
              to the original once rather than showing a broken picture. */
@@ -3753,7 +3782,7 @@
           st.muted = true;
           st.playsInline = true;
         } else {
-          st.alt = 'sticker';
+          st.alt = tr('Sticker');
           st.loading = 'lazy';
         }
         wrap.classList.add('sticker-wrap');
@@ -3762,7 +3791,7 @@
         if (!shouldAutoLoad(m, 'voice')) wrap.appendChild(buildMediaGate(m, 'voice'));
         else wrap.appendChild(buildAudioPlayer(url, m.media, {
           voice: true,
-          title: m.sender ? 'Voice message · ' + m.sender.displayName : 'Voice message',
+          title: m.sender ? tr('Voice message') + ' · ' + senderName(m) : tr('Voice message'),
           artist: (S.chats.get(m.chatId) || {}).title || 'Nest',
         }));
       } else if (m.media.kind === 'audio' || /^audio\//.test(m.media.mime || '')) {
@@ -3771,12 +3800,12 @@
         } else {
           const title = document.createElement('div');
           title.className = 'audio-title';
-          title.textContent = m.media.name || 'Audio';
+          title.textContent = m.media.name || tr('Audio');
           wrap.appendChild(title);
           wrap.appendChild(buildAudioPlayer(url, m.media, {
             audio: true,
-            title: m.media.name || 'Audio',
-            artist: m.sender ? m.sender.displayName : 'Nest',
+            title: m.media.name || tr('Audio'),
+            artist: m.sender ? senderName(m) : 'Nest',
           }));
         }
       } else {
@@ -3798,7 +3827,7 @@
           const img = document.createElement('img');
           img.className = 'rx-img';
           img.src = '/media/' + mediaId;
-          img.alt = 'sticker';
+          img.alt = tr('Sticker');
           chip.appendChild(img);
         } else {
           const em = document.createElement('span');
@@ -3810,7 +3839,7 @@
         count.className = 'rx-count';
         count.textContent = r.users.length;
         chip.appendChild(count);
-        chip.setAttribute('aria-label', 'Reaction ' + (r.emoji.indexOf('sticker:') === 0 ? 'sticker' : r.emoji) + ', ' + r.users.length);
+        chip.setAttribute('aria-label', tr('Reaction ' + (r.emoji.indexOf('sticker:') === 0 ? 'sticker' : r.emoji) + ', ' + r.users.length));
         if (S.flashReaction && S.flashReaction.msgId === m.id && S.flashReaction.emoji === r.emoji) {
           chip.classList.add('pop');
           S.flashReaction = null;
@@ -3838,7 +3867,7 @@
     if (channel && channel.type === 'channel' && typeof m.views === 'number') {
       const views = document.createElement('span');
       views.className = 'msg-views';
-      views.textContent = m.views + (m.views === 1 ? ' view' : ' views');
+      views.textContent = tr(m.views + (m.views === 1 ? ' view' : ' views'));
       meta.appendChild(views);
     }
     /* A post with a linked discussion group gets a comment button. It is a button, not a
@@ -3849,7 +3878,7 @@
       talk.type = 'button';
       talk.className = 'msg-comments';
       talk.innerHTML = icon('comment') + '<span>' +
-        (m.comments ? m.comments + (m.comments === 1 ? ' comment' : ' comments') : 'Comment') +
+        esc(tr(m.comments ? m.comments + (m.comments === 1 ? ' comment' : ' comments') : 'Comment')) +
         '</span>';
       talk.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -3859,7 +3888,7 @@
     }
     if (m.editedAt) {
       const ed = document.createElement('span');
-      ed.textContent = 'edited';
+      ed.textContent = tr('edited');
       meta.appendChild(ed);
     }
     const time = document.createElement('span');
@@ -3880,7 +3909,7 @@
       ticks.innerHTML = icon(m.failed ? 'refresh' : m.pending ? 'clock' : 'check');
       if (!m.pending && !m.failed) ticks.classList.add('read');
       if (m.failed) {
-        ticks.title = 'Not sent — tap to retry';
+        ticks.title = tr('Not sent — tap to retry');
         ticks.addEventListener('click', (e) => {
           e.stopPropagation();
           retryMessage(m);
@@ -3895,7 +3924,7 @@
     const menu = document.createElement('button');
     menu.type = 'button';
     menu.className = 'msg-menu';
-    menu.title = 'Message actions';
+    menu.title = tr('Message actions');
     menu.innerHTML = icon('dots');
     menu.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -3942,7 +3971,7 @@
     } else {
       const img = document.createElement('img');
       img.src = url + '?thumb=1';
-      img.alt = item.media.name || 'photo';
+      img.alt = item.media.name || tr('Photo');
       img.loading = 'lazy';
       cell.appendChild(img);
       cell.addEventListener('click', () => openMediaViewer(item));
@@ -3977,7 +4006,7 @@
       if (chat && chat.type !== 'dm') {
         const name = document.createElement('div');
         name.className = 'msg-name';
-        name.textContent = first.sender.displayName;
+        name.textContent = senderName(first);
         bubble.appendChild(name);
       }
     }
@@ -4017,7 +4046,7 @@
     const menu = document.createElement('button');
     menu.type = 'button';
     menu.className = 'msg-menu';
-    menu.title = 'Message actions';
+    menu.title = tr('Message actions');
     menu.innerHTML = icon('dots');
     menu.addEventListener('click', (e) => { e.stopPropagation(); openSheet(last); });
     row.appendChild(menu);
@@ -4050,7 +4079,7 @@
     box.type = 'button';
     box.className = 'view-once';
     if (own) box.classList.add('own');
-    box.innerHTML = icon('clock') + '<span>' + (own ? 'View once · sent' : 'View once') + '</span>';
+    box.innerHTML = icon('clock') + '<span>' + esc(tr(own ? 'View once · sent' : 'View once')) + '</span>';
     box.addEventListener('click', async (e) => {
       e.stopPropagation();
       if (own) {
@@ -4256,12 +4285,12 @@
     const foot = document.createElement('div');
     foot.className = 'poll-foot';
     const bits = [];
-    if (poll.quiz) bits.push('quiz');
-    bits.push(poll.totalVoters + (poll.totalVoters === 1 ? ' vote' : ' votes'));
-    if (poll.multiple) bits.push('multiple choice');
-    if (poll.anonymous) bits.push('anonymous');
-    if (poll.closed) bits.push('closed');
-    else if (poll.closeAt) bits.push('closes ' + new Date(poll.closeAt).toLocaleString());
+    if (poll.quiz) bits.push(tr('quiz'));
+    bits.push(tr(poll.totalVoters + (poll.totalVoters === 1 ? ' vote' : ' votes')));
+    if (poll.multiple) bits.push(tr('multiple choice'));
+    if (poll.anonymous) bits.push(tr('anonymous'));
+    if (poll.closed) bits.push(tr('closed'));
+    else if (poll.closeAt) bits.push(tr('closes') + ' ' + new Date(poll.closeAt).toLocaleString(uiLocale()));
     foot.textContent = bits.join(' · ');
     box.appendChild(foot);
     return box;
@@ -4487,7 +4516,7 @@
     } else {
       const t = document.createElement('div');
       t.className = 'discussion-post-text muted';
-      t.textContent = summary(post) || 'Attachment';
+      t.textContent = summary(post) || tr('Attachment');
       original.appendChild(t);
     }
     card.appendChild(original);
@@ -4546,14 +4575,14 @@
         body.className = 'discussion-body';
         const who = document.createElement('div');
         who.className = 'discussion-name';
-        who.textContent = m.sender.displayName;
+        who.textContent = senderName(m);
         body.appendChild(who);
         const text = document.createElement('div');
         text.className = 'discussion-text';
         if (m.type === 'text') {
           renderRich(text, m);
         } else {
-          text.textContent = summary(m) || 'Attachment';
+          text.textContent = summary(m) || tr('Attachment');
         }
         body.appendChild(text);
         row.appendChild(body);
@@ -4746,8 +4775,8 @@
       b.type = 'button';
       b.className = 'swatch' + (a.id === activeAccent ? ' active' : '');
       b.style.background = a.color;
-      b.title = a.name;
-      b.setAttribute('aria-label', a.name);
+      b.title = tr(a.name);
+      b.setAttribute('aria-label', tr(a.name));
       b.addEventListener('click', () => {
         writeSetting(ACCENT_KEY, a.id);
         applyTheme(undefined, a.id);
@@ -4770,10 +4799,10 @@
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'wall' + (w.id === activeWall ? ' active' : '');
-      b.title = w.name;
-      b.setAttribute('aria-label', w.name);
+      b.title = tr(w.name);
+      b.setAttribute('aria-label', tr(w.name));
       b.style.backgroundImage = w.css === 'none' ? 'none' : w.css;
-      if (w.id === 'none') b.textContent = 'None';
+      if (w.id === 'none') b.textContent = tr('None');
       b.addEventListener('click', () => {
         writeSetting(WALL_KEY, w.id);
         applyTheme();
@@ -5137,7 +5166,7 @@
       if (m.failed) {
         ticks.innerHTML = icon('refresh');
         ticks.classList.remove('read');
-        ticks.title = 'Not sent — tap to retry';
+        ticks.title = tr('Not sent — tap to retry');
         ticks.onclick = (e) => {
           e.stopPropagation();
           retryMessage(m);
@@ -5229,7 +5258,7 @@
           if (row) { row.remove(); vanished = true; }
           continue;
         }
-        if (label) label.textContent = left < 60000 ? Math.ceil(left / 1000) + 's' : Math.ceil(left / 60000) + 'm';
+        if (label) label.textContent = left < 60000 ? tr(Math.ceil(left / 1000) + 's') : tr(Math.ceil(left / 60000) + 'm');
       }
       if (vanished) {
         const arr = S.messages.get(S.activeId) || [];
@@ -5378,7 +5407,7 @@
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'ap-btn';
-    btn.title = 'Play';
+    btn.title = tr('Play');
     btn.innerHTML = icon('play');
 
     const wave = document.createElement('div');
@@ -5399,7 +5428,7 @@
     const speed = document.createElement('button');
     speed.type = 'button';
     speed.className = 'ap-speed';
-    speed.title = 'Playback speed';
+    speed.title = tr('Playback speed');
     speed.textContent = '1x';
     meta.appendChild(time);
     meta.appendChild(speed);
@@ -5437,9 +5466,9 @@
     });
     audio.addEventListener('play', () => {
       btn.innerHTML = icon('pause');
-      btn.title = 'Pause';
+      btn.title = tr('Pause');
       setMediaSession(audio, {
-        title: opts.title || 'Voice message',
+        title: opts.title || tr('Voice message'),
         artist: opts.artist || 'Nest',
         artwork: opts.artwork || [],
         onSeek: (t) => { try { audio.currentTime = t; } catch (e) { /* ignore */ } },
@@ -5447,7 +5476,7 @@
     });
     audio.addEventListener('pause', () => {
       btn.innerHTML = icon('play');
-      btn.title = 'Play';
+      btn.title = tr('Play');
       if ('mediaSession' in navigator && navigator.mediaSession.playbackState === 'playing') {
         navigator.mediaSession.playbackState = 'paused';
       }
@@ -5457,7 +5486,7 @@
     });
     audio.addEventListener('error', () => {
       btn.innerHTML = icon('play');
-      time.textContent = 'error';
+      time.textContent = tr('error');
     });
     audio.addEventListener('loadedmetadata', () => {
       duration = finiteDuration(audio.duration) || duration;
@@ -5579,10 +5608,10 @@
     if (m.media && m.media.name) label.setAttribute('data-no-i18n', '');
     label.textContent = m.media && m.media.name
       ? m.media.name
-      : kind === 'video' ? 'Video' : kind === 'audio' ? 'Audio' : kind === 'voice' ? 'Voice message' : 'Photo';
+      : kind === 'video' ? tr('Video') : kind === 'audio' ? tr('Audio') : kind === 'voice' ? tr('Voice message') : tr('Photo');
     const sub = document.createElement('span');
     sub.className = 'mg-sub';
-    sub.textContent = 'Tap to download' + (m.media && m.media.size ? ' · ' + fmtSize(m.media.size) : '');
+    sub.textContent = tr('Tap to download') + (m.media && m.media.size ? ' · ' + tr(fmtSize(m.media.size)) : '');
     const ic = document.createElement('span');
     ic.className = 'mg-icon';
     ic.innerHTML = icon(kind === 'audio' || kind === 'voice' ? 'download' : kind === 'video' ? 'film' : 'image');
@@ -5620,7 +5649,7 @@
     const big = document.createElement('button');
     big.type = 'button';
     big.className = 'vp-big';
-    big.title = 'Play';
+    big.title = tr('Play');
     big.innerHTML = icon('play');
     big.querySelector('svg').classList.add('fill');
     overlay.appendChild(big);
@@ -5770,7 +5799,7 @@
     const play = document.createElement('button');
     play.type = 'button';
     play.className = 'vn-play';
-    play.title = 'Play video message';
+    play.title = tr('Play video message');
     const badge = document.createElement('span');
     badge.className = 'vn-badge';
     badge.innerHTML = icon('play');
@@ -5780,7 +5809,7 @@
     const mute = document.createElement('button');
     mute.type = 'button';
     mute.className = 'vn-mute';
-    mute.title = 'Mute';
+    mute.title = tr('Mute');
     mute.innerHTML = icon('volume');
 
     const time = document.createElement('span');
@@ -5791,7 +5820,7 @@
     const collapse = document.createElement('button');
     collapse.type = 'button';
     collapse.className = 'vn-collapse';
-    collapse.title = 'Collapse';
+    collapse.title = tr('Collapse');
     collapse.innerHTML = icon('collapse');
 
     wrap.appendChild(video);
@@ -5840,7 +5869,7 @@
         document.body.classList.add('vn-open');
         video.muted = false;
         mute.innerHTML = icon('volume');
-        mute.title = 'Mute';
+        mute.title = tr('Mute');
         if (navigator.vibrate) { try { navigator.vibrate(8); } catch (err) { /* ignore */ } }
         if (video.paused) {
           pauseOtherPlayers(player);
@@ -5851,7 +5880,7 @@
         document.body.classList.remove('vn-open');
         video.muted = true;
         mute.innerHTML = icon('volume-x');
-        mute.title = 'Unmute';
+        mute.title = tr('Unmute');
         if (saveStyle && saveStyle.parent) {
           wrap.style.cssText = saveStyle.cssText;
           if (saveStyle.next && saveStyle.next.parentNode === saveStyle.parent) {
@@ -5909,7 +5938,7 @@
       e.stopPropagation();
       video.muted = !video.muted;
       mute.innerHTML = icon(video.muted ? 'volume-x' : 'volume');
-      mute.title = video.muted ? 'Unmute' : 'Mute';
+      mute.title = tr(video.muted ? 'Unmute' : 'Mute');
     });
 
     /* Telegram-style: the small circle plays a silent preview as soon as it scrolls into
@@ -5950,7 +5979,7 @@
     card.className = 'file-card';
     card.setAttribute('role', 'button');
     card.tabIndex = 0;
-    card.title = 'Open preview';
+    card.title = tr('Open preview');
 
     const ic = document.createElement('div');
     ic.className = 'file-icon';
@@ -5962,17 +5991,17 @@
     meta.className = 'file-meta';
     const name = document.createElement('div');
     name.className = 'file-name';
-    name.textContent = media.name || 'File';
+    name.textContent = media.name || tr('File');
     const size = document.createElement('div');
     size.className = 'file-size';
-    size.textContent = fmtSize(media.size);
+    size.textContent = tr(fmtSize(media.size));
     meta.appendChild(name);
     meta.appendChild(size);
 
     const dl = document.createElement('button');
     dl.type = 'button';
     dl.className = 'icon-btn';
-    dl.title = 'Download';
+    dl.title = tr('Download');
     dl.innerHTML = icon('download');
     dl.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -6007,18 +6036,19 @@
     const url = '/media/' + media.id;
     const card = document.createElement('div');
     const title = document.createElement('h2');
-    title.textContent = media.name || 'File';
+    title.setAttribute('data-no-i18n', '');
+    title.textContent = media.name || tr('File');
     card.appendChild(title);
     const subtitle = document.createElement('p');
     subtitle.className = 'muted';
     subtitle.style.marginTop = '-6px';
-    subtitle.textContent = fmtSize(media.size) + (media.mime ? ' · ' + media.mime : '');
+    subtitle.textContent = tr(fmtSize(media.size)) + (media.mime ? ' · ' + media.mime : '');
     card.appendChild(subtitle);
 
     if (media.kind === 'image') {
       const img = document.createElement('img');
       img.src = url;
-      img.alt = media.name || 'image';
+      img.alt = media.name || tr('Photo');
       img.style.cssText = 'display:block;max-width:100%;max-height:60dvh;margin:0 auto;border-radius:12px;cursor:zoom-in';
       img.addEventListener('click', () => openLightbox(url));
       card.appendChild(img);
@@ -6034,7 +6064,7 @@
       const pre = document.createElement('pre');
       pre.className = 'text-preview';
       pre.style.cssText = 'max-height:52dvh;overflow:auto;margin:10px 0 0;padding:12px;background:rgba(11,17,24,.7);border:1px solid var(--line);border-radius:10px;font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere';
-      pre.textContent = 'Loading…';
+      pre.textContent = tr('Loading…');
       card.appendChild(pre);
       try {
         const res = await fetch(url, {
@@ -6042,9 +6072,9 @@
         });
         if (!res.ok) throw new Error('Preview failed');
         const text = await res.text();
-        pre.textContent = text.slice(0, 250000) + (text.length > 250000 ? '\n\n… preview truncated' : '');
+        pre.textContent = text.slice(0, 250000) + (text.length > 250000 ? '\n\n' + tr('… preview truncated') : '');
       } catch (err) {
-        pre.textContent = 'Could not load text preview. Download the file instead.';
+        pre.textContent = tr('Could not load text preview. Download the file instead.');
       }
     } else {
       const box = document.createElement('div');
@@ -6052,7 +6082,7 @@
       box.innerHTML = icon(fileIconFor(media));
       box.querySelector('svg').style.cssText = 'width:54px;height:54px';
       const p = document.createElement('p');
-      p.textContent = 'Preview is not available for this type.';
+      p.textContent = tr('Preview is not available for this type.');
       box.appendChild(p);
       card.appendChild(box);
     }
@@ -6063,7 +6093,7 @@
     dl.className = 'btn ghost';
     dl.href = url;
     dl.download = media.name || 'file';
-    dl.innerHTML = icon('download') + ' Download';
+    dl.innerHTML = icon('download') + ' ' + esc(tr('Download'));
     dl.style.textDecoration = 'none';
     actions.appendChild(dl);
     actions.appendChild(button('Close', '', closeModal));
@@ -6173,7 +6203,7 @@
       }
       const limit = LIMITS[kind] || LIMITS.file;
       if (file.size > limit) {
-        toast((file.name || 'File') + ' is too large (max ' + fmtSize(limit) + ')');
+        toast((file.name || tr('File')) + ' is too large (max ' + fmtSize(limit) + ')');
         continue;
       }
       const item = {
@@ -6244,16 +6274,17 @@
       info.className = 'preview-info';
       const name = document.createElement('div');
       name.className = 'preview-name';
-      name.textContent = item.name || 'File';
+      name.setAttribute('data-no-i18n', '');
+      name.textContent = item.name || tr('File');
       const size = document.createElement('div');
       size.className = 'preview-size';
-      size.textContent = fmtSize(item.size) + (item.duration ? ' · ' + fmtDuration(item.duration) : '');
+      size.textContent = tr(fmtSize(item.size)) + (item.duration ? ' · ' + fmtDuration(item.duration) : '');
       info.appendChild(name);
       info.appendChild(size);
       const remove = document.createElement('button');
       remove.type = 'button';
       remove.className = 'preview-remove';
-      remove.title = 'Remove';
+      remove.title = tr('Remove');
       remove.innerHTML = icon('x');
       remove.addEventListener('click', () => {
         S.pending = S.pending.filter((p) => p.id !== item.id);
@@ -6597,7 +6628,7 @@
       $('input').placeholder = 'Edit message';
     } else if (S.reply) {
       bar.hidden = false;
-      $('replyTitle').textContent = 'Reply to ' + S.reply.sender.displayName;
+      $('replyTitle').textContent = tr('Reply to ' + senderName(S.reply));
       $('replyText').textContent = S.replyQuote ? '“' + S.replyQuote + '”' : summary(S.reply);
       $('input').placeholder = 'Reply…';
     } else {
@@ -6717,7 +6748,7 @@
     const end = ta.selectionEnd;
     if (kind === 'link') {
       const sel = ta.value.slice(start, end) || 'link';
-      const url = prompt('Link address', 'https://');
+      const url = prompt(tr('Link address'), 'https://');
       if (!url || !/^https?:\/\//i.test(url)) return;
       const insert = '[' + sel + '](' + url + ')';
       ta.setRangeText(insert, start, end, 'end');
@@ -6808,11 +6839,11 @@
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'effect-btn';
-      b.innerHTML = '<span class="fx-emoji">' + emoji + '</span><span>' + label + '</span>';
+      b.innerHTML = '<span class="fx-emoji">' + emoji + '</span><span>' + tr(label) + '</span>';
       b.addEventListener('click', () => {
         COMPOSER.effect = id;
         $('sendBtn').classList.add('effect');
-        $('sendBtn').title = label + ' effect — send now';
+        $('sendBtn').title = tr(label + ' effect — send now');
         closeModal();
         sendText();
       });
@@ -6916,14 +6947,36 @@
          animation, should say so in the outbox before it fires, not after. */
       const marks = [];
       if (item.silent) marks.push(icon('bell-off'));
-      if (item.effect) marks.push('<span>' + esc(EFFECT_LABEL[item.effect] || item.effect) + '</span>');
-      if (item.quoteText) marks.push('<span>quoting “' + esc(item.quoteText.slice(0, 40)) + '”</span>');
+      if (item.effect) marks.push('<span>' + esc(tr(EFFECT_LABEL[item.effect] || item.effect)) + '</span>');
+      if (item.quoteText) marks.push('<span>' + esc(tr('quoting “' + item.quoteText.slice(0, 40) + '”')) + '</span>');
       const body = document.createElement('div');
       body.className = 'grow';
-      body.innerHTML = '<div>' + esc(item.text ? plainText(item.text) : 'Media') + '</div>' +
-        (marks.length ? '<div class="sched-marks">' + marks.join(' ') + '</div>' : '') +
-        '<div class="muted">' + esc(chat ? chat.title : 'Chat') + ' · ' +
-        new Date(item.sendAt).toLocaleString() + '</div>';
+      const textLine = document.createElement('div');
+      if (item.text) {
+        textLine.setAttribute('data-no-i18n', '');
+        textLine.textContent = plainText(item.text);
+      } else {
+        textLine.textContent = tr('Media');
+      }
+      body.appendChild(textLine);
+      if (marks.length) {
+        const markRow = document.createElement('div');
+        markRow.className = 'sched-marks';
+        markRow.innerHTML = marks.join(' ');
+        body.appendChild(markRow);
+      }
+      const metaLine = document.createElement('div');
+      metaLine.className = 'muted';
+      if (chat && chat.title) {
+        const chatTitle = document.createElement('span');
+        chatTitle.setAttribute('data-no-i18n', '');
+        chatTitle.textContent = chat.title;
+        metaLine.appendChild(chatTitle);
+        metaLine.appendChild(document.createTextNode(' · ' + new Date(item.sendAt).toLocaleString(uiLocale())));
+      } else {
+        metaLine.textContent = tr('Chat') + ' · ' + new Date(item.sendAt).toLocaleString(uiLocale());
+      }
+      body.appendChild(metaLine);
       row.appendChild(body);
       row.appendChild(button('Cancel', 'small danger', async () => {
         try {
@@ -6998,7 +7051,9 @@
         seq: reply.seq,
         text: reply.text,
         type: reply.type,
-        sender: reply.sender.displayName,
+        sender: reply.senderDeleted ? tr('Deleted user') : reply.sender.displayName,
+        senderDeleted: !!reply.senderDeleted,
+        deleted: !!reply.deleted,
       } : null,
       quoteText: S.replyQuote || null,
       reactions: [],
@@ -7239,11 +7294,11 @@
     btn.classList.toggle('video', S.recMode === 'video');
     const use = btn.querySelector('use');
     if (use) use.setAttribute('href', S.recMode === 'video' ? '#i-camera' : '#i-mic');
-    btn.title = S.recMode === 'video'
+    btn.title = tr(S.recMode === 'video'
       ? 'Hold to record a video message; tap to switch to voice'
-      : 'Hold to record a voice message; tap to switch to video';
+      : 'Hold to record a voice message; tap to switch to video');
     const hint = $('recHint');
-    if (hint) hint.textContent = S.recMode === 'video' ? 'Hold for video' : 'Hold for voice';
+    if (hint) hint.textContent = tr(S.recMode === 'video' ? 'Hold for video' : 'Hold for voice');
     try { localStorage.setItem('nest_rec_mode', S.recMode); } catch (e) { /* ignore */ }
   }
 
@@ -7902,6 +7957,7 @@
     for (const pack of S.stickerPacks) {
       const b = document.createElement('button');
       b.type = 'button';
+      b.setAttribute('data-no-i18n', '');
       b.title = pack.name;
       b.classList.toggle('active', pack.id === S.activePack);
       const first = pack.stickers && pack.stickers[0];
@@ -8104,7 +8160,7 @@
      composer or the "+" in a reaction sheet), clamped to the viewport. Mobile keeps the
      bottom-sheet layout from CSS. */
   function placePicker() {
-    if (window.matchMedia('(max-width: 860px)').matches) {
+    if (window.matchMedia('(max-width: 960px)').matches) {
       document.getElementById('pickerBody').style.removeProperty('--picker-x');
       document.getElementById('pickerBody').style.removeProperty('--picker-y');
       return;
@@ -8181,7 +8237,7 @@
     /* Desktop popover: close on any click outside the panel (the wrap is click-through). */
     document.addEventListener('pointerdown', (e) => {
       if ($('picker').hidden) return;
-      if (!window.matchMedia('(min-width: 861px)').matches) return;
+      if (!window.matchMedia('(min-width: 961px)').matches) return;
       const body = $('pickerBody');
       if (body && body.contains(e.target)) return;
       if (e.target.closest && e.target.closest('#emojiBtn, #pickerToggle, .emoji-more')) return;
@@ -9030,7 +9086,7 @@
     const more = document.createElement('button');
     more.type = 'button';
     more.className = 'emoji-more';
-    more.title = 'Any emoji or sticker';
+    more.title = tr('Any emoji or sticker');
     more.innerHTML = '<svg class="ic"><use href="#i-plus-circle"></use></svg>';
     more.addEventListener('click', () => {
       const target = m;
@@ -9261,8 +9317,15 @@
           if (u.online) av.classList.add('online');
           const txt = document.createElement('div');
           txt.className = 'grow';
-          txt.innerHTML = '<div>' + esc(u.displayName) + '</div><div class="muted">@' +
-            esc(u.username) + (u.online ? ' · online' : '') + '</div>';
+          const nameLine = document.createElement('div');
+          nameLine.setAttribute('data-no-i18n', '');
+          nameLine.textContent = u.displayName;
+          const subLine = document.createElement('div');
+          subLine.className = 'muted';
+          subLine.setAttribute('data-no-i18n', '');
+          subLine.textContent = '@' + u.username + (u.online ? ' · ' + tr('online') : '');
+          txt.appendChild(nameLine);
+          txt.appendChild(subLine);
           row.appendChild(av);
           row.appendChild(txt);
           row.addEventListener('click', () => {
@@ -9474,7 +9537,7 @@
     }
     menu.appendChild(item('x', chat.type === 'dm' || chat.role === 'owner' ? 'Delete chat' : 'Leave chat', { danger: true }, () => {
       const label = chat.type === 'dm' || chat.role === 'owner' ? 'Delete this chat for everyone?' : 'Leave this chat?';
-      if (!confirm(label)) return;
+      if (!confirm(tr(label))) return;
       const req = chat.type === 'dm' || chat.role === 'owner'
         ? api('/api/chats/' + chat.id, { method: 'DELETE' })
         : api('/api/chats/' + chat.id + '/members/' + S.me.id, { method: 'DELETE' });
@@ -9495,7 +9558,7 @@
   function placeChatMenu(menu) {
     const btn = $('chatMenuBtn');
     if (!btn) return;
-    if (window.matchMedia('(max-width: 860px)').matches) return; /* CSS pins it as a sheet */
+    if (window.matchMedia('(max-width: 960px)').matches) return; /* CSS pins it as a sheet */
     const r = btn.getBoundingClientRect();
     const w = menu.offsetWidth || 246;
     const h = menu.offsetHeight || 220;
@@ -9532,7 +9595,7 @@
     const question = everyone
       ? 'Delete this history for everyone in the chat? This cannot be undone.'
       : 'Clear this history on this device? Other members keep their copy.';
-    if (!confirm(question)) return;
+    if (!confirm(tr(question))) return;
     try {
       await api('/api/chats/' + id + '/messages' + (everyone ? '?scope=all' : ''), { method: 'DELETE' });
       S.messages.set(id, []);
@@ -9662,13 +9725,24 @@
       for (const [chatId, group] of byChat) {
         const head = document.createElement('div');
         head.className = 'gsheet-chat';
-        head.textContent = (group.chat ? group.chat.title : 'Chat') + ' · ' + group.hits.length;
+        if (group.chat && group.chat.title) {
+          const title = document.createElement('span');
+          title.setAttribute('data-no-i18n', '');
+          title.textContent = group.chat.title;
+          head.appendChild(title);
+          head.appendChild(document.createTextNode(' · ' + group.hits.length));
+        } else {
+          head.textContent = tr('Chat') + ' · ' + group.hits.length;
+        }
         results.appendChild(head);
         for (const m of group.hits) {
           const row = document.createElement('button');
           row.type = 'button';
           row.className = 'list-item';
-          const who = m.sender ? m.sender.displayName : 'Deleted';
+          /* Message preview and sender are user content; summary() already translates the
+             app's own labels (Photo, Poll, a system line) explicitly. */
+          row.setAttribute('data-no-i18n', '');
+          const who = m.type === 'system' ? tr('System') : senderName(m);
           row.innerHTML = '<div class="grow"><div>' + esc(summary(m)) + '</div>' +
             '<div class="muted">' + esc(who) + ' · ' +
             new Date(m.createdAt).toLocaleDateString(uiLocale(), { day: '2-digit', month: 'short' }) +
@@ -9824,11 +9898,12 @@
     meta.appendChild(nameEl);
     const sub = document.createElement('div');
     sub.className = 'muted';
+    sub.setAttribute('data-no-i18n', '');
     sub.textContent = '@' + user.username;
     meta.appendChild(sub);
     const statusLine = document.createElement('div');
     statusLine.className = 'profile-status ' + (user.online ? 'on' : '');
-    statusLine.textContent = user.online ? 'online' : timeAgo(user.lastSeen);
+    statusLine.textContent = user.online ? tr('online') : timeAgo(user.lastSeen);
     meta.appendChild(statusLine);
     /* Birthday shows only when the person chose to publish it. Today gets a cake. */
     if (user.card && user.card.birthday) {
@@ -9987,6 +10062,7 @@
             cell.appendChild(ph);
           }
           const cap = document.createElement('span');
+          cap.setAttribute('data-no-i18n', '');
           cap.textContent = h.title + (h.count ? ' · ' + h.count : '');
           cell.appendChild(cap);
           /* A highlight is a collection, not a single picture: tapping it used to open only
@@ -10023,10 +10099,12 @@
           cell.appendChild(img);
           cell.addEventListener('click', () => openLightbox(item.url));
         } else {
+          const fallback = tr(active === 'voice' ? 'Voice message' : 'File');
           cell.innerHTML = '<svg class="ic"><use href="#i-' +
             (active === 'video' ? 'video' : active === 'voice' ? 'mic'
               : active === 'music' ? 'music' : 'file') + '"></use></svg>' +
-            '<span>' + esc(item.name || (active === 'voice' ? 'Voice message' : 'File')) + '</span>';
+            '<span' + (item.name ? ' data-no-i18n' : '') + '>' +
+            esc(item.name || fallback) + '</span>';
           cell.addEventListener('click', () => {
             /* Media opens in the same preview used inside a chat, so a voice note from the
                profile plays with its waveform and speed control instead of a bare new tab. */
@@ -10082,8 +10160,22 @@
     paintAvatar(av, chat);
     const info = document.createElement('div');
     info.className = 'grow';
-    info.innerHTML = '<div style="font-weight:650">' + esc(chat.title) + '</div>' +
-      '<div class="muted">' + (chat.type === 'dm' ? '@' + esc(chat.other ? chat.other.username : '') : esc(chat.type)) + '</div>';
+    const infoTitle = document.createElement('div');
+    infoTitle.style.fontWeight = '650';
+    infoTitle.setAttribute('data-no-i18n', '');
+    infoTitle.textContent = chat.title || '';
+    info.appendChild(infoTitle);
+    const infoSub = document.createElement('div');
+    infoSub.className = 'muted';
+    if (chat.type === 'dm') {
+      const at = document.createElement('span');
+      at.setAttribute('data-no-i18n', '');
+      at.textContent = '@' + (chat.other ? chat.other.username : '');
+      infoSub.appendChild(at);
+    } else {
+      infoSub.textContent = tr(chat.type === 'group' ? 'Group' : chat.type === 'channel' ? 'Channel' : 'Chat');
+    }
+    info.appendChild(infoSub);
     head.appendChild(av);
     head.appendChild(info);
     card.appendChild(head);
@@ -10215,7 +10307,7 @@
         const name = document.createElement('div');
         name.className = 'grow';
         const nameLine = document.createElement('div');
-        paintName(nameLine, m.displayName + (m.id === S.me.id ? ' (you)' : ''), m.status);
+        paintName(nameLine, m.displayName + (m.id === S.me.id ? ' ' + tr('(you)') : ''), m.status);
         const subLine = document.createElement('div');
         subLine.className = 'muted';
         subLine.textContent = '@' + m.username + ' · ' + m.role;
@@ -10278,7 +10370,7 @@
     actions.className = 'actions';
     if (chat.type === 'dm' || chat.role === 'owner') {
       actions.appendChild(button('Delete chat', 'danger', () => {
-        if (!confirm('Delete this chat for everyone?')) return;
+        if (!confirm(tr('Delete this chat for everyone?'))) return;
         api('/api/chats/' + chat.id, { method: 'DELETE' }).then(() => {
           closeModal();
           if (S.activeId === chat.id) closeChat();
@@ -10286,7 +10378,7 @@
       }));
     } else {
       actions.appendChild(button('Leave chat', 'danger', () => {
-        if (!confirm('Leave this chat?')) return;
+        if (!confirm(tr('Leave this chat?'))) return;
         api('/api/chats/' + chat.id + '/members/' + S.me.id, { method: 'DELETE' }).then(() => {
           closeModal();
           if (S.activeId === chat.id) closeChat();
@@ -10333,6 +10425,7 @@
       paintAvatar(av, c);
       const txt = document.createElement('div');
       txt.className = 'grow';
+      txt.setAttribute('data-no-i18n', '');
       txt.textContent = c.title;
       row.appendChild(av);
       row.appendChild(txt);
@@ -10369,9 +10462,11 @@
       const row = document.createElement('button');
       row.type = 'button';
       row.className = 'list-item';
+      /* Sender and preview are user content; summary() translates its own labels. */
+      row.setAttribute('data-no-i18n', '');
       const txt = document.createElement('div');
       txt.className = 'grow';
-      txt.innerHTML = '<div class="muted">' + esc(m.sender.displayName) + '</div><div>' + esc(summary(m)) + '</div>';
+      txt.innerHTML = '<div class="muted">' + esc(senderName(m)) + '</div><div>' + esc(summary(m)) + '</div>';
       row.appendChild(txt);
       row.addEventListener('click', () => {
         closeModal();
@@ -11060,6 +11155,7 @@
 
     const handle = document.createElement('p');
     handle.className = 'muted';
+    handle.setAttribute('data-no-i18n', '');
     handle.textContent = '@' + S.me.username;
     card.appendChild(handle);
 
@@ -11410,7 +11506,7 @@
       meta.className = 'muted';
       const bits = [];
       if (s.ip) bits.push(s.ip);
-      bits.push(s.lastSeen ? 'seen ' + timeAgo(s.lastSeen) : 'unknown');
+      bits.push(s.lastSeen ? tr('seen ' + relativeAgo(s.lastSeen)) : tr('unknown'));
       meta.textContent = bits.join(' · ');
       info.appendChild(meta);
       row.appendChild(info);
@@ -11430,7 +11526,7 @@
     actions.className = 'actions';
     if (data.sessions.length > 1) {
       actions.appendChild(button('End all other sessions', 'danger', async () => {
-        if (!confirm('Sign out every other device?')) return;
+        if (!confirm(tr('Sign out every other device?'))) return;
         try {
           const res = await api('/api/sessions/terminate-others', { method: 'POST' });
           toast('Ended ' + res.terminated + ' session' + (res.terminated === 1 ? '' : 's'));
@@ -11505,10 +11601,18 @@
     if (!track) return;
     const title = $('miniTitle');
     const sub = $('miniSub');
-    if (title && title.textContent !== track.name) title.textContent = track.name || 'Pinned track';
-    const who = track.displayName ? track.displayName + "'s profile" : 'Profile track';
+    if (title) {
+      const nextTitle = track.name || tr('Pinned track');
+      if (title.textContent !== nextTitle) title.textContent = nextTitle;
+      if (track.name) title.setAttribute('data-no-i18n', '');
+      else title.removeAttribute('data-no-i18n');
+    }
+    const who = track.displayName ? tr(track.displayName + "'s profile") : tr('Profile track');
     const label = track.duration ? who + ' · ' + fmtTrackTime(track.duration) : who;
-    if (sub && sub.textContent !== label) sub.textContent = label;
+    if (sub && sub.dataset.label !== label) {
+      sub.dataset.label = label;
+      sub.textContent = label;
+    }
     setIcon($('miniPlay'), S.miniPlaying ? 'pause' : 'play');
     refreshMiniBar();
   }
@@ -11534,10 +11638,10 @@
     const t = document.createElement('div');
     t.className = 'pt-title';
     if (track.name) t.setAttribute('data-no-i18n', '');
-    t.textContent = track.name || 'Pinned track';
+    t.textContent = track.name || tr('Pinned track');
     const sub = document.createElement('div');
     sub.className = 'pt-sub';
-    sub.textContent = owner ? owner + ' · profile music' : 'Profile music';
+    sub.textContent = tr(owner ? owner + ' · profile music' : 'Profile music');
     meta.appendChild(t);
     meta.appendChild(sub);
     play.addEventListener('click', () => {
@@ -11718,11 +11822,11 @@
     if (!box || box.hidden) return;
     const s = S.call;
     let status;
-    if (s.phase === 'ringing') status = 'Ringing…';
-    else if (s.phase === 'incoming') status = 'Incoming…';
-    else if (s.phase === 'connecting') status = 'Connecting…';
+    if (s.phase === 'ringing') status = tr('Ringing…');
+    else if (s.phase === 'incoming') status = tr('Incoming…');
+    else if (s.phase === 'connecting') status = tr('Connecting…');
     else status = fmtDur((Date.now() - (s.startedAt || Date.now())) / 1000);
-    if (s.call.group) status = s.call.joinedCount + ' on the call · ' + status;
+    if (s.call.group) status = tr(s.call.joinedCount + ' on the call · ' + status);
     const el = $('pipStatus');
     if (el && el.textContent !== status) el.textContent = status;
   }
@@ -11740,12 +11844,12 @@
 
   function pipStatusText(session) {
     let status;
-    if (session.phase === 'ringing') status = 'Ringing…';
-    else if (session.phase === 'incoming') status = 'Incoming…';
-    else if (session.phase === 'connecting') status = 'Connecting…';
-    else if (session.phase === 'failed') status = 'Call failed';
+    if (session.phase === 'ringing') status = tr('Ringing…');
+    else if (session.phase === 'incoming') status = tr('Incoming…');
+    else if (session.phase === 'connecting') status = tr('Connecting…');
+    else if (session.phase === 'failed') status = tr('Call failed');
     else status = fmtDur((Date.now() - (session.startedAt || Date.now())) / 1000);
-    if (session.call.group) status = session.call.joinedCount + ' on the call · ' + status;
+    if (session.call.group) status = tr(session.call.joinedCount + ' on the call · ' + status);
     return status;
   }
 
@@ -11868,12 +11972,12 @@
     const mute = doc.createElement('button');
     mute.type = 'button';
     mute.className = 'ctl';
-    mute.title = 'Mute';
+    mute.title = tr('Mute');
     mute.appendChild(svg(micPaths));
     const end = doc.createElement('button');
     end.type = 'button';
     end.className = 'ctl end';
-    end.title = 'End call';
+    end.title = tr('End call');
     end.appendChild(svg(endPaths));
 
     mute.addEventListener('click', (e) => { e.stopPropagation(); toggleMute(); });
@@ -11924,7 +12028,7 @@
     }
 
     pip.mute.classList.toggle('on', !!session.muted);
-    pip.mute.title = session.muted ? 'Unmute' : 'Mute';
+    pip.mute.title = tr(session.muted ? 'Unmute' : 'Mute');
     pip.mute.setAttribute('aria-label', pip.mute.title);
     pip.mute.replaceChildren(pip.svg(session.muted ? pip.micOffPaths : pip.micPaths));
   }
@@ -12006,10 +12110,10 @@
     const call = session.call;
     if (call.group) {
       const chat = S.chats.get(call.chatId);
-      return { name: (chat && chat.title) || 'Group call', color: (chat && chat.color) || '#3a6f9e' };
+      return { name: (chat && chat.title) || tr('Group call'), color: (chat && chat.color) || '#3a6f9e' };
     }
     const other = (session.role === 'caller' ? call.callee : call.caller) || call.caller;
-    return { name: other ? other.displayName : 'Call', color: other ? other.color : '#3a6f9e' };
+    return { name: other ? other.displayName : tr('Call'), color: other ? other.color : '#3a6f9e' };
   }
 
   function renderCall() {
@@ -12028,20 +12132,25 @@
 
     let status = '';
     if (session.phase === 'incoming') {
-      status = (isVideo ? 'Incoming video call' : 'Incoming call') + '…';
+      status = tr(isVideo ? 'Incoming video call…' : 'Incoming call…');
       if (group) status = peer.name + ' · ' + status;
     } else if (session.phase === 'ringing') {
-      status = group ? 'Calling ' + ((call.participants || []).length - 1) + ' people…' : 'Ringing…';
+      status = group
+        ? tr('Calling ' + ((call.participants || []).length - 1) + ' people…')
+        : tr('Ringing…');
     } else if (session.phase === 'connecting') {
-      status = 'Connecting…';
+      status = tr('Connecting…');
     } else if (session.phase === 'active') {
       status = fmtDur((Date.now() - (session.startedAt || Date.now())) / 1000);
-      if (group) status = call.joinedCount + ' on the call · ' + status;
+      if (group) status = tr(call.joinedCount + ' on the call · ' + status);
     } else if (session.phase === 'failed') {
-      status = 'Call failed';
+      status = tr('Call failed');
     }
     const statusEl = $('callStatus');
-    if (statusEl.textContent !== status) statusEl.textContent = status;
+    if (statusEl.dataset.text !== status) {
+      statusEl.dataset.text = status;
+      statusEl.textContent = status;
+    }
     statusEl.classList.toggle('warn', session.phase === 'failed');
     if (callPip) paintCallPip();
 
@@ -12175,9 +12284,8 @@
       const parts = tile._parts;
       const mine = p.id === S.me.id;
       paintAvatar(parts.av, p);
-      if (parts.name.textContent !== (mine ? 'You' : p.displayName)) {
-        parts.name.textContent = mine ? 'You' : p.displayName;
-      }
+      const shownName = mine ? tr('You') : (p.deleted ? tr('Deleted user') : p.displayName);
+      if (parts.name.textContent !== shownName) parts.name.textContent = shownName;
       parts.mute.hidden = !(p.muted || (mine && S.call.muted));
       tile.classList.toggle('sharing', !!(p.sharing || (mine && S.call.sharing)));
       const stream = mine ? S.localStream : peerStreamFor(p.id);
@@ -12699,7 +12807,7 @@
     if (S.call.call.group && who && Number(userId) !== Number(S.me.id)) {
       const label = document.createElement('span');
       label.className = 'call-reaction-who';
-      label.textContent = who.displayName || who.username || '';
+      label.textContent = who.deleted ? tr('Deleted user') : (who.displayName || who.username || '');
       span.appendChild(label);
     }
     /* A little horizontal jitter keeps ten simultaneous reactions from stacking exactly. */
@@ -13114,7 +13222,7 @@
        as another app is in front. PiP is only the visible half of staying alive. */
     const callChat = S.call && S.call.call ? S.chats.get(S.call.call.chatId) : null;
     nativeCall('startCallService', {
-      title: (callChat && (callChat.title || callChat.name)) || 'Nest call',
+      title: (callChat && (callChat.title || callChat.name)) || tr('Nest call'),
       video: !!(S.call && S.call.kind === 'video'),
     }, null);
     S.callTimer = setInterval(() => {
@@ -13489,7 +13597,7 @@
     const own = document.createElement('button');
     own.type = 'button';
     own.className = 'story-item';
-    own.title = mine ? 'My story' : 'Add to my story';
+    own.title = tr(mine ? 'My story' : 'Add to my story');
     const ownRing = document.createElement('div');
     ownRing.className = 'story-ring ' + (mine ? (mine.hasUnviewed ? '' : 'seen') : 'mine');
     const ownAv = document.createElement('div');
@@ -13521,7 +13629,7 @@
       const item = document.createElement('button');
       item.type = 'button';
       item.className = 'story-item';
-      item.title = g.user.displayName + ' — ' + g.stories.length + ' ' + (g.stories.length === 1 ? 'story' : 'stories');
+      item.title = tr(g.user.displayName + ' — ' + g.stories.length + ' ' + (g.stories.length === 1 ? 'story' : 'stories'));
       const ring = document.createElement('div');
       ring.className = 'story-ring ' + (g.hasUnviewed ? '' : 'seen');
       const av = document.createElement('div');
@@ -13870,7 +13978,7 @@
     }
     const foot = document.createElement('div');
     foot.className = 'sv-poll-foot';
-    foot.textContent = poll.totalVotes + (poll.totalVotes === 1 ? ' vote' : ' votes');
+    foot.textContent = tr(poll.totalVotes + (poll.totalVotes === 1 ? ' vote' : ' votes'));
     host.appendChild(foot);
   }
 
@@ -13902,7 +14010,7 @@
 
     paintAvatar($('svAvatar'), view.group.user);
     $('svName').textContent = view.group.user.displayName;
-    $('svTime').textContent = timeAgo(story.createdAt) + ' · ' + story.ttlHours + ' h';
+    $('svTime').textContent = tr(relativeAgo(story.createdAt)) + ' · ' + tr(story.ttlHours + ' h');
 
     S.storyPaused = false;
     S.storyPausedRemaining = 0;
@@ -14162,7 +14270,7 @@
             tools.querySelectorAll('button').forEach((x) => x.classList.toggle('active', x === b));
             if (id === 'erase') undo();
             if (id === 'text') {
-              const text = window.prompt('Text to add');
+              const text = window.prompt(tr('Text to add'));
               if (text) {
                 ctx.font = 'bold ' + Math.round(canvas.width / 14) + 'px system-ui, sans-serif';
                 ctx.fillStyle = colour;
@@ -14172,7 +14280,7 @@
               }
             }
             if (id === 'sticker') {
-              const emoji = window.prompt('Emoji sticker', '❤️');
+              const emoji = window.prompt(tr('Emoji sticker'), '❤️');
               if (emoji) {
                 ctx.font = Math.round(canvas.width / 6) + 'px system-ui, sans-serif';
                 ctx.textAlign = 'center';
@@ -14183,7 +14291,7 @@
             /* A place sticker is drawn into the picture like the other stickers, but as a pill
                rather than loose text: a bare place name over a photo reads as a caption. */
             if (id === 'place') {
-              const place = window.prompt('Place name', '');
+              const place = window.prompt(tr('Place name'), '');
               if (place) drawPlaceSticker(ctx, canvas, place.slice(0, 40));
               mode = 'draw';
             }
@@ -14272,7 +14380,7 @@
     const key = 'hl:' + highlightId;
     S.storyGroups = S.storyGroups.filter((g) => g.user.id !== key);
     S.storyGroups.push({
-      user: { id: key, displayName: title || res.highlight.title || 'Highlight', avatarUrl: coverUrl || null },
+      user: { id: key, displayName: title || res.highlight.title || tr('Highlight'), avatarUrl: coverUrl || null },
       stories: res.highlight.stories,
       hasUnviewed: false,
       allViewed: true,
@@ -14508,8 +14616,12 @@
       row.className = 'privacy-row';
       const name = document.createElement('span');
       name.className = 'privacy-label';
-      name.setAttribute('data-no-i18n', '');
-      name.textContent = m.displayName + (m.role === 'owner' ? ' (owner)' : m.role === 'admin' ? ' (admin)' : '');
+      const nameText = document.createElement('span');
+      nameText.setAttribute('data-no-i18n', '');
+      nameText.textContent = m.displayName;
+      name.appendChild(nameText);
+      if (m.role === 'owner') name.appendChild(document.createTextNode(' ' + tr('(owner)')));
+      else if (m.role === 'admin') name.appendChild(document.createTextNode(' ' + tr('(admin)')));
       row.appendChild(name);
       const input = document.createElement('input');
       input.placeholder = 'Title';
@@ -14651,7 +14763,12 @@
         if (c.role !== 'owner' && c.role !== 'admin') continue;
         const opt = document.createElement('option');
         opt.value = String(c.id);
-        opt.textContent = c.title || 'Group';
+        if (c.title) {
+          opt.setAttribute('data-no-i18n', '');
+          opt.textContent = c.title;
+        } else {
+          opt.textContent = tr('Group');
+        }
         if (String(chat.linkedChatId || '') === String(c.id)) opt.selected = true;
         pick.appendChild(opt);
       }
@@ -15478,6 +15595,10 @@
         /* Silence and a deliberate stop are not failures. */
         if (code === 'no-speech' || code === 'aborted') return done(null);
         if (code === 'not-allowed') return done(new Error('Microphone access was blocked'));
+        if (code === 'audio-capture') return done(new Error('Microphone unavailable'));
+        if (code === 'language-not-supported') {
+          return done(new Error('This language is not supported for transcription'));
+        }
         if (code === 'network') {
           return done(new Error('The speech service is unreachable. It needs a connection, but your audio never leaves the device.'));
         }
@@ -15546,19 +15667,19 @@
       const again = document.createElement('button');
       again.type = 'button';
       again.className = 'transcribe-btn';
-      again.innerHTML = icon('text') + '<span>Transcribe again</span>';
-      again.title = 'Runs recognition on this device. Nothing is uploaded.';
+      again.innerHTML = icon('text') + '<span>' + esc(tr('Transcribe again')) + '</span>';
+      again.title = tr('Runs recognition on this device. Nothing is uploaded.');
       again.addEventListener('click', async (e) => {
         e.stopPropagation();
         again.disabled = true;
-        again.querySelector('span').textContent = 'Listening…';
+        again.querySelector('span').textContent = tr('Listening…');
         try {
           const text = await transcribeAudio(url);
           out.textContent = text || existing;
         } catch (err) {
           toast(err.message);
         } finally {
-          again.querySelector('span').textContent = 'Transcribe again';
+          again.querySelector('span').textContent = tr('Transcribe again');
           again.disabled = false;
         }
       });
@@ -15573,24 +15694,24 @@
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'transcribe-btn';
-    b.innerHTML = icon('text') + '<span>Transcribe</span>';
-    b.title = 'Transcribes with the browser\'s own speech service. Nothing is uploaded.';
+    b.innerHTML = icon('text') + '<span>' + esc(tr('Transcribe')) + '</span>';
+    b.title = tr('Transcribes with the browser\'s own speech service. Nothing is uploaded.');
     b.addEventListener('click', async (e) => {
       e.stopPropagation();
       b.disabled = true;
-      b.querySelector('span').textContent = 'Listening…';
+      b.querySelector('span').textContent = tr('Listening…');
       try {
         /* The note's audio is routed into recognition as a media track, not played aloud:
            see transcribeAudio. Playback would be audible on a phone and would make the
            transcript depend on the speaker and the room. */
         const text = await transcribeAudio(url);
         out.hidden = false;
-        out.textContent = text || 'Nothing recognizable was heard.';
-        b.querySelector('span').textContent = 'Transcribe again';
+        out.textContent = text || tr('Nothing recognizable was heard.');
+        b.querySelector('span').textContent = tr('Transcribe again');
       } catch (err) {
         out.hidden = false;
-        out.textContent = err.message;
-        b.querySelector('span').textContent = 'Transcribe';
+        out.textContent = tr(err.message);
+        b.querySelector('span').textContent = tr('Transcribe');
       } finally {
         b.disabled = false;
       }
@@ -15800,6 +15921,7 @@
       const head = document.createElement('div');
       head.className = 'muted';
       head.style.margin = '12px 0 6px';
+      head.setAttribute('data-no-i18n', '');
       head.textContent = pack.title;
       card.appendChild(head);
       const grid = document.createElement('div');
@@ -15990,7 +16112,7 @@
       Files: (data.media && data.media.file) || [],
     };
     const paint = (name) => {
-      tabs.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.textContent === name));
+      tabs.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
       body.innerHTML = '';
       const items = panes[name] || [];
       if (!items.length) {
@@ -16022,7 +16144,7 @@
           meta.className = 'li-meta';
           const title = document.createElement('div');
           title.className = 'li-title';
-          title.textContent = it.name || name;
+          title.textContent = it.name || tr(name);
           meta.appendChild(title);
           row.appendChild(meta);
           body.appendChild(row);
@@ -16032,7 +16154,8 @@
     for (const name of Object.keys(panes)) {
       const b = document.createElement('button');
       b.type = 'button';
-      b.textContent = name;
+      b.dataset.tab = name;
+      b.textContent = tr(name);
       b.addEventListener('click', () => paint(name));
       tabs.appendChild(b);
     }
@@ -16052,9 +16175,11 @@
     S.pending = [];
   }
 
-  /* The real visible height, not `100vh`. Android's URL bar and the on-screen keyboard change
-     the viewport without firing a window resize on some WebViews, so the composer ended up
-     underneath the keyboard. visualViewport reports both, and the CSS uses --app-height. */
+  /* The real visible rectangle, not `100vh`. Three different things move it:
+     Android's URL bar, the on-screen keyboard, and iOS Safari panning the visual viewport
+     upwards to reveal a focused field. `visualViewport` reports all of them; CSS pins the
+     app and every full-screen layer to `--vv-top` + `--vv-height`, so the composer stays
+     directly above the keyboard instead of jumping to the top of the screen. */
   function bindViewport() {
     const root = document.documentElement;
     let frame = 0;
@@ -16062,12 +16187,25 @@
       frame = 0;
       const vv = window.visualViewport;
       const height = vv ? vv.height : window.innerHeight;
-      if (height > 0) root.style.setProperty('--app-height', Math.round(height) + 'px');
       const keyboard = !!(vv && window.innerHeight - vv.height > 120);
+      /* iOS pans the layout viewport when a field near the bottom receives focus. The app is
+         fixed to the layout viewport, so it must follow that pan or the whole screen appears
+         to scroll upwards. A pinch-zoom also changes offsetTop, so only follow it while the
+         keyboard is open. */
+      const top = keyboard && vv && vv.offsetTop > 0 ? vv.offsetTop : 0;
+      const messages = $('messages');
+      /* Read the scroll position *before* the height changes: a reader who is looking at old
+         messages must stay there, while someone typing at the bottom should follow the new
+         bottom edge. */
+      const stick = !!(messages && messages.scrollHeight - messages.scrollTop - messages.clientHeight < 160);
+      if (height > 0) {
+        root.style.setProperty('--app-height', Math.round(height) + 'px');
+        root.style.setProperty('--vv-height', Math.round(height) + 'px');
+      }
+      root.style.setProperty('--vv-top', Math.round(top) + 'px');
       document.body.classList.toggle('keyboard-open', keyboard);
-      if (keyboard && document.activeElement === $('input')) {
-        const messages = $('messages');
-        if (messages) messages.scrollTop = messages.scrollHeight;
+      if (keyboard && stick && document.activeElement === $('input') && messages) {
+        requestAnimationFrame(() => { messages.scrollTop = messages.scrollHeight; });
       }
     };
     const schedule = () => {
@@ -16080,6 +16218,12 @@
     }
     window.addEventListener('resize', schedule);
     window.addEventListener('orientationchange', () => setTimeout(schedule, 140));
+    /* Belt and braces: iOS can still try to scroll the document itself. Only inner panes
+       scroll in this app, so any document scroll is an artefact of the keyboard and must be
+       undone before it moves the fixed layout. */
+    window.addEventListener('scroll', () => {
+      if (window.scrollX || window.scrollY) window.scrollTo(0, 0);
+    }, { passive: true });
     apply();
   }
 
@@ -16206,6 +16350,16 @@
         sendText();
       }
     });
+    /* iOS opens the keyboard in the same gesture and then moves the visual viewport. If the
+       reader was at the bottom, keep the newest bubble above the composer while that happens;
+       bindViewport repeats the correction on every resize frame. */
+    $('input').addEventListener('focus', () => {
+      autosize();
+      const messages = $('messages');
+      if (messages && messages.scrollHeight - messages.scrollTop - messages.clientHeight < 160) {
+        requestAnimationFrame(() => { messages.scrollTop = messages.scrollHeight; });
+      }
+    });
     $('fmtToggle').addEventListener('click', () => {
       $('fmtBar').hidden = !$('fmtBar').hidden;
     });
@@ -16286,7 +16440,7 @@
         } else if (act === 'silent') {
           COMPOSER.silent = !COMPOSER.silent;
           $('sendBtn').classList.toggle('silent', COMPOSER.silent);
-          $('sendBtn').title = COMPOSER.silent ? 'Silent send — no sound' : 'Send (hold to pick an effect)';
+          $('sendBtn').title = tr(COMPOSER.silent ? 'Silent send — no sound' : 'Send (hold to pick an effect)');
           toast(COMPOSER.silent ? 'Silent send on' : 'Silent send off');
         }
       });

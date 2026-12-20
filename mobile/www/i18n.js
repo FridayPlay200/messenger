@@ -852,12 +852,186 @@
     'Share…': 'Поделиться…',
     'Testing…': 'Проверка…',
     'Updating…': 'Обновление…',
-    'Uploading…': 'Загрузка…'
+    'Uploading…': 'Загрузка…',
+    /* Dynamic labels and server-side validation. These are shown verbatim in toasts and in
+       the auth card, so they need an exact translation rather than a rule. */
+    'Story from': 'История от',
+    'Topics (separate threads)': 'Темы (отдельные ветки)',
+    'A channel cannot discuss into itself': 'Канал не может обсуждаться сам с собой',
+    "A direct chat takes the person's photo": 'В личном чате используется фото собеседника',
+    'A profile keeps up to 12 photos': 'В профиле может быть до 12 фото',
+    'A quiz answer cannot be changed': 'Ответ викторины нельзя изменить',
+    'Account password is wrong': 'Неверный пароль аккаунта',
+    'Avatar must be PNG, JPEG or WebP': 'Аватар должен быть PNG, JPEG или WebP',
+    'Avatar must be an image you uploaded': 'Аватар должен быть загруженным изображением',
+    'Avatar too large': 'Аватар слишком большой',
+    'Cannot delete this message': 'Нельзя удалить это сообщение',
+    'Cannot edit this message': 'Нельзя изменить это сообщение',
+    'Chunk exceeds the declared total': 'Фрагмент превышает заявленный общий размер',
+    'Cloud password must be 4–200 characters': 'Облачный пароль должен быть от 4 до 200 символов',
+    'Could not change password': 'Не удалось изменить пароль',
+    'Could not create chat': 'Не удалось создать чат',
+    'Current cloud password is wrong': 'Неверный текущий облачный пароль',
+    'Current passcode is wrong': 'Неверный текущий код доступа',
+    'Current password is wrong': 'Неверный текущий пароль',
+    'DM has two members': 'В личном чате два участника',
+    'Emoji not found': 'Эмодзи не найден',
+    'Empty chunk': 'Пустой фрагмент',
+    'Invite code is required': 'Требуется код приглашения',
+    'Login failed': 'Не удалось войти',
+    'Missing content type': 'Не указан тип содержимого',
+    'New password must be 6–200 characters': 'Новый пароль должен быть от 6 до 200 символов',
+    'Not visible to you': 'Недоступно для вас',
+    'Only admins can clear history for everyone': 'Только администраторы могут очистить историю для всех',
+    'Only audio files can be pinned': 'Закреплять можно только аудиофайлы',
+    'Passcode must be 4–8 digits': 'Код доступа должен состоять из 4–8 цифр',
+    'Password must be 6–200 characters': 'Пароль должен быть от 6 до 200 символов',
+    'Photo must be an image you uploaded': 'Фото должно быть загруженным изображением',
+    'Poll not found': 'Опрос не найден',
+    'Privacy must be an object': 'Настройки приватности должны быть объектом',
+    'Registration failed': 'Не удалось зарегистрироваться',
+    'Shortcode must be 2–24 letters, digits or _': 'Короткий код должен быть из 2–24 букв, цифр или _',
+    'Sticker not found': 'Стикер не найден',
+    'Stickers must be PNG, WebP, JPEG, GIF, APNG or a short video': 'Стикеры должны быть PNG, WebP, JPEG, GIF, APNG или коротким видео',
+    'That emoji cannot be used as a status': 'Это эмодзи нельзя использовать как статус',
+    'That is this device. Use Log out instead.': 'Это текущее устройство. Используйте «Выйти».',
+    'This message cannot be edited': 'Это сообщение нельзя изменить',
+    'This message cannot be forwarded': 'Это сообщение нельзя переслать',
+    'This pack is private': 'Этот набор стикеров приватный',
+    'This poll is closed': 'Этот опрос закрыт',
+    'Too many accounts from this network, try later': 'Слишком много аккаунтов из этой сети, попробуйте позже',
+    'Too many attempts, wait 10 minutes': 'Слишком много попыток, подождите 10 минут',
+    'Upload a sticker first': 'Сначала загрузите стикер',
+    'Upload incomplete': 'Загрузка не завершена',
+    'Use MP3, M4A, OGG or WAV': 'Используйте MP3, M4A, OGG или WAV',
+    'Username already taken': 'Имя пользователя уже занято',
+    'Username: 3–24 chars, a–z, 0–9, _': 'Имя пользователя: 3–24 символа, a–z, 0–9, _',
+    'View-once media cannot be forwarded': 'Медиа с однократным просмотром нельзя переслать',
+    'Wrong username or password': 'Неверное имя пользователя или пароль',
+    /* Labels rendered inside a message bubble, which the DOM translator skips as a unit. */
+    'Opened': 'Открыто',
+    'Opening…': 'Открываем…',
+    'edited': 'изменено',
+    'error': 'ошибка',
+    'quiz': 'викторина',
+    'anonymous': 'анонимный',
+    'closed': 'закрыт',
+    'closes': 'закрывается',
+    'Microphone unavailable': 'Микрофон недоступен',
+    'This language is not supported for transcription': 'Этот язык не поддерживается для расшифровки',
+    'author can no longer post': 'автор больше не может писать',
+    'gone': 'удалено',
+    'not a file': 'не файл',
+    'packIds required': 'Требуется packIds',
+    'too large': 'слишком большой',
+    'unauthorized': 'требуется авторизация',
+    /* Labels outside bubbles: dialogs, pickers, hints and form rows. */
+    'General': 'Общее',
+    'Name': 'Название',
+    'Direct': 'Личные',
+    'Size': 'Размер',
+    'Colour': 'Цвет',
+    'Tag': 'Метка',
+    'Brush': 'Кисть',
+    'Eraser': 'Ластик',
+    'Icon (one emoji)': 'Значок (один эмодзи)',
+    'Notifications': 'Уведомления',
+    'Active sessions': 'Активные сеансы',
+    'New poll': 'Новый опрос',
+    'Multiple answers': 'Несколько ответов',
+    'Anonymous vote': 'Анонимное голосование',
+    'Quiz mode (one right answer, final)': 'Режим викторины (один верный ответ, без изменения)',
+    'Close automatically': 'Закрыть автоматически',
+    'Send as view-once': 'Отправить как одноразовое',
+    'Hide with a spoiler': 'Скрыть под спойлером',
+    'Send with effect': 'Отправить с эффектом',
+    'The animation plays for everyone when the message arrives.': 'Анимация воспроизведётся у всех при получении сообщения.',
+    'Or pick a date and time': 'Или выберите дату и время',
+    'Sticker Studio': 'Студия стикеров',
+    'Sticker tools': 'Инструменты стикера',
+    'Move / crop': 'Сдвиг / обрезка',
+    'Remove background': 'Удалить фон',
+    'Delete message': 'Удалить сообщение',
+    'Choose how to delete it.': 'Выберите, как удалить сообщение.',
+    'Forward to…': 'Переслать…',
+    'Hide sender name': 'Скрыть имя отправителя',
+    'Remove caption': 'Удалить подпись',
+    'Pinned messages': 'Закреплённые сообщения',
+    'Send a reaction': 'Отправить реакцию',
+    'A photo or a short video, visible for a day unless you choose otherwise.': 'Фото или короткое видео. Видно один день, если не выбрать другой срок.',
+    'New story': 'Новая история',
+    'Edit story': 'Изменить историю',
+    'Highlights keep stories after they expire.': 'Подборки сохраняют истории после истечения срока.',
+    'Join chat': 'Присоединиться к чату',
+    '“Contacts” means people who share a chat with you.': '«Контакты» — это люди, у которых с вами есть общий чат.',
+    'Stealth mode: watch stories anonymously': 'Режим невидимки: смотреть истории анонимно',
+    'Confirm password': 'Подтвердите пароль',
+    'Enter your account password to set a passcode.': 'Введите пароль аккаунта, чтобы установить код-пароль.',
+    'Enter your passcode to continue.': 'Введите код-пароль, чтобы продолжить.',
+    'Nest is locked': 'Nest заблокирован',
+    'These settings apply to this device.': 'Эти настройки действуют только на этом устройстве.',
+    'Separate tags with a space or a comma.': 'Разделяйте метки пробелом или запятой.',
+    'travel ideas': 'идеи для путешествий',
+    '… preview truncated': '… предпросмотр обрезан',
+    'socket.io failed to load — retrying': 'Не удалось загрузить socket.io — повторяем попытку',
+    'The app is installed locally. Enter the phone server’s tunnel address and, optionally, its home Wi-Fi address. The faster one is used automatically.': 'Приложение установлено локально. Укажите адрес туннеля сервера на телефоне и, при желании, его домашний адрес Wi-Fi. Автоматически выбирается более быстрый.',
+    'This browser is already talking to the server that served the page. The fields below are used by the installed Android and desktop apps.': 'Этот браузер уже подключён к серверу, который открыл страницу. Поля ниже используются установленными приложениями для Android и компьютера.',
+    'Camera unavailable': 'Камера недоступна',
+    'just now': 'только что',
+    'unknown': 'неизвестно',
+    '(you)': '(вы)',
+    '(owner)': '(владелец)',
+    '(admin)': '(админ)',
+    'Incoming call…': 'Входящий звонок…',
+    'Incoming video call…': 'Входящий видеозвонок…',
+    'Hold to record a video message; tap to switch to voice': 'Удерживайте для записи видеосообщения; нажмите, чтобы переключиться на голос',
+    'Hold to record a voice message; tap to switch to video': 'Удерживайте для записи голосового сообщения; нажмите, чтобы переключиться на видео',
+    'Headset': 'Гарнитура',
+    'Phone': 'Телефон',
+    'Only photos can be edited; videos go as they are': 'Редактировать можно только фото; видео отправляются как есть',
+    'Create a group first; only groups you admin can hold comments.': 'Сначала создайте группу; комментарии могут быть только в группах, где вы администратор.',
+    'Not a member of this chat': 'Вы не участник этого чата',
+    'Only admins can post here': 'Здесь могут писать только администраторы',
+    'Media required': 'Требуется медиафайл',
+    'A poll needs a question and two options': 'Для опроса нужны вопрос и два варианта',
+    'Sending links is restricted for you in this group': 'Отправка ссылок ограничена для вас в этой группе',
+    'Unknown media': 'Неизвестный медиафайл',
+    'That media is not yours': 'Этот медиафайл вам не принадлежит',
+    'Calls are available in direct and group chats': 'Звонки доступны в личных и групповых чатах',
+    'No one to call': 'Некому звонить',
+    'This person does not accept calls from you': 'Этот человек не принимает от вас звонки',
+    'Everyone is offline': 'Все не в сети',
+    'Member': 'Участник',
+    'Someone': 'Кто-то',
+    'Deleted message': 'Удалённое сообщение',
+    'Deleted user': 'Удалённый пользователь',
+    'Forwarded from a deleted user': 'Переслано от удалённого пользователя',
+    'GIF unavailable': 'GIF недоступен',
+    'Forbidden': 'Доступ запрещён',
+    'This message was opened once': 'Это сообщение можно открыть только один раз',
+    'This account has a cloud password': 'У аккаунта установлен облачный пароль',
+    'You are already in a call': 'Вы уже в звонке',
+    'Someone is already in a call': 'Кто-то уже в звонке',
+    'Forward failed': 'Не удалось переслать',
+    'Server error': 'Ошибка сервера',
+    'No builds here': 'Здесь нет сборок',
+    'Bad artifact name': 'Недопустимое имя файла',
+    'No such build': 'Такой сборки нет',
+    'Nest Basics': 'Основы Nest',
+    'Unknown device': 'Неизвестное устройство',
+    'Firefox on Android': 'Firefox на Android',
+    'Browser': 'Браузер',
+    'System': 'Система',
+    'Auth required': 'Требуется вход'
   };
 
   var RULES = [
-    [/^(.+)'s profile · (.+)$/, function (m) { return 'Профиль: ' + m[1] + ' · ' + m[2]; }],
-    [/^(.+)'s profile$/, function (m) { return 'Профиль: ' + m[1]; }],
+    [/^(.+)'s profile · (.+)$/, function (m) {
+      return (m[1] === 'You' ? 'Ваш профиль' : 'Профиль: ' + m[1]) + ' · ' + m[2];
+    }],
+    [/^(.+)'s profile$/, function (m) {
+      return m[1] === 'You' ? 'Ваш профиль' : 'Профиль: ' + m[1];
+    }],
     [/^Reply to (.+)$/, function (m) { return 'Ответ: ' + m[1]; }],
     [/^Shared by (.+)$/, function (m) { return 'Поделился(ась): ' + m[1]; }],
     [/^@(\S+) · (owner|admin|member)$/, function (m) {
@@ -904,35 +1078,59 @@
       return 'Сообщения исчезнут через ' + translateText(m[1]);
     }],
     [/^Upload failed at (.+) — check the connection$/, function (m) {
-      return 'Загрузка прервалась на ' + m[1] + ' — проверьте соединение';
+      return 'Загрузка прервалась на ' + translateText(m[1]) + ' — проверьте соединение';
     }],
-    [/^Upload failed at (.+)$/, function (m) { return 'Загрузка прервалась на ' + m[1]; }],
-    [/^Freed (.+)$/, function (m) { return 'Освобождено ' + m[1]; }],
+    [/^Upload failed at (.+)$/, function (m) { return 'Загрузка прервалась на ' + translateText(m[1]); }],
+    [/^Freed (.+)$/, function (m) { return 'Освобождено ' + translateText(m[1]); }],
     [/^Could not load the recording \((\d+)\)$/, function (m) {
       return 'Не удалось загрузить запись (' + m[1] + ')';
     }],
-    [/^Reply failed: (.+)$/, function (m) { return 'Не удалось ответить: ' + m[1]; }],
+    [/^Reply failed: (.+)$/, function (m) { return 'Не удалось ответить: ' + translateText(m[1]); }],
     [/^A queued message could not be sent: (.+)$/, function (m) {
-      return 'Не удалось отправить отложенное сообщение: ' + m[1];
+      return 'Не удалось отправить отложенное сообщение: ' + translateText(m[1]);
     }],
-    [/^Transcription failed: (.+)$/, function (m) { return 'Не удалось распознать: ' + m[1]; }],
-    [/^Audio: (.+) disconnected$/, function (m) { return 'Звук: ' + m[1] + ' отключён'; }],
-    [/^Audio: (.+)$/, function (m) { return 'Звук: ' + m[1]; }],
+    [/^Transcription failed: (.+)$/, function (m) { return 'Не удалось распознать: ' + translateText(m[1]); }],
+    [/^HTTP (\d+)$/, function (m) { return 'Ошибка HTTP ' + m[1]; }],
+    [/^Audio: (.+) disconnected$/, function (m) { return 'Аудио: ' + translateText(m[1]) + ' отключён'; }],
+    [/^Audio: (.+)$/, function (m) { return 'Аудио: ' + translateText(m[1]); }],
     [/^(\d+) on the call · (.+)$/, function (m) {
       return m[1] + ' в звонке · ' + translateText(m[2]);
     }],
     [/^Self-destruct: (.+)$/, function (m) { return 'Самоуничтожение: ' + translateText(m[1]); }],
     [/^Nest folder: (.+)$/, function (m) { return 'Папка Nest: ' + m[1]; }],
     [/^React (.+)$/, function (m) { return 'Реакция ' + m[1]; }],
-    [/^Calling (\d+) people:$/, function (m) {
-      return 'Вызов: ' + m[1] + ' ' + plural(Number(m[1]), 'человек', 'человека', 'человек');
+    [/^Calling (\d+) people([:…])$/, function (m) {
+      return 'Вызов: ' + m[1] + ' ' + plural(Number(m[1]), 'человек', 'человека', 'человек') + (m[2] === ':' ? ':' : '…');
     }],
     [/^Send (\d+) attachments?$/, function (m) {
       return 'Отправить ' + m[1] + ' ' + plural(Number(m[1]), 'вложение', 'вложения', 'вложений');
     }],
     [/^(\d+) members?$/, function (m) { return m[1] + ' ' + plural(Number(m[1]), 'участник', 'участника', 'участников'); }],
     [/^(\d+) subscribers?$/, function (m) { return m[1] + ' ' + plural(Number(m[1]), 'подписчик', 'подписчика', 'подписчиков'); }],
-    [/^(\d+) people$/, function (m) { return m[1] + ' человек'; }],
+    [/^(\d+) people$/, function (m) { return m[1] + ' ' + plural(Number(m[1]), 'человек', 'человека', 'человек'); }],
+    [/^(\d+) votes?$/, function (m) { return m[1] + ' ' + plural(Number(m[1]), 'голос', 'голоса', 'голосов'); }],
+    [/^(\d+) comments?$/, function (m) {
+      return m[1] + ' ' + plural(Number(m[1]), 'комментарий', 'комментария', 'комментариев');
+    }],
+    [/^(\d+)s$/, function (m) { return m[1] + ' с'; }],
+    [/^(\d+)m$/, function (m) { return m[1] + ' мин'; }],
+    [/^(\d+) tagged messages?$/, function (m) {
+      return m[1] + ' ' + plural(Number(m[1]), 'сообщение', 'сообщения', 'сообщений') + ' с меткой';
+    }],
+    [/^(.+) — (\d+) (?:story|stories)$/, function (m) {
+      return m[1] + ' — ' + m[2] + ' ' + plural(Number(m[2]), 'история', 'истории', 'историй');
+    }],
+    [/^(.+) · online$/, function (m) { return m[1] + ' · в сети'; }],
+    [/^(.+) · last seen (.+)$/, function (m) {
+      return m[1] + ' · был(а) в сети ' + translateText(m[2]);
+    }],
+    [/^(.+) · profile music$/, function (m) {
+      return (m[1] === 'You' ? 'Вы' : m[1]) + ' · музыка профиля';
+    }],
+    [/^🔒 secret · (.+)$/, function (m) { return '🔒 секретный · ' + translateText(m[1]); }],
+    [/^(.+) effect — send now$/, function (m) {
+      return 'Эффект «' + translateText(m[1]) + '» — отправить сейчас';
+    }],
     [/^(\d+) online$/, function (m) { return m[1] + ' в сети'; }],
     [/^(\d+) (?:views?|просмотров)$/, function (m) { return m[1] + ' ' + plural(Number(m[1]), 'просмотр', 'просмотра', 'просмотров'); }],
     [/^(\d+) (?:photos?|фото)$/, function (m) { return m[1] + ' ' + plural(Number(m[1]), 'фото', 'фото', 'фото'); }],
@@ -942,7 +1140,8 @@
     [/^(\d+) min ago$/, function (m) { return m[1] + ' мин назад'; }],
     [/^(\d+) h ago$/, function (m) { return m[1] + ' ч назад'; }],
     [/^last seen (.+)$/, function (m) { return 'был(а) в сети ' + translateText(m[1]); }],
-    [/^seen (.+)$/, function (m) { return 'был(а) ' + m[1]; }],
+    [/^seen (.+)$/, function (m) { return 'был(а) ' + translateText(m[1]); }],
+    [/^quoting “(.+)”$/, function (m) { return 'цитата «' + m[1] + '»'; }],
     [/^in (\d+) min$/, function (m) { return 'через ' + m[1] + ' мин'; }],
     [/^in (\d+) h$/, function (m) { return 'через ' + m[1] + ' ч'; }],
     [/^in (\d+) days?$/, function (m) { return 'через ' + m[1] + ' ' + plural(Number(m[1]), 'день', 'дня', 'дней'); }],
@@ -953,7 +1152,7 @@
       var unit = { s: 'с', min: 'мин', h: 'ч', d: 'д' }[m[2]];
       return m[1] + ' ' + unit;
     }],
-    [/^Showing (.+)$/, function (m) { return 'Показано: ' + m[1]; }],
+    [/^Showing (.+)$/, function (m) { return 'Показано: ' + translateText(m[1]); }],
     [/^Edit “(.+)”$/, function (m) { return 'Изменить «' + m[1] + '»'; }],
     [/^Nobody matches “(.+)”$/, function (m) { return 'Никого не найдено «' + m[1] + '»'; }],
     [/^(.+) · this device$/, function (m) { return m[1] + ' · это устройство'; }],
@@ -964,7 +1163,7 @@
     [/^(.+) created the group$/, function (m) { return m[1] + ' создал(а) группу'; }],
     [/^(.+) created the channel$/, function (m) { return m[1] + ' создал(а) канал'; }],
     [/^(.+) cleared the history$/, function (m) { return m[1] + ' очистил(а) историю'; }],
-    [/^Slow mode is on: one message every (.+)$/, function (m) { return 'Медленный режим включён: одно сообщение каждые ' + m[1]; }],
+    [/^Slow mode is on: one message every (.+)$/, function (m) { return 'Медленный режим включён: одно сообщение каждые ' + translateText(m[1]); }],
     [/^Slow mode is off$/, function () { return 'Медленный режим выключен'; }],
     [/^Topics enabled$/, function () { return 'Темы включены'; }],
     [/^Topics disabled$/, function () { return 'Темы выключены'; }],
@@ -973,8 +1172,39 @@
     [/^Missed (audio|video) call$/, function (m) { return 'Пропущенный ' + (m[1] === 'video' ? 'видеозвонок' : 'аудиозвонок'); }],
     [/^Declined (audio|video) call$/, function (m) { return 'Отклонённый ' + (m[1] === 'video' ? 'видеозвонок' : 'аудиозвонок'); }],
     [/^Cancelled (audio|video) call$/, function (m) { return 'Отменённый ' + (m[1] === 'video' ? 'видеозвонок' : 'аудиозвонок'); }],
-    [/^(Audio|Video) call · (.+)$/, function (m) { return (m[1] === 'Video' ? 'Видеозвонок' : 'Аудиозвонок') + ' · ' + m[2]; }],
-    [/^(\d+) people · (.+)$/, function (m) { return m[1] + ' человек · ' + m[2]; }],
+    [/^(Audio|Video) call · (.+)$/, function (m) { return (m[1] === 'Video' ? 'Видеозвонок' : 'Аудиозвонок') + ' · ' + translateText(m[2]); }],
+    [/^(\d+) people · (.+)$/, function (m) { return m[1] + ' ' + plural(Number(m[1]), 'человек', 'человека', 'человек') + ' · ' + translateText(m[2]); }],
+    [/^Story from (.+)$/, function (m) { return 'История от ' + m[1]; }],
+    [/^(.+) of media, plus (.+) of database\.$/, function (m) {
+      return translateText(m[1]) + ' медиа и ' + translateText(m[2]) + ' базы данных.';
+    }],
+    [/^([\d.]+) (B|KB|MB|GB)$/, function (m) {
+      var unit = { B: 'Б', KB: 'КБ', MB: 'МБ', GB: 'ГБ' }[m[2]];
+      return m[1] + ' ' + unit;
+    }],
+    [/^File too large \(max (.+) MB\)$/, function (m) { return 'Файл слишком большой (макс. ' + m[1] + ' МБ)'; }],
+    [/^Sticker too large \(max (.+) MB\)$/, function (m) { return 'Стикер слишком большой (макс. ' + m[1] + ' МБ)'; }],
+    [/^(.+) is too large \(max (.+)\)$/, function (m) {
+      return m[1] + ' слишком большой (макс. ' + translateText(m[2]) + ')';
+    }],
+    [/^Too many uploads\. Try again in (.+) min\.$/, function (m) { return 'Слишком много загрузок. Повторите через ' + m[1] + ' мин.'; }],
+    [/^Unknown value for (.+)$/, function (m) {
+      var key = { phone: 'телефона', lastSeen: 'времени последнего визита', photos: 'фото', calls: 'звонков', forwards: 'пересылки', birthday: 'дня рождения', stories: 'историй', privacy: 'приватности' }[m[1]] || m[1];
+      return 'Неизвестное значение для ' + key;
+    }],
+    [/^Unsupported (.+) type: (.+)$/, function (m) {
+      var kind = { photo: 'фото', video: 'видео', voice: 'голосового сообщения', audio: 'аудио', file: 'файла', sticker: 'стикера' }[m[1]] || m[1];
+      return 'Неподдерживаемый тип ' + kind + ': ' + m[2];
+    }],
+    [/^Upload exceeds the (.+) MB ceiling$/, function (m) { return 'Загрузка превышает предел ' + m[1] + ' МБ'; }],
+    [/^Sending (photo|video|voice|audio|file|sticker) is restricted for you in this group$/, function (m) {
+      var kind = { photo: 'фото', video: 'видео', voice: 'голосовых сообщений', audio: 'аудио', file: 'файлов', sticker: 'стикеров' }[m[1]] || m[1];
+      return 'Отправка ' + kind + ' ограничена для вас в этой группе';
+    }],
+    [/^(?:A )?group (video )?call is limited to (\d+) people on this server$/, function (m) {
+      var noun = plural(Number(m[2]), 'человека', 'человек', 'человек');
+      return (m[1] ? 'В групповом видеозвонке' : 'В групповом звонке') + ' может быть не более ' + m[2] + ' ' + noun + ' на этом сервере';
+    }],
     [/^(\d+) of (\d+)$/, function (m) { return m[1] + ' из ' + m[2]; }],
     [/^(\d+) unread$/, function (m) { return m[1] + ' ' + plural(Number(m[1]), 'непрочитанное', 'непрочитанных', 'непрочитанных'); }]
   ];
@@ -1033,10 +1263,12 @@
   var USER_CONTENT = [
     '.bubble', '.msg-text', '.msg-media', '.msg-comments', '.album-grid',
     '.ci-name', '.ci-title', '.ci-preview', '.avatar', '.profile-name', '.profile-bio',
-    '.story-caption', '.story-author', '.story-label', '.poll-question', '.poll-option',
+    '.story-caption', '.story-author', '.story-label', '.sv-caption', '#svCaption',
+    '.sv-poll-q', '.sv-poll-opt span', '.poll-question', '.poll-option',
     '.comment-text', '.comment-author', '.sv-name', '#svName', '.media-name',
     '.msg-name', '.discussion-name', '.call-reaction-who', '.tile-name', '.audio-title',
-    '.li-title', '.li-sub', '.chat-title',
+    '.li-title', '.li-sub', '.chat-title', '#replyText', '.transcribe-out',
+    '.pip-name', '.call-name', '.discussion-post-text', '.discussion-text',
     '[data-no-i18n]'
   ].join(',');
 

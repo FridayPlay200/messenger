@@ -1539,7 +1539,8 @@ function pushNewMessage(chatId, message) {
     /* Mute silences the push but nothing else: the unread counter still grows, so the chat
        badge stays truthful when the user comes back. */
     if (mem && mem.muted_until && mem.muted_until > now()) continue;
-    const { title, body } = pushBodyFor(message, chat, userLanguage(member.id));
+    const lang = userLanguage(member.id);
+    const { title, body } = pushBodyFor(message, chat, lang);
     const payload = {
       title,
       body,
@@ -1549,6 +1550,9 @@ function pushNewMessage(chatId, message) {
       icon: '/icon-192.png',
       badge: '/icon-192.png',
       renotify: true,
+      lang,
+      replyLabel: lang === 'ru' ? 'Ответить' : 'Reply',
+      replyPlaceholder: lang === 'ru' ? 'Сообщение' : 'Message',
     };
     sendPushToUser(member.id, payload).catch((err) => console.warn('[push]', err.message));
   }
@@ -1715,17 +1719,24 @@ function serializeMessage(row, viewerId) {
         text: gone ? 'Deleted message' : r.text,
         type: gone ? 'text' : r.type,
         sender: r.display_name || 'Deleted',
+        deleted: gone,
+        senderDeleted: !r.display_name,
       };
     }
   }
   let forwardedFrom = null;
+  let forwardedDeleted = false;
   if (row.forwarded_from) {
     const f = userById(row.forwarded_from);
     forwardedFrom = f ? f.display_name : 'Deleted';
+    forwardedDeleted = !f;
   }
   /* A hidden forward keeps the payload honest: the name is blanked on the wire, not merely
      hidden in the UI, so an old client cannot reveal it by accident. */
-  if (row.hidden_sender) forwardedFrom = null;
+  if (row.hidden_sender) {
+    forwardedFrom = null;
+    forwardedDeleted = false;
+  }
   /* Entities are opaque to the server: stored as JSON, shipped as JSON, rendered by the
      client. A malformed list is dropped rather than breaking the whole message. */
   let entities = null;
@@ -1838,6 +1849,7 @@ function serializeMessage(row, viewerId) {
           avatarUrl: sender.avatar_media_id ? '/media/' + sender.avatar_media_id : null,
         }
       : { id: 0, username: 'deleted', displayName: 'Deleted', color: '#555' },
+    senderDeleted: !sender,
     type: row.type,
     text: row.text,
     media: media
@@ -1861,6 +1873,7 @@ function serializeMessage(row, viewerId) {
       : null,
     reply,
     forwardedFrom,
+    forwardedDeleted,
     hiddenSender: !!row.hidden_sender,
     quoteText: row.quote_text || null,
     entities,
@@ -3259,6 +3272,7 @@ app.post('/api/push/test', requireAuth, (req, res) => {
     tag: 'nest-test',
     icon: '/icon-192.png',
     chatId: 0,
+    lang: userLanguage(req.user.id),
   })
     .then((n) => res.json({ ok: true, delivered: n }))
     .catch((err) => res.status(500).json({ error: err.message }));
@@ -6252,6 +6266,7 @@ function callParticipants(id) {
            and leaked presence to every participant regardless of the last-seen setting. */
         username: u ? u.username : null,
         displayName: u ? u.displayName : 'Deleted',
+        deleted: !u,
         color: u ? u.color : '#555',
         avatarUrl: u ? u.avatarUrl : null,
         status: u ? u.status : null,
@@ -6565,6 +6580,7 @@ io.on('connection', (socket) => {
           icon: '/icon-192.png',
           acceptLabel: ru ? 'Ответить' : 'Answer',
           declineLabel: ru ? 'Отклонить' : 'Decline',
+          lang: ru ? 'ru' : 'en',
           timestamp: Date.now(),
           urgency: 'high',
         }).catch(() => {});

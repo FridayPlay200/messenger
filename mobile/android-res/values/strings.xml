@@ -29,4 +29,11 @@
     <string name="nest_call_service_channel_desc">Keeps a call connected while you use another app</string>
     <string name="nest_call_in_progress">Call in progress</string>
     <string name="nest_call_default">Nest call</string>
+    <string name="nest_update_title">Nest update</string>
+    <string name="nest_update_desc">Downloading the new version</string>
+    <string name="nest_update_unavailable">Update download is unavailable</string>
+    <string name="nest_update_failed">Update download failed</string>
+    <string name="nest_update_missing">Update file not found</string>
+    <string name="nest_update_checksum">Update failed its checksum</string>
+    <string name="nest_update_installer">Could not open the update installer</string>
 </resources>

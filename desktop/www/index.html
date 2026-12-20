@@ -180,13 +180,19 @@
   .ic.lg { width: 26px; height: 26px; }
 
   /* ---------------- auth ---------------- */
+  /* A column, not a centred grid: when the keyboard makes the card taller than the visible
+     area, `margin: auto 0` on the card keeps it centred while it fits and lets it scroll
+     from the first field when it does not. A centred grid clips the top of an overflowing
+     card and hides the username field. */
   .auth {
     position: fixed; inset: 0; z-index: var(--z-auth);
-    display: grid; place-items: center; padding: 20px;
+    display: flex; flex-direction: column; align-items: center;
+    overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
+    padding: calc(20px + env(safe-area-inset-top)) 20px calc(20px + env(safe-area-inset-bottom));
     background: var(--bg);
   }
   .auth-card {
-    width: 100%; max-width: 390px;
+    width: 100%; max-width: 390px; flex: none; margin: auto 0;
     display: flex; flex-direction: column; gap: 14px;
     padding: 28px 24px;
     background: var(--panel);
@@ -247,10 +253,21 @@
   .btn.small { padding: 6px 10px; font-size: 12px; border-radius: 8px; }
 
   /* ---------------- layout ---------------- */
+  /* The app is pinned to the visual viewport, not to `100vh`. On iOS the keyboard shrinks
+     the visual viewport and Safari may also pan it upwards to reveal the focused field; a
+     document-flow app then appears to jump to the top of the screen. app.js publishes the
+     real rectangle in `--vv-top`/`--vv-height`, and the composer stays directly above the
+     keyboard. The fallback keeps the layout correct when the API is missing. */
   .app {
     display: grid;
     grid-template-columns: 375px minmax(0, 1fr);
-    height: 100vh; height: 100dvh;
+    position: fixed;
+    top: var(--vv-top, 0px);
+    left: 0;
+    right: 0;
+    height: 100vh;
+    height: var(--vv-height, 100dvh);
+    min-height: 0;
   }
   .sidebar {
     display: flex; flex-direction: column; min-height: 0; min-width: 0;
@@ -326,7 +343,8 @@
   }
   .update-banner:hover { background: rgba(79,206,122,.22); }
   .chat-list {
-    flex: 1; overflow-y: auto; padding: 0 6px 10px;
+    flex: 1; overflow-y: auto; padding: 0 6px calc(10px + env(safe-area-inset-bottom));
+    -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
     /* A chat list is a column of fixed-width rows. Without `min-width: 0` the flex and grid
        children below inherit `min-width: auto`, so one unbreakable string — a long URL in a
        preview, which is the normal case — stretches the whole sidebar instead of being
@@ -627,6 +645,7 @@
 
   .messages {
     flex: 1; overflow-y: auto; overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
     padding: 16px 14px 8px; display: flex; flex-direction: column;
     position: relative;
   }
@@ -813,7 +832,7 @@
   .fmt-btn:hover { background: var(--panel-3); }
   .fmt-mono { font-family: ui-monospace, Menlo, monospace; }
   .composer .fmt-toggle { display: none; }
-  @media (max-width: 860px) { .composer .fmt-toggle { display: grid; } }
+  @media (max-width: 960px) { .composer .fmt-toggle { display: grid; } }
   .msg-media { margin: 4px 0 2px; }
   .msg-media > img {
     display: block; max-width: 100%; max-height: 360px;
@@ -1386,7 +1405,7 @@
   }
   .picker {
     width: 100%; max-width: 560px;
-    height: min(62dvh, 460px);
+    height: min(62dvh, 100%, 460px);
     display: flex; flex-direction: column;
     background: var(--panel);
     border: 1px solid var(--line-2); border-bottom: 0;
@@ -1485,13 +1504,13 @@
   }
   .gif-note { padding: 0 12px 10px; font-size: 11px; color: var(--muted); flex: none; }
   @media (max-width: 520px) {
-    .picker { height: min(66dvh, 520px); max-width: none; }
+    .picker { height: min(66dvh, 100%, 520px); max-width: none; }
     .picker-tab span { display: none; }
     .picker-tab { padding: 9px 13px; }
   }
   /* On desktop the picker is a floating popover anchored above the emoji button,
      not a full-width bottom sheet. */
-  @media (min-width: 861px) {
+  @media (min-width: 961px) {
     /* The popover must not swallow clicks: it closes on an outside click instead. */
     .picker-wrap { background: none; align-items: flex-start; justify-content: flex-start; pointer-events: none; }
     .picker-wrap .picker { pointer-events: auto; }
@@ -1516,7 +1535,8 @@
   }
   @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
   .sheet {
-    width: 100%; max-width: 490px; max-height: min(88dvh, 760px); overflow-y: auto;
+    width: 100%; max-width: 490px; max-height: min(88dvh, 100%, 760px); overflow-y: auto;
+    -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
     padding: 10px 10px calc(10px + env(safe-area-inset-bottom));
     background: var(--panel);
     border: 1px solid var(--line-2); border-bottom: 0;
@@ -1568,7 +1588,8 @@
     animation: fadeIn .16s ease;
   }
   .modal {
-    width: 100%; max-width: 470px; max-height: 88dvh; overflow-y: auto;
+    width: 100%; max-width: 470px; max-height: min(88dvh, 100%); overflow-y: auto;
+    -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
     padding: 19px; background: var(--panel);
     border: 1px solid var(--line-2);
     border-radius: 16px; box-shadow: var(--shadow);
@@ -1598,7 +1619,7 @@
   .menu-pop button .ic { width: 17px; height: 17px; color: var(--muted); flex: none; }
   .menu-pop button.danger, .menu-pop button.danger .ic { color: var(--danger); }
   .menu-pop hr { border: 0; border-top: 1px solid var(--line); margin: 5px 4px; }
-  @media (max-width: 860px) {
+  @media (max-width: 960px) {
     .menu-pop {
       left: 8px !important; right: 8px !important; top: auto !important; bottom: 8px;
       width: auto; padding-bottom: calc(10px + env(safe-area-inset-bottom));
@@ -1906,7 +1927,9 @@
     /* Above the story viewer: a call is the one thing that outranks anything you are watching. */
     position: fixed; inset: 0; z-index: var(--z-call);
     display: flex; flex-direction: column;
-    padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
+    /* The top inset is applied by `.call-top`; applying it here too doubled the status-bar
+       gap on the iPhone home-screen app. Only the home indicator belongs on the container. */
+    padding: 0 0 env(safe-area-inset-bottom);
     background: var(--bg-2);
     overflow: hidden;
   }
@@ -2027,7 +2050,7 @@
   }
   .vn-record-time { text-align: center; margin-top: 10px; font-variant-numeric: tabular-nums; color: var(--muted); }
 
-  @media (max-width: 860px) {
+  @media (max-width: 960px) {
     .app { grid-template-columns: 1fr; }
     .main { display: none; }
     body.chat-open .sidebar { display: none; }
@@ -2498,17 +2521,22 @@
   .chat-item .ci-av, .chat-item .avatar { flex: 0 0 auto; aspect-ratio: 1 / 1; }
   /* Every icon-only control is at least 44×44 on touch. The visual circle stays 40 px, the
      hit area grows with an invisible pseudo-element so the header does not get taller. */
-  @media (max-width: 767px) {
+  @media (max-width: 960px) {
     .icon-btn, .mini-btn, .chat-head .icon-btn { min-width: 44px; min-height: 44px; }
     .chat-item { padding: 8px 12px; }
     .messages { padding-left: 12px; padding-right: 12px; }
   }
 
-  /* Dynamic viewport height: Android's URL bar and the on-screen keyboard change the real
-     height without a resize on some WebViews. app.js writes `--app-height` from
-     visualViewport; the fallback keeps the layout correct when the API is missing. */
-  .app { height: var(--app-height, 100dvh); min-height: 0; }
-  body.keyboard-open .app { height: var(--app-height, 100dvh); }
+  /* Full-screen layers are siblings of the app, so they need the same rectangle. Without
+     this a bottom sheet with a text field would sit behind the keyboard, and a modal would
+     be centred in the old, taller viewport. app.js writes both variables from
+     visualViewport; `dvh` is the fallback when the API is missing. */
+  .auth, .sheet-wrap, .modal-wrap, .picker-wrap, .lightbox, .vn-rec, .story-viewer, .call-wrap {
+    top: var(--vv-top, 0px);
+    bottom: auto;
+    height: 100vh;
+    height: var(--vv-height, 100dvh);
+  }
 
   /* ---------------- server connection manager ---------------- */
   .auth-card { position: relative; }
@@ -2558,19 +2586,82 @@
      byte-for-byte the same. */
   .side-head { padding-top: calc(13px + env(safe-area-inset-top)); }
   .chat-head { padding-top: calc(9px + env(safe-area-inset-top)); }
-  .sv-head { padding-top: calc(10px + env(safe-area-inset-top)); }
+  /* The progress bars are the first line of the viewer and own the top safe area; the
+     author row directly below them must not add it a second time. */
   .sv-bars { padding-top: calc(10px + env(safe-area-inset-top)); }
   .call-top { padding-top: calc(30px + env(safe-area-inset-top)); }
   /* iOS treats a scrollable body like a rubber band: dragging the chat list can move the whole
-     app and leave a white strip under the status bar. Only inner panes scroll. */
+     app and leave a white strip under the status bar. Only inner panes scroll. Fixing the
+     body itself (below) also stops Safari from scrolling the document when the keyboard
+     opens; the app and the overlays follow the visual viewport instead. */
   html, body { overscroll-behavior: none; }
   html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
   body { -webkit-tap-highlight-color: transparent; }
-  button, a, .chat-item, .story-tile { touch-action: manipulation; }
-  /* Safari zooms the page when a focused field is smaller than 16px. The composer already is;
-     these are the remaining text fields (search, auth, settings) that were not. */
+  button, a, .chat-item, .story-item { touch-action: manipulation; }
+  /* A long press on a bubble opens the message menu. Without this iOS also starts a text
+     selection and draws its magnifier/callout on top of the menu. Copying is still available
+     from the menu itself. */
+  @media (hover: none) {
+    .bubble, .msg-text, .msg-media { -webkit-touch-callout: none; }
+    .msg-text { -webkit-user-select: none; user-select: none; }
+  }
+  /* The notch and the home indicator are horizontal in landscape. max() keeps the normal
+     padding in portrait (the inset is zero) and pushes content clear of the cutout only when
+     one exists. This is also why the phone breakpoint is 960px: an iPhone Pro Max is 932 CSS
+     pixels wide in landscape and would otherwise fall back to the two-pane desktop layout. */
+  @media (max-width: 960px) {
+    .search-wrap { padding-left: max(12px, env(safe-area-inset-left)); padding-right: max(12px, env(safe-area-inset-right)); }
+    .folder-tabs { padding-left: max(8px, env(safe-area-inset-left)); padding-right: max(8px, env(safe-area-inset-right)); }
+    .story-rail { padding-left: max(12px, env(safe-area-inset-left)); padding-right: max(12px, env(safe-area-inset-right)); }
+    .chat-list { padding-left: max(6px, env(safe-area-inset-left)); padding-right: max(6px, env(safe-area-inset-right)); }
+    .side-head { padding-left: max(14px, env(safe-area-inset-left)); padding-right: max(14px, env(safe-area-inset-right)); }
+    .chat-head { padding-left: max(12px, env(safe-area-inset-left)); padding-right: max(12px, env(safe-area-inset-right)); }
+    .messages { padding-left: max(12px, env(safe-area-inset-left)); padding-right: max(12px, env(safe-area-inset-right)); }
+    .composer { padding-left: max(9px, env(safe-area-inset-left)); padding-right: max(9px, env(safe-area-inset-right)); }
+    .reply-bar { padding-left: max(14px, env(safe-area-inset-left)); padding-right: max(14px, env(safe-area-inset-right)); }
+    .record-bar { padding-left: max(12px, env(safe-area-inset-left)); padding-right: max(12px, env(safe-area-inset-right)); }
+    .typing { padding-left: max(16px, env(safe-area-inset-left)); padding-right: max(16px, env(safe-area-inset-right)); }
+  }
+  .call-wrap { padding-left: max(0px, env(safe-area-inset-left)); padding-right: max(0px, env(safe-area-inset-right)); }
+  .sv-bars { padding-left: max(10px, env(safe-area-inset-left)); padding-right: max(10px, env(safe-area-inset-right)); }
+  .sv-head { padding-left: max(14px, env(safe-area-inset-left)); padding-right: max(14px, env(safe-area-inset-right)); }
+  .sv-media { padding-left: max(12px, env(safe-area-inset-left)); padding-right: max(12px, env(safe-area-inset-right)); }
+  .sv-caption { padding-left: max(16px, env(safe-area-inset-left)); padding-right: max(16px, env(safe-area-inset-right)); }
+  .sv-footer { padding-left: max(12px, env(safe-area-inset-left)); padding-right: max(12px, env(safe-area-inset-right)); }
+  .vn-rec { padding-left: max(18px, env(safe-area-inset-left)); padding-right: max(18px, env(safe-area-inset-right)); }
+  .lightbox {
+    padding: max(14px, env(safe-area-inset-top)) max(14px, env(safe-area-inset-right))
+      max(14px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
+  }
+  .lightbox .lb-close {
+    top: calc(16px + env(safe-area-inset-top));
+    right: calc(16px + env(safe-area-inset-right));
+  }
+  /* With the keyboard up the home indicator is hidden, so its inset would only make the
+     composer taller. */
+  body.keyboard-open .composer { padding-bottom: 8px; }
+  body.keyboard-open .record-bar { padding-bottom: 9px; }
+  /* A toast and the mobile action sheet are fixed to the layout viewport. When the keyboard
+     is open they must be placed above its top edge instead of behind it. */
+  body.keyboard-open .toast {
+    bottom: auto;
+    top: calc(var(--vv-top, 0px) + var(--vv-height, 100dvh) - 88px - env(safe-area-inset-bottom));
+  }
+  @media (max-width: 960px) {
+    body.keyboard-open .menu-pop {
+      bottom: auto !important;
+      top: calc(var(--vv-top, 0px) + var(--vv-height, 100dvh) - 8px) !important;
+      transform: translateY(-100%);
+    }
+  }
+  /* Safari zooms the page when a focused field is smaller than 16px. Class-qualified rules
+     like `.picker-search` and `.search-wrap input` have higher specificity than a bare
+     `input` selector, so the override has to win explicitly or those fields still zoom. */
   @supports (-webkit-touch-callout: none) {
-    input, textarea, select { font-size: 16px; }
+    input, textarea, select { font-size: 16px !important; }
+    /* A fixed body removes the one scrollable document Safari could pan when a field near the
+       bottom gets focus. The app, auth screen and every overlay are fixed themselves. */
+    body { position: fixed; inset: 0; width: 100%; }
   }
   .ios-steps { margin: 2px 0 12px; padding-left: 22px; color: var(--text); }
   .ios-steps li { margin: 8px 0; line-height: 1.45; }

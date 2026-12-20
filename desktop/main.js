@@ -235,24 +235,31 @@ if (!acquireSingleInstance()) {
    look at argv, because a second launch may carry a nest:// link rather than just asking for
    the window. Registering a focus-only handler here would win the race and swallow the link. */
 
+/* The tray menu belongs to the operating system, not to the page, so it follows the OS
+   locale rather than the in-app language switch. */
+function osRussian() {
+  return /^ru(?:[-_]|$)/i.test(app.getLocale() || '');
+}
+
 function buildTray() {
   /* A 1×1 transparent fallback keeps the app usable if tray.png is missing during dev. */
   let image = nativeImage.createFromPath(path.join(__dirname, 'tray.png'));
   if (image.isEmpty()) image = nativeImage.createEmpty();
   tray = new Tray(image);
   tray.setToolTip('Nest');
+  const ru = osRussian();
   tray.setContextMenu(Menu.buildFromTemplate([
-    { label: 'Open Nest', click: () => { if (win) { win.show(); win.focus(); } } },
+    { label: ru ? 'Открыть Nest' : 'Open Nest', click: () => { if (win) { win.show(); win.focus(); } } },
     { type: 'separator' },
     {
-      label: 'Start with the system',
+      label: ru ? 'Запускать вместе с системой' : 'Start with the system',
       type: 'checkbox',
       checked: autostartEnabled(),
       click: (item) => setAutostart(item.checked),
     },
     { type: 'separator' },
     {
-      label: 'Quit',
+      label: ru ? 'Выход' : 'Quit',
       click: () => { quitting = true; app.quit(); },
     },
   ]));
@@ -317,7 +324,9 @@ let unreadTotal = 0;
 function setUnread(count) {
   unreadTotal = Math.max(0, Number(count) || 0);
   if (tray) {
-    tray.setToolTip(unreadTotal ? 'Nest — ' + unreadTotal + ' unread' : 'Nest');
+    tray.setToolTip(unreadTotal
+      ? (osRussian() ? 'Nest — непрочитанных: ' + unreadTotal : 'Nest — ' + unreadTotal + ' unread')
+      : 'Nest');
     /* Linux tray icons cannot be overlaid with a number, so the title (shown by the window
        manager and Alt-Tab) is where the count is visible. */
     if (process.platform === 'linux' && win) win.setTitle(unreadTotal ? '(' + unreadTotal + ') Nest' : 'Nest');
@@ -336,7 +345,8 @@ function setUnread(count) {
         '<text x="16" y="22" font-family="sans-serif" font-size="17" font-weight="700" ' +
         'fill="#fff" text-anchor="middle">' + (unreadTotal > 99 ? '99+' : unreadTotal) + '</text></svg>';
       try { win.setOverlayIcon(nativeImage.createFromDataURL(
-        'data:image/svg+xml;base64,' + Buffer.from(svg).toString('base64')), unreadTotal + ' unread'); }
+        'data:image/svg+xml;base64,' + Buffer.from(svg).toString('base64')),
+        osRussian() ? 'Непрочитанных: ' + unreadTotal : unreadTotal + ' unread'); }
       catch (err) { /* an overlay is cosmetic */ }
     }
   }

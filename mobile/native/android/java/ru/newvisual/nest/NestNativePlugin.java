@@ -748,8 +748,8 @@ public class NestNativePlugin extends Plugin {
                 return;
             }
             DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
-            request.setTitle("Nest update");
-            request.setDescription("Downloading the new version");
+            request.setTitle(context.getString(R.string.nest_update_title));
+            request.setDescription(context.getString(R.string.nest_update_desc));
             request.setMimeType("application/vnd.android.package-archive");
             request.setNotificationVisibility(
                 DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
@@ -798,7 +798,7 @@ public class NestNativePlugin extends Plugin {
     private void finishUpdate(Context context, long id) {
         DownloadManager manager = (DownloadManager) context.getSystemService(Context.DOWNLOAD_SERVICE);
         if (manager == null) {
-            updateToast("Update download is unavailable");
+            updateToast(context.getString(R.string.nest_update_unavailable));
             return;
         }
         File file = null;
@@ -816,7 +816,7 @@ public class NestNativePlugin extends Plugin {
             }
         } catch (Exception ignored) { /* fall back to the known destination below */ }
         if (status != DownloadManager.STATUS_SUCCESSFUL) {
-            updateToast("Update download failed");
+            updateToast(context.getString(R.string.nest_update_failed));
             return;
         }
         if (file == null || !file.exists()) {
@@ -824,14 +824,14 @@ public class NestNativePlugin extends Plugin {
             if (dir != null) file = new File(dir, pendingUpdateName);
         }
         if (file == null || !file.exists()) {
-            updateToast("Update file not found");
+            updateToast(context.getString(R.string.nest_update_missing));
             return;
         }
         if (pendingUpdateSha256.isEmpty() ||
             !pendingUpdateSha256.equals(fileSha256(file))) {
             //noinspection ResultOfMethodCallIgnored
             file.delete();
-            updateToast("Update failed its checksum");
+            updateToast(context.getString(R.string.nest_update_checksum));
             return;
         }
         try {
@@ -842,7 +842,7 @@ public class NestNativePlugin extends Plugin {
             install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
             context.startActivity(install);
         } catch (Exception err) {
-            updateToast("Could not open the update installer");
+            updateToast(context.getString(R.string.nest_update_installer));
         }
     }
 
@@ -933,7 +933,7 @@ public class NestNativePlugin extends Plugin {
      */
     @PluginMethod
     public void startCallService(PluginCall call) {
-        String title = call.getString("title", "Nest call");
+        String title = call.getString("title", getContext().getString(R.string.nest_call_default));
         boolean video = Boolean.TRUE.equals(call.getBoolean("video", false));
         CallForegroundService.start(getContext(), title, video);
         call.resolve();
